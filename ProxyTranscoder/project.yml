@@ -1,0 +1,33 @@
+name: ProxyTranscoder
+options:
+  bundleIdPrefix: com.emotionstudios
+  deploymentTarget:
+    macOS: "14.0"
+  xcodeVersion: "16.0"
+  minimumXcodeGenVersion: "2.40"
+
+targets:
+  ProxyTranscoder:
+    type: application
+    platform: macOS
+    sources:
+      - path: ProxyTranscoder
+        type: group
+      - path: Resources/PythonBridge
+        type: folder
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.emotionstudios.ProxyTranscoder
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: 1
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.video
+        SWIFT_VERSION: "5.10"
+        MACOSX_DEPLOYMENT_TARGET: "14.0"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Proxy Transcoder
+        CODE_SIGN_ENTITLEMENTS: ProxyTranscoder/ProxyTranscoder.entitlements
+    entitlements:
+      path: ProxyTranscoder/ProxyTranscoder.entitlements
+      properties:
+        com.apple.security.app-sandbox: false
