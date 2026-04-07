@@ -675,12 +675,55 @@ def classify_media_file(file_path: str) -> Optional[str]:
                 # Accept it as ARRI (will be refined via ALE model detection later)
                 return "ARRI"
 
-        # .mov/.mxf without cinema naming pattern — NOT assumed to be camera media.
-        # This prevents Video Assist recordings, screen recordings, exports, etc.
-        # from being misidentified as ARRI footage.
+        # .mov/.mxf without cinema naming pattern — check for Blackmagic Video Assist
+        # before giving up. Video Assist recorders embed "blackmagic-design" metadata
+        # in the MOV container and use "bmd0" as the ProRes encoder library ID.
+        if ext == '.mov':
+            if _check_blackmagic_mov(file_path):
+                return "Blackmagic"
+
         return None
 
     return None
+
+
+# Cache for Blackmagic MOV checks (file path → result)
+_bmd_mov_cache: Dict[str, bool] = {}
+
+
+def _check_blackmagic_mov(file_path: str) -> bool:
+    """
+    Check if a MOV file was recorded by a Blackmagic device by looking for
+    'blackmagic-design' metadata tags in the file. These are stored in the
+    moov/udta atoms which can be at the start or end of the file.
+
+    Reads only the first and last 128KB — fast even on large files over network.
+    """
+    if file_path in _bmd_mov_cache:
+        return _bmd_mov_cache[file_path]
+
+    marker = b'blackmagic-design'
+    chunk_size = 128 * 1024
+    result = False
+
+    try:
+        file_size = os.path.getsize(file_path)
+        with open(file_path, 'rb') as f:
+            # Check start of file
+            head = f.read(chunk_size)
+            if marker in head:
+                result = True
+            elif file_size > chunk_size:
+                # Check end of file (moov atom often at end)
+                f.seek(-chunk_size, 2)
+                tail = f.read(chunk_size)
+                if marker in tail:
+                    result = True
+    except (OSError, IOError):
+        pass
+
+    _bmd_mov_cache[file_path] = result
+    return result
 
 
 def _find_card_folder(file_path: str, cam_type: str) -> str:
