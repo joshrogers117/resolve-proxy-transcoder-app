@@ -1371,6 +1371,8 @@ def render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
     pool = project.GetMediaPool()
     root = pool.GetRootFolder()
     results = []
+    # Track total frames per timeline for render FPS calculation
+    timeline_frames: Dict[str, int] = {}
 
     for spec in specs:
         log.info(
@@ -1429,6 +1431,17 @@ def render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
         timeline.SetSetting("timelineFrameRate", str(spec.fps))
 
         project.SetCurrentTimeline(timeline)
+
+        # Capture total frame count for FPS calculation during render
+        try:
+            start_frame = timeline.GetStartFrame()
+            end_frame = timeline.GetEndFrame()
+            total = (end_frame or 0) - (start_frame or 0)
+            log.info(f"  Timeline '{tl_name}': frames {start_frame}-{end_frame} = {total} total")
+            if total > 0:
+                timeline_frames[tl_name] = total
+        except Exception as e:
+            log.warning(f"  Could not get frame count for '{tl_name}': {e}")
 
         # Determine output directory: per-spec if camera_folder differs from output_base,
         # otherwise use output_base directly
@@ -1508,69 +1521,126 @@ def render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
         last_pct = -1
         stall_time = 0
         total_jobs = len([r for r in results if r.success])
+        render_start_time = time.time()
+        # Track per-job start times for completion duration
+        job_start_times: Dict[str, float] = {}
+
         while project.IsRenderingInProgress():
-            # Get overall progress across all jobs
+            # Get overall progress across all jobs — single pass, cache status
             jobs = project.GetRenderJobList()
             current_pct = 0
             completed_jobs = 0
             active_timeline = ""
+            job_details = []
+            all_done = True
+
             for job in (jobs or []):
-                status = project.GetRenderJobStatus(job.get("JobId", ""))
-                if status:
-                    pct = status.get("CompletionPercentage", 0)
-                    state = status.get("JobStatus", "")
-                    if state == "Complete":
-                        completed_jobs += 1
-                    elif state == "Rendering":
-                        active_timeline = job.get("TimelineName", "")
-                        # Weighted progress: completed jobs + current job progress
-                        if total_jobs > 0:
-                            current_pct = int(((completed_jobs + pct / 100.0) / total_jobs) * 100)
-                        else:
-                            current_pct = pct
-                        print(f"\r  Rendering: {current_pct}%", end="", flush=True)
-            
-            # Call progress callback if provided
-            if progress_callback and current_pct > 0:
+                job_id = job.get("JobId", "")
+                status = project.GetRenderJobStatus(job_id)
+                tl_name = job.get("TimelineName", "")
+                if not status:
+                    all_done = False
+                    continue
+
+                pct = status.get("CompletionPercentage", 0)
+                state = status.get("JobStatus", "")
+                eta_job_ms = status.get("EstimatedTimeRemainingInMs", 0)
+
+                if state == "Complete":
+                    completed_jobs += 1
+                    # Calculate time taken from tracked start time
+                    started = job_start_times.get(tl_name, render_start_time)
+                    time_taken = time.time() - started
+                    job_details.append({
+                        "name": tl_name, "status": "complete",
+                        "pct": 100, "time_taken_s": round(time_taken, 1),
+                    })
+                elif state == "Rendering":
+                    all_done = False
+                    active_timeline = tl_name
+
+                    # Track when this job started rendering
+                    if tl_name not in job_start_times:
+                        job_start_times[tl_name] = time.time()
+
+                    # Weighted progress: completed jobs + current job progress
+                    if total_jobs > 0:
+                        current_pct = int(((completed_jobs + pct / 100.0) / total_jobs) * 100)
+                    else:
+                        current_pct = pct
+
+                    # Calculate render FPS using Resolve's own ETA estimate
+                    # fps = frames_remaining / eta_seconds — matches Resolve's display
+                    render_fps = 0
+                    total_frames = timeline_frames.get(tl_name, 0)
+                    now = time.time()
+
+                    if total_frames > 0 and pct > 0 and eta_job_ms > 0:
+                        frames_remaining = total_frames * ((100 - pct) / 100.0)
+                        eta_seconds = eta_job_ms / 1000.0
+                        if eta_seconds > 0:
+                            render_fps = frames_remaining / eta_seconds
+                    job_elapsed = now - job_start_times[tl_name]
+
+                    job_details.append({
+                        "name": tl_name, "status": "rendering",
+                        "pct": pct, "time_taken_s": round(job_elapsed, 1),
+                        "render_fps": round(render_fps, 1) if render_fps > 0 else None,
+                    })
+                elif state in ("Failed", "Cancelled"):
+                    job_details.append({
+                        "name": tl_name, "status": "failed", "pct": 0,
+                    })
+                else:
+                    all_done = False
+                    job_details.append({
+                        "name": tl_name, "status": "queued", "pct": 0,
+                    })
+
+            # Estimate time remaining (suppress until 5% to avoid wild swings)
+            elapsed_render = time.time() - render_start_time
+            eta_seconds = None
+            if current_pct >= 5 and current_pct < 100:
+                total_estimated = elapsed_render / (current_pct / 100.0)
+                eta_seconds = max(0, total_estimated - elapsed_render)
+
+            # Call progress callback with rich data
+            if progress_callback:
                 clip_info = f"Job {completed_jobs + 1}/{total_jobs}"
                 if active_timeline:
                     clip_info = f"{active_timeline} ({completed_jobs + 1}/{total_jobs})"
-                progress_callback(current_pct, f"Rendering: {current_pct}% — {clip_info}")
-            
-            # Check if all jobs are actually complete
-            all_done = True
-            for job in (jobs or []):
-                jstatus = project.GetRenderJobStatus(job.get("JobId", ""))
-                if jstatus and jstatus.get("JobStatus") not in ("Complete", "Failed", "Cancelled"):
-                    all_done = False
-                    break
+                progress_callback(current_pct, f"Rendering: {current_pct}% — {clip_info}",
+                                  job_details=job_details, eta_seconds=eta_seconds)
+
+            # Check if all jobs are done (determined in single pass above)
             if all_done and jobs:
-                log.info(f"\n  All render jobs complete")
+                log.info("All render jobs complete")
                 if progress_callback:
-                    progress_callback(100, "All render jobs complete")
+                    progress_callback(100, "All render jobs complete",
+                                      job_details=job_details, eta_seconds=0)
                 break
-            
+
             # Detect stall (same percentage for >5 minutes)
             if current_pct == last_pct:
                 stall_time += 2
             else:
                 stall_time = 0
                 last_pct = current_pct
-            
+
             if stall_time > 300 and current_pct >= 95:
-                log.info(f"\n  Render appears complete (stalled at {current_pct}%)")
+                log.info(f"Render appears complete (stalled at {current_pct}%)")
                 if progress_callback:
-                    progress_callback(100, "Render complete")
+                    progress_callback(100, "Render complete",
+                                      job_details=job_details, eta_seconds=0)
                 break
-            
+
             elapsed += 2
             if elapsed > max_wait:
-                log.warning("\n  Render timeout — check Resolve")
+                log.warning("Render timeout — check Resolve")
                 break
-            
+
             time.sleep(2)
 
-        print()  # newline after progress
         log.info("Rendering complete!")
 
         # Post-render: clean up XML artifacts and verify

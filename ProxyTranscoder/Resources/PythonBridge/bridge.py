@@ -32,10 +32,17 @@ import importlib
 import threading
 from pathlib import Path
 
-# Redirect all Python logging to stderr so it doesn't corrupt the JSON protocol
+# Redirect all Python logging to stderr AND a debug log file
 logging.basicConfig(stream=sys.stderr, level=logging.INFO,
                     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 log = logging.getLogger("bridge")
+
+# Also write to a file for debugging
+_debug_log_path = os.path.expanduser("~/Desktop/proxy-transcoder-debug.log")
+_file_handler = logging.FileHandler(_debug_log_path, mode='w')
+_file_handler.setLevel(logging.DEBUG)
+_file_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+logging.getLogger().addHandler(_file_handler)
 
 # Import the transcode module from the same directory
 SCRIPT_DIR = Path(__file__).parent
@@ -273,12 +280,17 @@ def handle_render(params, req_id):
             },
         })
 
-        def progress_callback(pct, msg):
+        def progress_callback(pct, msg, job_details=None, eta_seconds=None):
             if _cancel_render.is_set():
                 return
+            progress_data = {"pct": pct, "message": msg}
+            if job_details is not None:
+                progress_data["jobs"] = job_details
+            if eta_seconds is not None:
+                progress_data["eta_seconds"] = round(eta_seconds)
             _write_json({
                 "id": req_id,
-                "progress": {"pct": pct, "message": msg},
+                "progress": progress_data,
             })
 
         # Render

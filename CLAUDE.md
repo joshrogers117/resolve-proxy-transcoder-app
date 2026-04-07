@@ -59,6 +59,7 @@ Requires: Xcode, macOS 14+, Python 3 (for the bridge subprocess), DaVinci Resolv
 1. **Unique extensions** — `.r3d` → RED, `.braw` → Blackmagic, `.ari` → ARRI, `.crm` → Canon CRM
 2. **Path structure markers** — `/CONTENTS/CLIPS` → Canon MXF, `/M4ROOT/CLIP/` → Sony
 3. **Naming pattern + sidecar evidence** — ARRI requires ALE sidecar or cinema naming pattern; bare `.mov`/`.mxf` files without evidence are NOT assumed to be camera media
+4. **Blackmagic MOV detection** — `.mov` files without cinema naming are checked for `blackmagic-design` metadata marker in first/last 128KB (catches Video Assist recordings)
 
 **Model refinement** happens in two stages:
 - During scan: sidecar-based detection (ALE for ARRI, XML for Canon MXF, CRM headers for Canon CRM, MEDIAPRO.XML for Sony)
@@ -76,6 +77,9 @@ Requires: Xcode, macOS 14+, Python 3 (for the bridge subprocess), DaVinci Resolv
 - **`_render_active` is set in the main loop before spawning the render thread** — prevents TOCTOU double-render.
 - **ALE directory checks are cached** (`_ale_dir_cache`) — prevents redundant `iterdir()` calls for every clip in the same folder.
 - **Card-level labels are refreshed after preflight** — when Resolve metadata refines clip camera types, the card's `camera_type` and `camera_label` are updated to match.
+- **Render FPS uses Resolve's own ETA** — `frames_remaining / (EstimatedTimeRemainingInMs / 1000)`. Resolve 20 does NOT return `TimeTakenToRenderInMs`; only `EstimatedTimeRemainingInMs` and `CompletionPercentage`. Calculating from elapsed time underreports due to startup overhead.
+- **Never `print()` to stdout in the Python engine** — all output to stdout is JSON protocol. Use `log.info()` (goes to stderr) for diagnostics. The `bridge.py` debug log file (`~/Desktop/proxy-transcoder-debug.log`) can be enabled for troubleshooting.
+- **Timeline frame counts from Resolve API** — `timeline.GetEndFrame() - timeline.GetStartFrame()` after timeline creation. These include timecode offset but the difference is correct content frame count.
 
 ## Related Projects
 

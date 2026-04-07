@@ -153,6 +153,8 @@ final class AppState {
     var renderProgress: Int = 0
     var renderMessage: String = ""
     var renderTimelines: [TimelineInfo] = []
+    var renderJobs: [JobProgress] = []
+    var renderEtaSeconds: Int?
     var renderResult: RenderResult?
 
     // Resolve connection
@@ -261,6 +263,10 @@ final class AppState {
                 if let timelines = update.timelines {
                     self?.renderTimelines = timelines
                 }
+                if let jobs = update.jobs {
+                    self?.renderJobs = jobs
+                }
+                self?.renderEtaSeconds = update.etaSeconds
             }
 
             renderResult = result
@@ -290,6 +296,8 @@ final class AppState {
         renderProgress = 0
         renderMessage = ""
         renderTimelines = []
+        renderJobs = []
+        renderEtaSeconds = nil
         renderResult = nil
         errorMessage = nil
     }

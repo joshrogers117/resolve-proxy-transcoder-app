@@ -235,7 +235,24 @@ final class PythonBridge: @unchecked Sendable {
                     }
                 }
 
-                let update = ProgressUpdate(pct: pct, message: message, timelines: timelines)
+                var jobs: [JobProgress]?
+                if let jobArray = progressDict["jobs"] as? [[String: Any]] {
+                    jobs = jobArray.enumerated().map { (index, j) in
+                        JobProgress(
+                            id: "\(index)_\(j["name"] as? String ?? "")",
+                            name: j["name"] as? String ?? "",
+                            status: j["status"] as? String ?? "queued",
+                            pct: j["pct"] as? Int ?? 0,
+                            timeTakenSeconds: j["time_taken_s"] as? Double,
+                            renderFps: j["render_fps"] as? Double
+                        )
+                    }
+                }
+
+                let etaSeconds = progressDict["eta_seconds"] as? Int
+
+                let update = ProgressUpdate(pct: pct, message: message, timelines: timelines,
+                                            jobs: jobs, etaSeconds: etaSeconds)
                 Task { @MainActor in onProgress(update) }
             }
             return
@@ -371,6 +388,8 @@ struct ProgressUpdate {
     let pct: Int
     let message: String
     let timelines: [TimelineInfo]?
+    let jobs: [JobProgress]?
+    let etaSeconds: Int?
 }
 
 struct TimelineInfo {
@@ -379,6 +398,15 @@ struct TimelineInfo {
     let clipCount: Int
     let resolution: String
     let fps: Double
+}
+
+struct JobProgress: Identifiable {
+    let id: String
+    let name: String
+    let status: String  // "queued", "rendering", "complete", "failed"
+    let pct: Int
+    let timeTakenSeconds: Double?
+    let renderFps: Double?
 }
 
 // MARK: - Errors
