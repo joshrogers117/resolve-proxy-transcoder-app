@@ -185,12 +185,18 @@ def handle_preflight(params):
         all_clips.extend(card.clips)
     all_clips = read_clip_properties(resolve, all_clips)
 
-    # Update cards with enriched clips
+    # Update cards with enriched clips and refresh card-level labels
     clip_idx = 0
     for card in cards:
         count = len(card.clips)
         card.clips = all_clips[clip_idx:clip_idx + count]
         clip_idx += count
+        # Update card-level camera_type/label from the refined clip data
+        if card.clips:
+            refined_type = card.clips[0].camera_type
+            if refined_type and refined_type != card.camera_type:
+                card.camera_type = refined_type
+                card.camera_label = refined_type
 
     # Run preflight
     source_path = str(Path(cards[0].card_folder).parent)

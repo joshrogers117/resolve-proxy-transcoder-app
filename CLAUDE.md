@@ -9,7 +9,7 @@ A native macOS SwiftUI app that automates proxy transcoding for DaVinci Resolve 
 **Swift UI + Python Bridge** — The app is SwiftUI but DaVinci Resolve's scripting API is Python-only, so we use a subprocess bridge:
 
 - **Swift app** → sends JSON-RPC commands over stdin → **Python bridge process** → calls Resolve API → returns JSON over stdout
-- The bridge runs `bridge.py` which wraps `resolve_proxy_transcode.py` (the original battle-tested engine, unmodified except filename)
+- The bridge runs `bridge.py` which wraps `resolve_proxy_transcode.py` (the original engine, with scan logic refactored for the app)
 - Progress updates during render stream as JSON lines with `"progress"` key; final result has `"result"` key
 - Requests are correlated by `"id"` field for concurrent request support
 - `cancel` and `check_resolve` are interrupt methods that work even during an active render
@@ -36,7 +36,7 @@ ProxyTranscoder/
 └── Resources/
     └── PythonBridge/
         ├── bridge.py                    # JSON-RPC bridge (threading for render + interrupt methods)
-        └── resolve_proxy_transcode.py   # Core engine — DO NOT MODIFY (copy from original repo)
+        └── resolve_proxy_transcode.py   # Core engine (diverged from original — has refactored scan)
 ```
 
 ## Build & Run
@@ -51,14 +51,36 @@ Or open `ProxyTranscoder.xcodeproj` in Xcode and Cmd+R.
 
 Requires: Xcode, macOS 14+, Python 3 (for the bridge subprocess), DaVinci Resolve Studio (must be running for preflight/render).
 
+## Camera Detection Design
+
+**Classification is file-based, not folder-based.** The scan does a recursive walk and classifies each file individually. Never rely on folder naming conventions — DITs use wildly different structures.
+
+`classify_media_file()` identifies camera type by:
+1. **Unique extensions** — `.r3d` → RED, `.braw` → Blackmagic, `.ari` → ARRI, `.crm` → Canon CRM
+2. **Path structure markers** — `/CONTENTS/CLIPS` → Canon MXF, `/M4ROOT/CLIP/` → Sony
+3. **Naming pattern + sidecar evidence** — ARRI requires ALE sidecar or cinema naming pattern; bare `.mov`/`.mxf` files without evidence are NOT assumed to be camera media
+
+**Model refinement** happens in two stages:
+- During scan: sidecar-based detection (ALE for ARRI, XML for Canon MXF, CRM headers for Canon CRM, MEDIAPRO.XML for Sony)
+- During preflight: Resolve's `GetClipProperty()` provides camera model metadata — used to identify RED sub-models (V-Raptor, Komodo, etc.) and Blackmagic models (URSA, BMPCC variants) which have no sidecar-based detection
+
+**Model maps must be ordered longest-first** to prevent substring shadowing (e.g., "ALEXA Mini LF" before "ALEXA Mini", "V-RAPTOR XL" before "V-RAPTOR").
+
 ## Key Technical Decisions
 
-- **`resolve_proxy_transcode.py` is a copy, not a symlink** — bundled in the .app at `Contents/Resources/PythonBridge/`. When the original repo updates, copy the file here and rename to underscores.
+- **`resolve_proxy_transcode.py` has DIVERGED from the original repo** — the scan logic was completely refactored (bottom-up recursive instead of top-down folder guessing). Both repos have the same refactored code but they are maintained separately.
 - **`project.yml` is the source of truth for the Xcode project** — always edit `project.yml` then run `xcodegen generate`. Never hand-edit the .xcodeproj.
 - **App sandbox is OFF** (`com.apple.security.app-sandbox: false`) — required to spawn Python subprocesses and access arbitrary file paths.
 - **PythonBridge uses a reader thread** (not async I/O on FileHandle) — continuously reads stdout, dispatches responses by request ID. This allows concurrent requests (e.g., cancel during render).
 - **Python bridge runs render in a thread** — main loop stays free to handle interrupt methods (cancel, check_resolve).
 - **`_render_active` is set in the main loop before spawning the render thread** — prevents TOCTOU double-render.
+- **ALE directory checks are cached** (`_ale_dir_cache`) — prevents redundant `iterdir()` calls for every clip in the same folder.
+- **Card-level labels are refreshed after preflight** — when Resolve metadata refines clip camera types, the card's `camera_type` and `camera_label` are updated to match.
+
+## Related Projects
+
+- **resolve-proxy-transcoder** (`/Users/josh/Developer/resolve-proxy-transcoder`) — Original Python-only version. Scan logic synced with this app.
+- **dit-report** (`/Users/josh/Developer/dit-report`) — DIT Report Manager web app. Camera brand keyword lists (RED, ARRI, Blackmagic, Sony, Canon, DJI, Nikon, Apple sub-models) were referenced when building model maps here.
 
 ## Workflow States
 
