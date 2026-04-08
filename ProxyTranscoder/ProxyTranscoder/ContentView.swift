@@ -24,6 +24,10 @@ struct ContentView: View {
                     StatusView(icon: "magnifyingglass", message: "Scanning for camera cards...")
                 case .scanResults:
                     ScanResultsView()
+                case .reorganizing:
+                    ReorganizeProgressView()
+                case .reorganizeComplete:
+                    ReorganizeCompleteView()
                 case .preflighting:
                     StatusView(icon: "checklist", message: "Running preflight checks...")
                 case .preflightResults:

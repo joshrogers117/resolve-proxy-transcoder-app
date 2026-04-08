@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ScanResultsView: View {
     @Environment(AppState.self) private var appState
+    @State private var showReorganize = false
 
     /// Group cards by camera type for display
     private var groupedCards: [(cameraType: String, cards: [CardInfo])] {
@@ -64,7 +65,17 @@ struct ScanResultsView: View {
             // Bottom bar
             Divider()
             HStack {
+                Button("Reorganize Footage") {
+                    Task {
+                        await appState.detectJobName()
+                        await appState.buildReorgPlan()
+                        showReorganize = true
+                    }
+                }
+                .buttonStyle(.bordered)
+
                 Spacer()
+
                 Button("Run Preflight") {
                     Task {
                         await appState.runPreflight()
@@ -75,6 +86,11 @@ struct ScanResultsView: View {
                 .help(appState.resolveConnected ? "Check clips and disk space" : "Connect to DaVinci Resolve first")
             }
             .padding()
+            .sheet(isPresented: $showReorganize) {
+                ReorganizeView()
+                    .environment(appState)
+                    .frame(minWidth: 600, minHeight: 500)
+            }
         }
     }
 

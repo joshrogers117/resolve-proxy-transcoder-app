@@ -15,6 +15,7 @@
 		AA9F3A31F7F55F4169F7DB80 /* PythonBridge in Resources */ = {isa = PBXBuildFile; fileRef = 9C490C356E068E9A1A66B1A2 /* PythonBridge */; };
 		B1D57AFD264A944DC25E16C7 /* ResultsSummaryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 42D2CA713C1742C90CEB7D1C /* ResultsSummaryView.swift */; };
 		DF068D5E586E7258CBE2DE31 /* ProxyTranscoderApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A16250E6CE6FD1DA0D9A0EA /* ProxyTranscoderApp.swift */; };
+		E332F0C0ABC88A00F85549F4 /* ReorganizeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ABF8BE38F9B679AA70679E0B /* ReorganizeView.swift */; };
 		E743744E7271640D4C625B0B /* PythonBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C1294A90325F471DD6869FC /* PythonBridge.swift */; };
 		EDFED6D5645847E247C249DA /* FolderPickerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 96650013409C57A5F6F4A531 /* FolderPickerView.swift */; };
 /* End PBXBuildFile section */
@@ -30,6 +31,7 @@
 		9C490C356E068E9A1A66B1A2 /* PythonBridge */ = {isa = PBXFileReference; lastKnownFileType = folder; name = PythonBridge; path = Resources/PythonBridge; sourceTree = SOURCE_ROOT; };
 		A11E6785300AAEFA87FC7AF6 /* RenderProgressView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RenderProgressView.swift; sourceTree = "<group>"; };
 		A3D9BABED2BC39A553FE0C5A /* ProxyTranscoder.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ProxyTranscoder.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		ABF8BE38F9B679AA70679E0B /* ReorganizeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReorganizeView.swift; sourceTree = "<group>"; };
 		DAEAC6310F18C54203F68DF9 /* AppState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppState.swift; sourceTree = "<group>"; };
 		F9C3A6D6810C755D18837D89 /* ScanResultsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanResultsView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -87,6 +89,7 @@
 				96650013409C57A5F6F4A531 /* FolderPickerView.swift */,
 				1144D49D913160C1A724B874 /* PreflightView.swift */,
 				A11E6785300AAEFA87FC7AF6 /* RenderProgressView.swift */,
+				ABF8BE38F9B679AA70679E0B /* ReorganizeView.swift */,
 				42D2CA713C1742C90CEB7D1C /* ResultsSummaryView.swift */,
 				F9C3A6D6810C755D18837D89 /* ScanResultsView.swift */,
 			);
@@ -167,6 +170,7 @@
 				DF068D5E586E7258CBE2DE31 /* ProxyTranscoderApp.swift in Sources */,
 				E743744E7271640D4C625B0B /* PythonBridge.swift in Sources */,
 				64A4E94B915E5900BB654251 /* RenderProgressView.swift in Sources */,
+				E332F0C0ABC88A00F85549F4 /* ReorganizeView.swift in Sources */,
 				B1D57AFD264A944DC25E16C7 /* ResultsSummaryView.swift in Sources */,
 				A39E05F04D60CB281D5B58E0 /* ScanResultsView.swift in Sources */,
 			);

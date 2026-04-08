@@ -58,6 +58,12 @@ try:
     build_timeline_specs = proxy_mod.build_timeline_specs
     render_proxies = proxy_mod.render_proxies
     _post_render_cleanup = proxy_mod._post_render_cleanup
+    detect_job_name = proxy_mod.detect_job_name
+    build_reorganize_plan = proxy_mod.build_reorganize_plan
+    execute_reorganize = proxy_mod.execute_reorganize
+    undo_reorganize = proxy_mod.undo_reorganize
+    ReorgPlan = proxy_mod.ReorgPlan
+    ReorgMove = proxy_mod.ReorgMove
     log.info("Loaded resolve_proxy_transcode module")
 except ImportError as e:
     log.error(f"Failed to import resolve_proxy_transcode: {e}")
@@ -77,7 +83,7 @@ _stdout_lock = threading.Lock()
 _cancel_render = threading.Event()
 
 # Flag indicating a render is in progress
-_render_active = threading.Event()
+_streaming_active = threading.Event()
 
 
 def _write_json(obj):
@@ -85,6 +91,23 @@ def _write_json(obj):
     with _stdout_lock:
         sys.stdout.write(json.dumps(obj) + "\n")
         sys.stdout.flush()
+
+
+def _make_progress_callback(req_id, verb):
+    """Create a streaming progress callback that writes JSON progress lines."""
+    def callback(info):
+        pct = int((info["step"] / info["total"]) * 100) if info["total"] > 0 else 100
+        _write_json({
+            "id": req_id,
+            "progress": {
+                "pct": pct,
+                "message": f"{verb} {info['source']}",
+                "step": info["step"],
+                "total": info["total"],
+                "media_type": info["media_type"],
+            },
+        })
+    return callback
 
 
 def serialize_card(card):
@@ -247,7 +270,7 @@ def handle_render(params, req_id):
         raise ValueError("No output path specified")
 
     _cancel_render.clear()
-    # _render_active is set by the main loop before this thread starts
+    # _streaming_active is set by the main loop before this thread starts
 
     try:
         # Connect to Resolve
@@ -317,7 +340,102 @@ def handle_render(params, req_id):
             "total_failed": total_failed,
         }
     finally:
-        _render_active.clear()
+        _streaming_active.clear()
+
+
+def handle_detect_job_name(params):
+    """Detect job name from the input path."""
+    if proxy_mod is None:
+        raise RuntimeError("Transcode module not loaded")
+
+    path = params.get("path")
+    if not path:
+        raise ValueError("Missing required parameter: path")
+
+    return {"job_name": detect_job_name(path)}
+
+
+def handle_reorganize_plan(params):
+    """Build a reorganization plan from scan results."""
+    if proxy_mod is None:
+        raise RuntimeError("Transcode module not loaded")
+
+    cards = _state.get("cards_raw", [])
+    path = params.get("path")
+    if not path:
+        raise ValueError("Missing required parameter: path")
+
+    if not cards:
+        # Run a scan first if needed
+        cards = scan_input_folder(path)
+        _state["cards_raw"] = cards
+
+    job_name = params.get("job_name") or None
+    plan = build_reorganize_plan(path, cards, job_name=job_name)
+    _state["reorg_plan"] = plan
+    return plan.to_dict()
+
+
+def handle_reorganize_execute(params, req_id):
+    """Execute a reorganization plan. Streams progress."""
+    if proxy_mod is None:
+        raise RuntimeError("Transcode module not loaded")
+
+    plan = _state.get("reorg_plan")
+    if not plan:
+        raise ValueError("No reorganization plan built. Run reorganize_plan first.")
+
+    # Allow overriding job name at execution time
+    job_name = params.get("job_name")
+    if job_name and job_name != plan.job_name:
+        # Rebuild the plan with the new job name
+        cards = _state.get("cards_raw", [])
+        path = params.get("path", str(Path(plan.root_path).parent))
+        plan = build_reorganize_plan(path, cards, job_name=job_name)
+        _state["reorg_plan"] = plan
+
+    total = len(plan.moves)
+    _write_json({
+        "id": req_id,
+        "progress": {
+            "pct": 0,
+            "message": f"Starting reorganization: {total} folders to move",
+            "step": 0,
+            "total": total,
+        },
+    })
+
+    try:
+        result = execute_reorganize(plan, progress_callback=_make_progress_callback(req_id, "Moved"))
+        return result
+    finally:
+        _streaming_active.clear()
+
+
+def handle_reorganize_undo(params, req_id):
+    """Undo a reorganization by reversing all moves from the log."""
+    if proxy_mod is None:
+        raise RuntimeError("Transcode module not loaded")
+
+    log_path = params.get("log_path")
+    if not log_path:
+        raise ValueError("log_path is required")
+
+    _write_json({
+        "id": req_id,
+        "progress": {
+            "pct": 0,
+            "message": "Starting undo...",
+            "step": 0,
+            "total": 0,
+        },
+    })
+
+    try:
+        result = undo_reorganize(log_path, progress_callback=_make_progress_callback(req_id, "Restored"))
+        return result
+    finally:
+        _streaming_active.clear()
 
 
 def handle_cancel(params):
@@ -341,6 +459,8 @@ METHODS = {
     "ping": handle_ping,
     "scan": handle_scan,
     "preflight": handle_preflight,
+    "detect_job_name": handle_detect_job_name,
+    "reorganize_plan": handle_reorganize_plan,
 }
 
 # Methods that can be handled while a render is in progress (thread-safe)
@@ -352,6 +472,8 @@ INTERRUPT_METHODS = {
 # Streaming methods that send progress before the final result
 STREAMING_METHODS = {
     "render": handle_render,
+    "reorganize_execute": handle_reorganize_execute,
+    "reorganize_undo": handle_reorganize_undo,
 }
 
 
@@ -399,21 +521,21 @@ def main():
         # If a render is active, only allow interrupt methods.
         # Interrupt methods are handled immediately on the main thread
         # (the render runs in its own thread).
-        if _render_active.is_set() and method in INTERRUPT_METHODS:
+        if _streaming_active.is_set() and method in INTERRUPT_METHODS:
             response = process_request(request)
             _write_json(response)
             continue
 
         # For streaming methods, run in a thread so we can read interrupt requests.
-        # Set _render_active BEFORE starting the thread to prevent TOCTOU races.
+        # Set _streaming_active BEFORE starting the thread to prevent TOCTOU races.
         if method in STREAMING_METHODS:
-            if _render_active.is_set():
+            if _streaming_active.is_set():
                 # Already rendering — reject the duplicate request
                 _write_json({"id": request.get("id"), "error": {
-                    "code": -1, "message": "A render is already in progress"}})
+                    "code": -1, "message": "A streaming operation is already in progress"}})
                 continue
 
-            _render_active.set()
+            _streaming_active.set()
 
             def run_streaming(req):
                 response = process_request(req)
@@ -424,8 +546,8 @@ def main():
             continue
 
         # If render is active and this is NOT an interrupt method, wait for render to finish
-        if _render_active.is_set():
-            log.warning(f"Method '{method}' blocked while render is active, waiting...")
+        if _streaming_active.is_set():
+            log.warning(f"Method '{method}' blocked while streaming operation is active, waiting...")
             if render_thread and render_thread.is_alive():
                 render_thread.join()
                 render_thread = None

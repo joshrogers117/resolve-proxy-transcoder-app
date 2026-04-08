@@ -5,6 +5,8 @@ enum WorkflowStep: Equatable {
     case folderSelection
     case scanning
     case scanResults
+    case reorganizing
+    case reorganizeComplete
     case preflighting
     case preflightResults
     case rendering
@@ -135,6 +137,63 @@ struct CancelResponse: Codable {
     let cancelled: Bool
 }
 
+// MARK: - Reorganize Models
+
+struct ReorgMoveInfo: Codable, Identifiable {
+    let source: String
+    let destination: String
+    let mediaType: String
+    let cameraModel: String
+    let reel: String
+    let date: String
+    let fileCount: Int
+
+    var id: String { source }
+
+    enum CodingKeys: String, CodingKey {
+        case source, destination, reel, date
+        case mediaType = "media_type"
+        case cameraModel = "camera_model"
+        case fileCount = "file_count"
+    }
+}
+
+struct ReorgPlanResult: Codable {
+    let jobName: String
+    let rootPath: String
+    let moves: [ReorgMoveInfo]
+    let warnings: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case moves, warnings
+        case jobName = "job_name"
+        case rootPath = "root_path"
+    }
+}
+
+struct JobNameResult: Codable {
+    let jobName: String
+
+    enum CodingKeys: String, CodingKey {
+        case jobName = "job_name"
+    }
+}
+
+struct ReorgExecuteResult: Codable {
+    let success: Bool
+    let movesCompleted: Int
+    let totalMoves: Int
+    let errors: [String]
+    let logPath: String?
+
+    enum CodingKeys: String, CodingKey {
+        case success, errors
+        case movesCompleted = "moves_completed"
+        case totalMoves = "total_moves"
+        case logPath = "log_path"
+    }
+}
+
 // MARK: - App State
 
 @MainActor
@@ -156,6 +215,13 @@ final class AppState {
     var renderJobs: [JobProgress] = []
     var renderEtaSeconds: Int?
     var renderResult: RenderResult?
+
+    // Reorganize
+    var reorgPlan: ReorgPlanResult?
+    var reorgJobName: String = ""
+    var reorgProgress: Int = 0
+    var reorgMessage: String = ""
+    var reorgResult: ReorgExecuteResult?
 
     // Resolve connection
     var resolveConnected: Bool = false
@@ -279,6 +345,111 @@ final class AppState {
         }
     }
 
+    // MARK: - Reorganize Actions
+
+    func detectJobName() async {
+        guard let folder = selectedFolder else { return }
+        do {
+            let result: JobNameResult = try await bridge.send(
+                method: "detect_job_name",
+                params: ["path": folder.path]
+            )
+            reorgJobName = result.jobName
+        } catch {
+            // Fallback to folder name
+            reorgJobName = folder.lastPathComponent
+        }
+    }
+
+    func buildReorgPlan(jobName: String? = nil) async {
+        guard let folder = selectedFolder else { return }
+        errorMessage = nil
+
+        do {
+            var params: [String: Any] = ["path": folder.path]
+            if let jobName, !jobName.isEmpty {
+                params["job_name"] = jobName
+            }
+
+            let plan: ReorgPlanResult = try await bridge.send(
+                method: "reorganize_plan",
+                params: params
+            )
+            reorgPlan = plan
+            reorgJobName = plan.jobName
+        } catch {
+            errorMessage = error.localizedDescription
+            step = .error
+        }
+    }
+
+    func executeReorganize() async {
+        guard reorgPlan != nil else { return }
+        step = .reorganizing
+        reorgProgress = 0
+        reorgMessage = "Starting reorganization..."
+        reorgResult = nil
+        errorMessage = nil
+
+        do {
+            var params: [String: Any] = [:]
+            if let folder = selectedFolder {
+                params["path"] = folder.path
+            }
+            if !reorgJobName.isEmpty {
+                params["job_name"] = reorgJobName
+            }
+
+            let result: ReorgExecuteResult = try await bridge.sendStreaming(
+                method: "reorganize_execute",
+                params: params
+            ) { [weak self] update in
+                self?.reorgProgress = update.pct
+                self?.reorgMessage = update.message
+            }
+
+            reorgResult = result
+            reorgProgress = 100
+            reorgMessage = "Reorganization complete"
+            step = .reorganizeComplete
+        } catch {
+            errorMessage = error.localizedDescription
+            step = .error
+        }
+    }
+
+    func undoReorganize() async {
+        guard let logPath = reorgResult?.logPath else { return }
+        step = .reorganizing
+        reorgProgress = 0
+        reorgMessage = "Undoing reorganization..."
+        reorgResult = nil
+        errorMessage = nil
+
+        do {
+            let result: ReorgExecuteResult = try await bridge.sendStreaming(
+                method: "reorganize_undo",
+                params: ["log_path": logPath]
+            ) { [weak self] update in
+                self?.reorgProgress = update.pct
+                self?.reorgMessage = update.message
+            }
+
+            if result.success {
+                // Undo succeeded — go back to folder selection to re-scan
+                reset()
+            } else {
+                reorgResult = result
+                reorgProgress = 100
+                reorgMessage = "Undo completed with errors"
+                step = .reorganizeComplete
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+            step = .error
+        }
+    }
+
     func cancelRender() async {
         do {
             let _: CancelResponse = try await bridge.send(method: "cancel")
@@ -293,6 +464,11 @@ final class AppState {
         selectedFolder = nil
         cards = []
         preflightResult = nil
+        reorgPlan = nil
+        reorgJobName = ""
+        reorgProgress = 0
+        reorgMessage = ""
+        reorgResult = nil
         renderProgress = 0
         renderMessage = ""
         renderTimelines = []

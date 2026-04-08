@@ -28,6 +28,7 @@ import os
 import sys
 import re
 import json
+import itertools
 import shutil
 import argparse
 import logging
@@ -159,15 +160,15 @@ SKIP_EXTENSIONS = {
 }
 
 # Clip filename → card ID pattern
-# Matches: A001C001..., B005C009..., C005C001...
-CLIP_CARD_PATTERN = re.compile(r'^([A-Z]\d{3,4})C\d{3,4}', re.IGNORECASE)
+# Matches: A001C001..., B005C009..., C005C001..., A_0003C059...
+CLIP_CARD_PATTERN = re.compile(r'^([A-Z]_?\d{3,4})C\d{3,4}', re.IGNORECASE)
 
 # RED clip filename → card ID pattern
 # RED uses underscore separator: A001_C001_0101AB.R3D
 RED_CLIP_PATTERN = re.compile(r'^([A-Z]\d{3,4})_C\d{3,4}', re.IGNORECASE)
 
-# Canon card folder prefix pattern: "Canon" + card ID
-CANON_CARD_PATTERN = re.compile(r'^Canon([A-Z]\d{3,4})$', re.IGNORECASE)
+# Canon card folder prefix pattern: "Canon" + card ID (with optional underscore)
+CANON_CARD_PATTERN = re.compile(r'^Canon([A-Z]_?\d{3,4})$', re.IGNORECASE)
 
 # Minimum clip duration in seconds to not be considered a phantom clip
 MIN_CLIP_DURATION_SEC = 1.0
@@ -272,9 +273,9 @@ class RenderResult:
 
 # Canon model name → friendly label mapping
 CANON_MODEL_MAP = {
+    "EOS C500 Mark II": "C500Mk2",
     "EOS C300 Mark III": "C300Mk3",
     "EOS C300 Mark II": "C300Mk2",
-    "EOS C500 Mark II": "C500Mk2",
     "EOS C400": "C400",
     "EOS C200": "C200",
     "EOS C70": "C70",
@@ -558,6 +559,61 @@ def detect_canon_model_from_xml(mxf_path: str) -> Optional[str]:
             return CANON_MODEL_MAP.get(model_name, model_name)
     except Exception:
         pass
+
+    # Fallback: check INDEX.MIF in the same CLIPS folder
+    return _detect_canon_model_from_mif(mxf_path)
+
+
+# Cache: CLIPS folder path → model from MIF (avoid re-reading per clip)
+_mif_cache: Dict[str, Optional[str]] = {}
+
+
+def _detect_canon_model_from_mif(mxf_path: str) -> Optional[str]:
+    """
+    Read Canon camera model from INDEX.MIF in the same CLIPS folder.
+    MIF files contain the model as a null-terminated string after 'EOS'.
+    Works for C400, R5, R5C, C500Mk2, and other Canon XF-AVC cameras
+    where the XML sidecars use generic NewsML-G2 format without model info.
+    """
+    clips_dir = Path(mxf_path).parent
+    cache_key = str(clips_dir)
+    if cache_key in _mif_cache:
+        return _mif_cache[cache_key]
+
+    mif_path = clips_dir / "INDEX.MIF"
+    if not mif_path.exists():
+        _mif_cache[cache_key] = None
+        return None
+
+    try:
+        with open(mif_path, 'rb') as f:
+            # Read first 64KB — model string is in the header area
+            data = f.read(65536)
+
+        # Search for 'EOS ' (with trailing space) to reduce false positives
+        # in binary data. Canon models are always "EOS <model>".
+        idx = data.find(b'EOS ')
+        if idx < 0:
+            _mif_cache[cache_key] = None
+            return None
+
+        # Read null-terminated string starting at 'EOS', bounded to 100 bytes
+        try:
+            end = data.index(0, idx, idx + 100)
+        except ValueError:
+            end = idx + 30
+        model_str = data[idx:end].decode('ascii', errors='ignore').strip()
+
+        # Only accept if it matches a known Canon model
+        if model_str and model_str in CANON_MODEL_MAP:
+            result = CANON_MODEL_MAP[model_str]
+            _mif_cache[cache_key] = result
+            log.info(f"MIF detection: '{model_str}' → '{result}' from {mif_path}")
+            return result
+    except Exception as e:
+        log.debug(f"MIF detection failed for {mif_path}: {e}")
+
+    _mif_cache[cache_key] = None
     return None
 
 
@@ -579,11 +635,11 @@ def extract_card_id_from_filename(filename: str) -> Optional[str]:
     # Standard pattern: A001C001... (ARRI, Canon, Sony)
     match = CLIP_CARD_PATTERN.match(stem)
     if match:
-        return match.group(1).upper()
+        return match.group(1).upper().replace('_', '')
     # RED pattern: A001_C001... (underscore separator)
     match = RED_CLIP_PATTERN.match(stem)
     if match:
-        return match.group(1).upper()
+        return match.group(1).upper().replace('_', '')
     return None
 
 
@@ -841,11 +897,11 @@ def scan_input_folder(input_path: str) -> List[CardInfo]:
         # Extract card ID from filename
         card_id = extract_card_id_from_filename(filename)
         if card_id is None:
-            # Try Canon card folder pattern (CanonA001, CanonB005)
+            # Try Canon card folder pattern (CanonA001, CanonB005, CanonA_0003)
             for parent in fp.parents:
                 canon_match = CANON_CARD_PATTERN.match(parent.name)
                 if canon_match:
-                    card_id = canon_match.group(1).upper()
+                    card_id = canon_match.group(1).upper().replace('_', '')
                     break
         if card_id is None:
             # Last resort: use the immediate parent folder name
@@ -958,6 +1014,683 @@ def _detect_existing_proxies(cards: List[CardInfo], scan_dir: Path):
         card.proxied_count = len(matched_stems)
         if card.proxied_count >= card.clip_count and card.clip_count > 0:
             card.already_proxied = True
+
+
+# ============================================================================
+# FOOTAGE REORGANIZATION
+# ============================================================================
+
+# Common drive name suffixes to strip when inferring job name
+_DRIVE_NAME_SUFFIXES = re.compile(
+    r'\s*[-_ ]*(backup|master|copy|archive|working|bak|dupe|clone)\s*$',
+    re.IGNORECASE,
+)
+
+# Reel/roll pattern: A001, B002, C003 etc. at start of folder name
+_REEL_PATTERN = re.compile(r'^([A-Z]\d{3,4})', re.IGNORECASE)
+
+# Sound roll pattern: "Sound Roll 001" etc.
+_SOUND_ROLL_PATTERN = re.compile(r'^Sound Roll\s+(\d+)', re.IGNORECASE)
+
+# Date patterns found in folder names
+_DATE_UNDERSCORE = re.compile(r'(\d{4})_(\d{2})_(\d{2})')  # 2026_03_31
+_DATE_COMPACT = re.compile(r'(20\d{6})')                     # 20260331
+
+# Sound Devices recorder patterns in folder names
+_SD_RECORDER_PATTERN = re.compile(
+    r'\b(833|633|688|664|mixpre[- ]?\d+|scorpio)\b', re.IGNORECASE
+)
+
+# Tentacle TrackE pattern
+_TRACKE_PATTERN = re.compile(r'\b(track\s*e)\b', re.IGNORECASE)
+
+# Audio extensions
+AUDIO_EXTENSIONS = {'.wav', '.bwf', '.aif', '.aiff', '.mp3'}
+
+
+@dataclass
+class ReorgMove:
+    """A single move operation in a reorganization plan."""
+    source: str          # absolute path to source folder (card folder or audio folder)
+    destination: str     # absolute path to destination folder
+    media_type: str      # "video" or "audio"
+    camera_model: str    # e.g., "C400", "833"
+    reel: str            # e.g., "B001", "Sound Roll 001"
+    date: str            # YYYYMMDD
+    file_count: int      # number of files in the folder tree
+
+
+@dataclass
+class ReorgPlan:
+    """Complete reorganization plan."""
+    job_name: str
+    root_path: str       # where the reorganized structure will be created
+    moves: List[ReorgMove] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return {
+            "job_name": self.job_name,
+            "root_path": self.root_path,
+            "moves": [
+                {
+                    "source": m.source,
+                    "destination": m.destination,
+                    "media_type": m.media_type,
+                    "camera_model": m.camera_model,
+                    "reel": m.reel,
+                    "date": m.date,
+                    "file_count": m.file_count,
+                }
+                for m in self.moves
+            ],
+            "warnings": self.warnings,
+        }
+
+
+def detect_job_name(input_path: str) -> str:
+    """
+    Try to infer a job name from the volume name or top-level folder.
+    Strips common suffixes like 'Backup', 'Master', etc.
+    """
+    p = Path(input_path).resolve()
+
+    # If input is on an external volume, use the volume name
+    parts = p.parts
+    if len(parts) >= 3 and parts[1] == "Volumes":
+        volume_name = parts[2]
+        cleaned = _DRIVE_NAME_SUFFIXES.sub('', volume_name).strip()
+        if cleaned:
+            return cleaned
+
+    # Otherwise use the top-level folder name provided
+    cleaned = _DRIVE_NAME_SUFFIXES.sub('', p.name).strip()
+    return cleaned or p.name
+
+
+def _count_files_in_tree(path: str) -> int:
+    """Count all files recursively in a directory."""
+    count = 0
+    for _, _, files in os.walk(path):
+        count += len(files)
+    return count
+
+
+def _extract_date_from_ancestors(path: Path) -> Optional[str]:
+    """
+    Walk up from a path looking for a date in folder names.
+    Returns YYYYMMDD format or None.
+    """
+    for parent in itertools.chain([path], path.parents):
+        name = parent.name
+        # Try YYYY_MM_DD format
+        m = _DATE_UNDERSCORE.search(name)
+        if m:
+            return f"{m.group(1)}{m.group(2)}{m.group(3)}"
+        # Try YYYYMMDD format
+        m = _DATE_COMPACT.search(name)
+        if m:
+            return m.group(1)
+    return None
+
+
+
+def _detect_recorder_model(audio_folder: Path) -> str:
+    """
+    Detect audio recorder model from folder names or metadata.
+    Walks through ancestor and child folder names looking for known recorder patterns.
+    """
+    # Check the folder itself and ancestors
+    search_names = [audio_folder.name] + [p.name for p in audio_folder.parents]
+
+    for name in search_names:
+        m = _SD_RECORDER_PATTERN.search(name)
+        if m:
+            return m.group(1).replace('-', '').replace(' ', '')
+        m = _TRACKE_PATTERN.search(name)
+        if m:
+            return "TrackE"
+
+    # Check child folders (recorder card often named like "833 SD1")
+    try:
+        for child in audio_folder.iterdir():
+            if child.is_dir():
+                m = _SD_RECORDER_PATTERN.search(child.name)
+                if m:
+                    return m.group(1).replace('-', '').replace(' ', '')
+                m = _TRACKE_PATTERN.search(child.name)
+                if m:
+                    return "TrackE"
+    except OSError:
+        pass
+
+    # Check for SDINFO.JSON in subdirectories
+    for root, dirs, files in os.walk(str(audio_folder)):
+        if "SDINFO.JSON" in files or "SDINFO.json" in files:
+            # Sound Devices recorder — model is often in parent folder name
+            sd_folder = Path(root).parent
+            m = _SD_RECORDER_PATTERN.search(sd_folder.name)
+            if m:
+                return m.group(1).replace('-', '').replace(' ', '')
+            return "SoundDevices"
+        # Don't recurse too deep — prune subdirs instead of breaking
+        if len(Path(root).relative_to(audio_folder).parts) > 3:
+            dirs[:] = []
+
+    return "Unknown_Recorder"
+
+
+def _find_audio_folders(
+    input_path: str,
+    exclude_paths: Optional[List[str]] = None,
+) -> List[dict]:
+    """
+    Scan for audio folders containing WAV/BWF files.
+    exclude_paths: list of absolute paths to skip (e.g., video card folders).
+    Returns list of dicts with keys: path, recorder_model, reel, date, file_count
+    """
+    results = []
+    input_dir = Path(input_path).resolve()
+    exclude_resolved = [Path(p).resolve() for p in (exclude_paths or [])]
+
+    # Walk the tree looking for directories that contain audio files
+    audio_dirs: set = set()
+
+    for root, dirs, files in os.walk(input_path):
+        root_path = Path(root).resolve()
+
+        # Skip hidden dirs, proxy dirs, report dirs
+        dirs[:] = [d for d in dirs
+                   if not d.startswith('.')
+                   and not d.endswith('_Proxy')
+                   and not d.endswith('_Reports')]
+
+        # Skip directories inside excluded paths (video card trees)
+        if any(root_path == ep or root_path.is_relative_to(ep)
+               for ep in exclude_resolved):
+            dirs[:] = []
+            continue
+
+        has_audio = any(
+            os.path.splitext(f)[1].lower() in AUDIO_EXTENSIONS
+            for f in files
+        )
+        if has_audio:
+            audio_dirs.add(root)
+
+    # For each audio directory, find the highest-level folder that represents
+    # a logical audio "card" — walk up until we find a reel/roll folder
+    processed_roots: set = set()
+
+    for audio_dir in sorted(audio_dirs):
+        audio_path = Path(audio_dir).resolve()
+
+        # Find the "card root" — the roll folder or the highest folder
+        # that's still within the input path and contains audio
+        card_root = audio_path
+        for parent in audio_path.parents:
+            if parent == input_dir or not parent.is_relative_to(input_dir):
+                break
+            # Check if this parent has a sound-roll or reel-like name
+            if (_SOUND_ROLL_PATTERN.match(parent.name)
+                    or _REEL_PATTERN.match(parent.name)):
+                card_root = parent
+                break
+            # Also check for recorder model in folder name (e.g., "833 SD1")
+            if _SD_RECORDER_PATTERN.search(parent.name):
+                card_root = parent
+                break
+
+        # Skip if already processed as part of a higher-level folder
+        skip = False
+        for p in processed_roots:
+            p_path = Path(p)
+            if card_root == p_path or card_root.is_relative_to(p_path):
+                skip = True
+                break
+        if skip:
+            continue
+        processed_roots.add(str(card_root))
+
+        # Extract metadata
+        recorder = _detect_recorder_model(card_root)
+        date = _extract_date_from_ancestors(card_root)
+        reel_match = _SOUND_ROLL_PATTERN.match(card_root.name)
+        if reel_match:
+            reel = f"Sound Roll {reel_match.group(1)}"
+        else:
+            reel_match = _REEL_PATTERN.match(card_root.name)
+            reel = reel_match.group(1).upper() if reel_match else card_root.name
+
+        results.append({
+            "path": str(card_root),
+            "recorder_model": recorder,
+            "reel": reel,
+            "date": date,
+            "file_count": _count_files_in_tree(str(card_root)),
+            "is_mp3_card": False,
+        })
+
+    return results
+
+
+def build_reorganize_plan(
+    input_path: str,
+    cards: List[CardInfo],
+    job_name: Optional[str] = None,
+) -> ReorgPlan:
+    """
+    Build a reorganization plan from scan results.
+    Does NOT move anything — just computes source → destination mappings.
+    """
+    input_dir = Path(input_path).resolve()
+
+    if not job_name:
+        job_name = detect_job_name(input_path)
+
+    plan = ReorgPlan(
+        job_name=job_name,
+        root_path=str(input_dir / job_name),
+    )
+
+    # --- Video cards ---
+    for card in cards:
+        card_path = Path(card.card_folder)
+        date = _extract_date_from_ancestors(card_path)
+
+        # Reel: always use the card ID from the camera's own metadata.
+        # DIT folder names (e.g., "B001_...") can contradict the camera's
+        # actual unit designation (e.g., CanonA_0003 → card A, not B).
+        # The card ID is authoritative because it comes from the camera itself.
+        reel = card.card_id
+
+        if not date:
+            # Fallback: use modification time of first clip
+            if card.clips:
+                try:
+                    mtime = os.path.getmtime(card.clips[0].path)
+                    date = datetime.fromtimestamp(mtime).strftime('%Y%m%d')
+                except OSError:
+                    pass
+
+        if not date:
+            date = "Unknown_Date"
+            plan.warnings.append(
+                f"Could not determine date for card {card.card_id} "
+                f"({card.camera_type}). Using '{date}'."
+            )
+
+        camera_model = card.camera_label or card.camera_type
+
+        # Card folder goes directly under camera model — the card folder name
+        # already contains the reel identity (e.g., CanonA_0003).
+        camera_dir = input_dir / job_name / date / "Videos" / camera_model
+        dest = camera_dir / card_path.name
+        file_count = _count_files_in_tree(str(card_path))
+
+        plan.moves.append(ReorgMove(
+            source=str(card_path),
+            destination=str(dest),
+            media_type="video",
+            camera_model=camera_model,
+            reel=reel,
+            date=date,
+            file_count=file_count,
+        ))
+
+        # Look for associated report folders (ShotPut, Silverstack, etc.)
+        # Only move the card-level report (sibling of the card folder itself).
+        # Wrapper-level reports (e.g., B001_jobname_date_Reports) are left in
+        # place — they belong to the DIT's offload job, not the camera card.
+        reports_folder = card_path.parent / f"{card_path.name}_Reports"
+        if reports_folder.is_dir():
+            report_dest = camera_dir / reports_folder.name
+            plan.moves.append(ReorgMove(
+                source=str(reports_folder),
+                destination=str(report_dest),
+                media_type="video",
+                camera_model=camera_model,
+                reel=reel,
+                date=date,
+                file_count=_count_files_in_tree(str(reports_folder)),
+            ))
+
+    # --- Audio folders (exclude video card paths to avoid double-targeting) ---
+    video_card_paths = [str(Path(c.card_folder)) for c in cards]
+    audio_folders = _find_audio_folders(input_path, exclude_paths=video_card_paths)
+
+    # MP3-only folders from a recorder's second SD card won't have recorder
+    # clues in their path. Match them to a known recorder on the same date.
+    # First pass: collect known recorders by date.
+    known_by_date: Dict[str, str] = {}
+    for af in audio_folders:
+        if af["recorder_model"] != "Unknown_Recorder" and af["date"]:
+            known_by_date.setdefault(af["date"], af["recorder_model"])
+
+    # Second pass: fix unknowns and build moves.
+    for af in audio_folders:
+        if af["recorder_model"] == "Unknown_Recorder" and af["date"]:
+            all_mp3 = all(
+                os.path.splitext(f)[1].lower() == '.mp3'
+                for root, _, files in os.walk(af["path"])
+                for f in files if not f.startswith('.')
+            )
+            if all_mp3 and af["date"] in known_by_date:
+                af["recorder_model"] = known_by_date[af["date"]]
+                af["is_mp3_card"] = True
+
+    for af in audio_folders:
+        date = af["date"] or "Unknown_Date"
+        if not af["date"]:
+            plan.warnings.append(
+                f"Could not determine date for audio folder "
+                f"'{Path(af['path']).name}'. Using '{date}'."
+            )
+
+        audio_path = Path(af["path"])
+        audio_dir = input_dir / job_name / date / "Audio" / af["recorder_model"]
+        # MP3 companion cards get a descriptive folder name instead of
+        # the original (often just a date like "2026_03_31")
+        if af["is_mp3_card"]:
+            dest_name = f"{af['recorder_model']} MP3"
+            reel = dest_name
+        else:
+            dest_name = audio_path.name
+            reel = af["reel"]
+        dest = audio_dir / dest_name
+
+        plan.moves.append(ReorgMove(
+            source=af["path"],
+            destination=str(dest),
+            media_type="audio",
+            camera_model=af["recorder_model"],
+            reel=reel,
+            date=date,
+            file_count=af["file_count"],
+        ))
+
+        # Audio report folders — sibling of the audio card folder only
+        reports_folder = audio_path.parent / f"{audio_path.name}_Reports"
+        if reports_folder.is_dir():
+            report_dest = audio_dir / reports_folder.name
+            plan.moves.append(ReorgMove(
+                source=str(reports_folder),
+                destination=str(report_dest),
+                media_type="audio",
+                camera_model=af["recorder_model"],
+                reel=af["reel"],
+                date=date,
+                file_count=_count_files_in_tree(str(reports_folder)),
+            ))
+
+    # --- Validate no duplicate destinations ---
+    seen_dests: Dict[str, str] = {}  # dest → source that claimed it
+    for move in plan.moves:
+        if move.destination in seen_dests:
+            # Disambiguate with a counter suffix
+            base_dest = move.destination
+            counter = 2
+            while move.destination in seen_dests:
+                move.destination = f"{base_dest}_{counter}"
+                counter += 1
+            plan.warnings.append(
+                f"Destination conflict: '{Path(move.source).name}' "
+                f"renamed to '{Path(move.destination).name}' to avoid collision."
+            )
+        seen_dests[move.destination] = move.source
+
+    return plan
+
+
+def _verify_same_filesystem(source: str, destination: str) -> bool:
+    """Check that source and destination are on the same filesystem."""
+    # Create the destination parent if needed to check the filesystem
+    dest_check = Path(destination)
+    while not dest_check.exists():
+        dest_check = dest_check.parent
+    return os.stat(source).st_dev == os.stat(str(dest_check)).st_dev
+
+
+def _remove_empty_dirs(root_dir: str, ignore_files: set = frozenset()):
+    """Walk bottom-up and remove directories that contain only ignorable files.
+    Removes the root_dir itself if it ends up empty."""
+    for dirpath, dirnames, filenames in os.walk(root_dir, topdown=False):
+        significant = [f for f in filenames if f not in ignore_files]
+        # Check actual children on disk — dirnames from os.walk may be stale
+        # after we've already removed child dirs in earlier iterations
+        try:
+            actual_children = [
+                d for d in os.listdir(dirpath)
+                if d not in ignore_files and os.path.isdir(os.path.join(dirpath, d))
+            ]
+        except OSError:
+            continue
+        if significant or actual_children:
+            continue
+        try:
+            for f in filenames:
+                os.remove(os.path.join(dirpath, f))
+            os.rmdir(dirpath)
+        except OSError:
+            pass
+
+
+def execute_reorganize(
+    plan: ReorgPlan,
+    progress_callback: Optional[callable] = None,
+) -> dict:
+    """
+    Execute a reorganization plan.
+    1. Validates all moves
+    2. Creates empty directory structure
+    3. Moves card folders via os.rename (atomic on same filesystem)
+    4. Cleans up empty directories
+    5. Writes operation log
+
+    Returns dict with 'success', 'moves_completed', 'errors', 'log_path'.
+    """
+
+    errors = []
+    completed_moves = []
+    log_entries = []
+
+    # --- Validation ---
+    for move in plan.moves:
+        if not os.path.isdir(move.source):
+            errors.append(f"Source not found: {move.source}")
+            continue
+
+        if os.path.exists(move.destination):
+            errors.append(
+                f"Destination already exists: {move.destination}"
+            )
+            continue
+
+        if not _verify_same_filesystem(move.source, move.destination):
+            errors.append(
+                f"Cross-filesystem move not supported: "
+                f"{move.source} → {move.destination}"
+            )
+
+    if errors:
+        return {
+            "success": False,
+            "moves_completed": 0,
+            "errors": errors,
+            "log_path": None,
+        }
+
+    # --- Create empty directory structure ---
+    for move in plan.moves:
+        dest_parent = os.path.dirname(move.destination)
+        os.makedirs(dest_parent, exist_ok=True)
+
+    # --- Execute moves ---
+    total = len(plan.moves)
+    for i, move in enumerate(plan.moves):
+        try:
+            os.rename(move.source, move.destination)
+            completed_moves.append(move)
+            log_entries.append({
+                "timestamp": datetime.now().isoformat(),
+                "action": "move",
+                "source": move.source,
+                "destination": move.destination,
+                "media_type": move.media_type,
+                "camera_model": move.camera_model,
+                "reel": move.reel,
+                "date": move.date,
+                "file_count": move.file_count,
+            })
+            if progress_callback:
+                progress_callback({
+                    "step": i + 1,
+                    "total": total,
+                    "action": "moved",
+                    "source": os.path.basename(move.source),
+                    "destination": move.destination,
+                    "media_type": move.media_type,
+                })
+        except OSError as e:
+            err_msg = f"Failed to move {move.source}: {e}"
+            errors.append(err_msg)
+            log.error(err_msg)
+            # Don't abort — continue with remaining moves
+            log_entries.append({
+                "timestamp": datetime.now().isoformat(),
+                "action": "error",
+                "source": move.source,
+                "destination": move.destination,
+                "error": str(e),
+            })
+
+    # --- Clean up empty directories ---
+    # Can't use _remove_empty_dirs here because we need to skip the reorg root
+    # (destination tree) and track which dirs were cleaned for the undo log.
+    input_dir = Path(plan.root_path).parent
+    reorg_root = Path(plan.root_path)
+    cleaned_dirs = []
+    for dirpath, dirnames, filenames in os.walk(str(input_dir), topdown=False):
+        dp = Path(dirpath)
+        if dp == input_dir or dp == reorg_root or dp.is_relative_to(reorg_root):
+            continue
+        significant = [f for f in filenames if f != '.DS_Store']
+        # Check actual children on disk — dirnames may be stale after earlier removals
+        try:
+            actual_children = [
+                d for d in os.listdir(dirpath)
+                if d != '.DS_Store' and os.path.isdir(os.path.join(dirpath, d))
+            ]
+        except OSError:
+            continue
+        if significant or actual_children:
+            continue
+        try:
+            for f in filenames:
+                os.remove(os.path.join(dirpath, f))
+            os.rmdir(dirpath)
+            cleaned_dirs.append(dirpath)
+        except OSError:
+            pass
+
+    # --- Write operation log ---
+    log_path = os.path.join(plan.root_path, "_reorganize_log.json")
+    try:
+        os.makedirs(os.path.dirname(log_path), exist_ok=True)
+        log_data = {
+            "timestamp": datetime.now().isoformat(),
+            "job_name": plan.job_name,
+            "root_path": plan.root_path,
+            "moves": log_entries,
+            "cleaned_dirs": cleaned_dirs,
+            "errors": errors,
+        }
+        with open(log_path, 'w') as f:
+            json.dump(log_data, f, indent=2)
+    except OSError as e:
+        log.error(f"Failed to write reorganize log: {e}")
+        log_path = None
+
+    return {
+        "success": len(errors) == 0,
+        "moves_completed": len(completed_moves),
+        "total_moves": total,
+        "errors": errors,
+        "log_path": log_path,
+    }
+
+
+def undo_reorganize(
+    log_path: str,
+    progress_callback: Optional[callable] = None,
+) -> dict:
+    """
+    Undo a reorganization by reading its log and reversing all moves.
+    1. Reads _reorganize_log.json
+    2. Moves folders back: destination → source (recreating parent dirs as needed)
+    3. Removes the now-empty reorganized directory structure
+
+    Returns dict with 'success', 'moves_completed', 'total_moves', 'errors'.
+    """
+    if not os.path.isfile(log_path):
+        return {
+            "success": False,
+            "moves_completed": 0,
+            "total_moves": 0,
+            "errors": [f"Log file not found: {log_path}"],
+        }
+
+    with open(log_path, 'r') as f:
+        log_data = json.load(f)
+
+    moves = [m for m in log_data.get("moves", []) if m.get("action") == "move"]
+    cleaned_dirs = log_data.get("cleaned_dirs", [])
+    reorg_root = log_data.get("root_path", "")
+
+    errors = []
+
+    # --- Recreate directories that were removed during the original reorg ---
+    # Sort shallowest-first so parent dirs are created before children
+    for d in sorted(cleaned_dirs, key=lambda p: len(Path(p).parts)):
+        try:
+            os.makedirs(d, exist_ok=True)
+        except OSError as e:
+            errors.append(f"Failed to recreate directory {d}: {e}")
+
+    # --- Reverse the moves (destination → source) ---
+    total = len(moves)
+    completed = 0
+    for i, move in enumerate(moves):
+        src = move["destination"]
+        dst = move["source"]
+        try:
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            os.rename(src, dst)
+            completed += 1
+        except OSError as e:
+            errors.append(f"Failed to restore {src} → {dst}: {e}")
+
+        if progress_callback:
+            progress_callback({
+                "step": i + 1,
+                "total": total,
+                "action": "restored",
+                "source": os.path.basename(dst),
+                "destination": dst,
+                "media_type": move.get("media_type", ""),
+            })
+
+    # --- Clean up the reorganized directory structure ---
+    if reorg_root and os.path.isdir(reorg_root):
+        _remove_empty_dirs(reorg_root, ignore_files={'.DS_Store', '_reorganize_log.json'})
+
+    return {
+        "success": len(errors) == 0,
+        "moves_completed": completed,
+        "total_moves": total,
+        "errors": errors,
+        "log_path": None,
+    }
 
 
 # ============================================================================
@@ -1217,16 +1950,20 @@ def read_clip_properties(resolve, clips: List[MediaClip]) -> List[MediaClip]:
         # Codec
         clip.codec = str(props.get("Video Codec", props.get("Codec", "")))
 
-        # Camera model from Resolve metadata — refine the camera type
-        camera = props.get("Camera #", props.get("Camera Type", ""))
+        # Camera model from Resolve metadata — refine the camera type.
+        # Prefer "Camera Type" (full model like "Canon EOS C400") over
+        # "Camera #" (often just the unit letter like "A").
+        camera = props.get("Camera Type", "") or props.get("Camera #", "")
         if camera:
             camera_str = str(camera).strip()
-            # Try to map to a friendly model name
             refined = detect_model_from_resolve_metadata(camera_str, clip.camera_type)
             if refined:
                 clip.camera_type = refined
-            elif camera_str:
-                # Use raw Resolve string if no mapping exists
+            elif clip.camera_type in CAMERA_STRUCTURES:
+                # Only use the raw Resolve string when camera_type is still
+                # a generic classification (e.g., "Canon_MXF", "ARRI").
+                # If sidecar/MIF detection already refined it to a specific
+                # model like "C400", don't overwrite it.
                 clip.camera_type = camera_str
 
     # Cleanup temp project
