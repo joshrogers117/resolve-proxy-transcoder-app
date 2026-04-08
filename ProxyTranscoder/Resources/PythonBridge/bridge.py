@@ -37,12 +37,15 @@ logging.basicConfig(stream=sys.stderr, level=logging.INFO,
                     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 log = logging.getLogger("bridge")
 
-# Also write to a file for debugging
-_debug_log_path = os.path.expanduser("~/Desktop/proxy-transcoder-debug.log")
-_file_handler = logging.FileHandler(_debug_log_path, mode='w')
-_file_handler.setLevel(logging.DEBUG)
-_file_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
-logging.getLogger().addHandler(_file_handler)
+# Also write to a file for debugging (non-fatal if path is unwritable)
+try:
+    _debug_log_path = os.path.expanduser("~/Desktop/proxy-transcoder-debug.log")
+    _file_handler = logging.FileHandler(_debug_log_path, mode='w')
+    _file_handler.setLevel(logging.DEBUG)
+    _file_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+    logging.getLogger().addHandler(_file_handler)
+except OSError:
+    pass  # Desktop unwritable — stderr logging still works
 
 # Import the transcode module from the same directory
 SCRIPT_DIR = Path(__file__).parent
@@ -110,6 +113,27 @@ def _make_progress_callback(req_id, verb):
     return callback
 
 
+def _serialize_detection(detection):
+    """Convert CameraDetectionResult to JSON-safe dict."""
+    if detection is None:
+        return None
+    return {
+        "confidence": detection.confidence,
+        "camera_type": detection.camera_type,
+        "camera_label": detection.camera_label,
+        "evidence": [
+            {"method": e.method, "source": e.source, "confidence": e.confidence}
+            for e in (detection.evidence or [])
+        ],
+        "candidates": [
+            {"camera_type": ct, "camera_label": cl}
+            for ct, cl in (detection.candidates or [])
+        ],
+        "conflict_reason": getattr(detection, "conflict_reason", None),
+        "media_kind": getattr(detection, "media_kind", "video"),
+    }
+
+
 def serialize_card(card):
     """Convert CardInfo to JSON-safe dict."""
     return {
@@ -120,6 +144,14 @@ def serialize_card(card):
         "clip_count": len(card.clips),
         "already_proxied": getattr(card, "already_proxied", False),
         "proxied_count": getattr(card, "proxied_count", 0),
+        # Detection evidence (Phase 1)
+        "detection": _serialize_detection(getattr(card, "detection", None)),
+        # Card identity collision tracking (Phase 2)
+        "offload_index": getattr(card, "offload_index", None),
+        "collision_warning": getattr(card, "collision_warning", None),
+        # Proxy status (Phase 3): "none", "partial", "complete"
+        "proxy_status": getattr(card, "proxy_status", "none"),
+        "proxy_folder": getattr(card, "proxy_folder", None),
         "clips": [
             {
                 "filename": c.filename,
@@ -224,9 +256,15 @@ def handle_preflight(params):
         # Update card-level camera_type/label from the refined clip data
         if card.clips:
             refined_type = card.clips[0].camera_type
-            if refined_type and refined_type != card.camera_type:
-                card.camera_type = refined_type
-                card.camera_label = refined_type
+            if refined_type and refined_type != card.camera_label:
+                # Only overwrite if current type is still a generic classification
+                if card.camera_type in ("Canon_MXF", "Canon_CRM", "Canon_MP4",
+                                        "ARRI", "Sony", "RED", "Blackmagic"):
+                    card.camera_type = refined_type
+                    card.camera_label = refined_type
+                    # Propagate detection from first clip to card level
+                    if card.clips[0].detection:
+                        card.detection = card.clips[0].detection
 
     # Run preflight
     source_path = str(Path(cards[0].card_folder).parent)
@@ -253,6 +291,7 @@ def handle_preflight(params):
         "camera_summary": camera_summary,
         "cards": [serialize_card(c) for c in cards],
         "output_path": output_path,
+        "skipped_cards": getattr(pf, "skipped_cards", []),
     }
 
 
@@ -316,26 +355,24 @@ def handle_render(params, req_id):
                 "progress": progress_data,
             })
 
-        # Render
+        # Render — pass output_mode for alternate destination support
+        output_mode = params.get("output_mode", "sibling")
         results = render_proxies(
             resolve, specs, output_path,
             auto_render=True,
             progress_callback=progress_callback,
+            output_mode=output_mode,
         )
 
-        # Post-render cleanup
-        cleaned = []
-        for r in results:
-            cleaned.append(_post_render_cleanup(r))
-
-        total_rendered = sum(r.output_clip_count for r in cleaned)
+        # Results already have post-render cleanup applied by render_proxies()
+        total_rendered = sum(r.output_clip_count for r in results)
         total_failed = sum(
             r.source_clip_count - r.output_clip_count
-            for r in cleaned
+            for r in results
         )
 
         return {
-            "results": [serialize_render_result(r) for r in cleaned],
+            "results": [serialize_render_result(r) for r in results],
             "total_rendered": total_rendered,
             "total_failed": total_failed,
         }

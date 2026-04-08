@@ -14,6 +14,42 @@ enum WorkflowStep: Equatable {
     case error
 }
 
+// MARK: - Detection Models
+
+struct EvidenceItem: Codable {
+    let method: String
+    let source: String
+    let confidence: String
+}
+
+struct CameraCandidate: Codable {
+    let cameraType: String
+    let cameraLabel: String
+
+    enum CodingKeys: String, CodingKey {
+        case cameraType = "camera_type"
+        case cameraLabel = "camera_label"
+    }
+}
+
+struct DetectionInfo: Codable {
+    let confidence: String
+    let cameraType: String
+    let cameraLabel: String
+    let evidence: [EvidenceItem]
+    let candidates: [CameraCandidate]
+    let conflictReason: String?
+    let mediaKind: String?
+
+    enum CodingKeys: String, CodingKey {
+        case confidence, evidence, candidates
+        case cameraType = "camera_type"
+        case cameraLabel = "camera_label"
+        case conflictReason = "conflict_reason"
+        case mediaKind = "media_kind"
+    }
+}
+
 // MARK: - Scan Models
 
 struct ClipInfo: Codable, Identifiable {
@@ -43,8 +79,30 @@ struct CardInfo: Codable, Identifiable {
     let alreadyProxied: Bool
     let proxiedCount: Int
     let clips: [ClipInfo]
+    // Detection evidence (Phase 1)
+    let detection: DetectionInfo?
+    // Card identity collision tracking (Phase 2)
+    let offloadIndex: Int?
+    let collisionWarning: String?
+    // Proxy status (Phase 3): "none", "partial", "complete"
+    let proxyStatus: String?
+    let proxyFolder: String?
 
-    var id: String { "\(cameraType)_\(cardId)" }
+    var id: String { "\(cameraType)_\(cardId)_\(cardPath)" }
+
+    /// True if detection confidence is uncertain (inferred, unresolved, or conflicting)
+    var hasDetectionWarning: Bool {
+        guard let d = detection else { return false }
+        return d.confidence == "inferred" || d.confidence == "unresolved" || d.confidence == "conflicting"
+    }
+
+    /// Display label incorporating offload index when there are collisions
+    var displayLabel: String {
+        if let idx = offloadIndex {
+            return "\(cardId) · Offload \(idx)"
+        }
+        return cardId
+    }
 
     enum CodingKeys: String, CodingKey {
         case cardId = "card_id"
@@ -54,7 +112,11 @@ struct CardInfo: Codable, Identifiable {
         case clipCount = "clip_count"
         case alreadyProxied = "already_proxied"
         case proxiedCount = "proxied_count"
-        case clips
+        case clips, detection
+        case offloadIndex = "offload_index"
+        case collisionWarning = "collision_warning"
+        case proxyStatus = "proxy_status"
+        case proxyFolder = "proxy_folder"
     }
 }
 
@@ -63,6 +125,22 @@ struct ScanResult: Codable {
 }
 
 // MARK: - Preflight Models
+
+struct SkippedCardInfo: Codable, Identifiable {
+    let cardId: String
+    let cameraLabel: String
+    let clipCount: Int
+    let reason: String
+
+    var id: String { "\(cameraLabel)_\(cardId)" }
+
+    enum CodingKeys: String, CodingKey {
+        case cardId = "card_id"
+        case cameraLabel = "camera_label"
+        case clipCount = "clip_count"
+        case reason
+    }
+}
 
 struct PreflightResult: Codable {
     let passed: Bool
@@ -75,6 +153,7 @@ struct PreflightResult: Codable {
     let cameraSummary: [String: Int]
     let cards: [CardInfo]
     let outputPath: String
+    let skippedCards: [SkippedCardInfo]?
 
     enum CodingKeys: String, CodingKey {
         case passed, warnings, errors, cards
@@ -84,6 +163,7 @@ struct PreflightResult: Codable {
         case availableSizeGb = "available_size_gb"
         case cameraSummary = "camera_summary"
         case outputPath = "output_path"
+        case skippedCards = "skipped_cards"
     }
 }
 
@@ -158,14 +238,29 @@ struct ReorgMoveInfo: Codable, Identifiable {
     }
 }
 
+struct ReorgConflictInfo: Codable, Identifiable {
+    let moveIndices: [Int]
+    let destination: String
+    let conflictType: String
+
+    var id: String { destination }
+
+    enum CodingKeys: String, CodingKey {
+        case destination
+        case moveIndices = "move_indices"
+        case conflictType = "conflict_type"
+    }
+}
+
 struct ReorgPlanResult: Codable {
     let jobName: String
     let rootPath: String
     let moves: [ReorgMoveInfo]
     let warnings: [String]
+    let conflicts: [ReorgConflictInfo]?
 
     enum CodingKeys: String, CodingKey {
-        case moves, warnings
+        case moves, warnings, conflicts
         case jobName = "job_name"
         case rootPath = "root_path"
     }
@@ -222,6 +317,17 @@ final class AppState {
     var reorgProgress: Int = 0
     var reorgMessage: String = ""
     var reorgResult: ReorgExecuteResult?
+
+    // Output routing
+    var outputMode: String = "sibling" {  // "sibling" or "custom_root"
+        didSet {
+            if outputMode != "custom_root" { customOutputError = nil }
+        }
+    }
+    var customOutputPath: String? {
+        didSet { validateCustomOutput() }
+    }
+    var customOutputError: String?
 
     // Resolve connection
     var resolveConnected: Bool = false
@@ -315,9 +421,12 @@ final class AppState {
 
         do {
             var params: [String: Any] = [:]
-            if let outputPath = preflightResult?.outputPath {
+            if outputMode == "custom_root", let customPath = customOutputPath {
+                params["output_path"] = customPath
+            } else if let outputPath = preflightResult?.outputPath {
                 params["output_path"] = outputPath
             }
+            params["output_mode"] = outputMode
 
             let result: RenderResult = try await bridge.sendStreaming(
                 method: "render",
@@ -459,6 +568,53 @@ final class AppState {
         renderMessage = "Cancelling..."
     }
 
+    // MARK: - Output Validation
+
+    func validateCustomOutput() {
+        guard let path = customOutputPath else {
+            customOutputError = nil
+            return
+        }
+
+        let url = URL(fileURLWithPath: path)
+        let fm = FileManager.default
+
+        // Check directory exists and is writable (isWritableFile is unreliable on dirs)
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else {
+            customOutputError = "Folder does not exist"
+            return
+        }
+        let testFile = url.appendingPathComponent(".proxy_write_test")
+        if !fm.createFile(atPath: testFile.path, contents: nil) {
+            customOutputError = "Folder is not writable"
+            return
+        }
+        try? fm.removeItem(at: testFile)
+
+        // Check disk space against preflight estimate
+        if let pf = preflightResult,
+           let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
+           let available = values.volumeAvailableCapacityForImportantUsage {
+            let availableGb = Double(available) / 1_073_741_824
+            if availableGb < pf.estimatedSizeGb {
+                customOutputError = String(format: "Only %.1f GB available, need ~%.1f GB", availableGb, pf.estimatedSizeGb)
+                return
+            }
+        }
+
+        customOutputError = nil
+    }
+
+    /// Whether the render button should be enabled
+    var canStartRender: Bool {
+        guard preflightResult?.passed == true else { return false }
+        if outputMode == "custom_root" {
+            return customOutputPath != nil && customOutputError == nil
+        }
+        return true
+    }
+
     func reset() {
         step = .folderSelection
         selectedFolder = nil
@@ -475,6 +631,9 @@ final class AppState {
         renderJobs = []
         renderEtaSeconds = nil
         renderResult = nil
+        outputMode = "sibling"
+        customOutputPath = nil
+        customOutputError = nil
         errorMessage = nil
     }
 }

@@ -15,6 +15,10 @@ struct ResultsSummaryView: View {
         results.filter { !$0.success }.count
     }
 
+    private var skippedCards: [SkippedCardInfo] {
+        appState.preflightResult?.skippedCards ?? []
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             // Header
@@ -28,8 +32,14 @@ struct ResultsSummaryView: View {
                     .fontWeight(.semibold)
 
                 if let renderResult = appState.renderResult {
-                    Text("\(renderResult.totalRendered) clips rendered")
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 16) {
+                        Text("\(renderResult.totalRendered) clips rendered")
+                        if !skippedCards.isEmpty {
+                            Text("\(skippedCards.count) cards skipped")
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                    .foregroundStyle(.secondary)
                 }
             }
             .padding(.top, 32)
@@ -39,39 +49,69 @@ struct ResultsSummaryView: View {
 
             // Results list
             List {
-                ForEach(results) { result in
-                    HStack {
-                        Image(systemName: result.success ? "checkmark.circle.fill" : "xmark.circle.fill")
-                            .foregroundStyle(result.success ? .green : .red)
+                if !results.isEmpty {
+                    Section("Rendered") {
+                        ForEach(results) { result in
+                            HStack {
+                                Image(systemName: result.success ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                    .foregroundStyle(result.success ? .green : .red)
 
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(result.timelineName)
-                                .font(.headline)
-                            Text(result.cameraLabel)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(result.timelineName)
+                                        .font(.headline)
+                                    Text(result.cameraLabel)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
 
-                        Spacer()
+                                Spacer()
 
-                        VStack(alignment: .trailing, spacing: 2) {
-                            Text("\(result.outputClipCount)/\(result.sourceClipCount) clips")
-                                .font(.subheadline)
+                                VStack(alignment: .trailing, spacing: 2) {
+                                    Text("\(result.outputClipCount)/\(result.sourceClipCount) clips")
+                                        .font(.subheadline)
 
-                            if let outputDir = result.outputDir {
-                                Text(URL(fileURLWithPath: outputDir).lastPathComponent)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                    if let outputDir = result.outputDir {
+                                        Text(URL(fileURLWithPath: outputDir).lastPathComponent)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+
+                                    if let error = result.error {
+                                        Text(error)
+                                            .font(.caption)
+                                            .foregroundStyle(.red)
+                                    }
+                                }
                             }
-
-                            if let error = result.error {
-                                Text(error)
-                                    .font(.caption)
-                                    .foregroundStyle(.red)
-                            }
+                            .padding(.vertical, 4)
                         }
                     }
-                    .padding(.vertical, 4)
+                }
+
+                if !skippedCards.isEmpty {
+                    Section("Skipped (Already Proxied)") {
+                        ForEach(skippedCards) { card in
+                            HStack {
+                                Image(systemName: "arrow.right.circle")
+                                    .foregroundStyle(.orange)
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(card.cardId)
+                                        .font(.headline)
+                                    Text(card.cameraLabel)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+
+                                Spacer()
+
+                                Text("\(card.clipCount) clips")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.vertical, 4)
+                        }
+                    }
                 }
             }
             .listStyle(.inset)

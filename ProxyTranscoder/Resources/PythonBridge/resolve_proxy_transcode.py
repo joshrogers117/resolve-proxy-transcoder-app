@@ -38,7 +38,19 @@ from dataclasses import dataclass, field
 from typing import Optional, List, Tuple, Dict
 from datetime import datetime
 
-__version__ = "1.0.0"
+__version__ = "2.0.0"
+
+# Import evidence-fusion detection architecture
+from detectors import (
+    DetectionEvidence,
+    CameraDetectionResult,
+    classify_media_file as _classify_media_file,
+    add_resolve_evidence as _add_resolve_evidence,
+    CLIP_CARD_PATTERN,
+    RED_CLIP_PATTERN,
+    CANON_CARD_PATTERN,
+    PHOTO_EXTENSIONS,
+)
 
 # ============================================================================
 # LOGGING
@@ -48,102 +60,19 @@ log = logging.getLogger("proxy-transcode")
 
 
 # ============================================================================
-# CAMERA DETECTION
+# CAMERA DETECTION (delegated to detectors.py)
 # ============================================================================
 
-# Known camera card folder structures
-# Key: camera type label → detection rules
+# Legacy CAMERA_STRUCTURES dict preserved for reference and backward compatibility
+# with any code that checks `cam_type in CAMERA_STRUCTURES` to identify generic types.
 CAMERA_STRUCTURES = {
-    # --- Canon Cinema EOS ---
-    # C300 Mk III / C500 Mk II in XF-AVC mode: CanonXXXX/CONTENTS/CLIPS001/*.MXF
-    # C500 Mk II in Cinema RAW Light mode: CanonXXXX/CONTENTS/CRM/REEL_XXX/*.CRM
-    # R5C: similar Canon structure
-    "Canon_MXF": {
-        "media_paths": [
-            # Glob patterns relative to card root
-            "CONTENTS/CLIPS*/*.MXF",
-            "CONTENTS/CLIPS*/*.mxf",
-        ],
-        "folder_markers": ["CONTENTS/CLIPS001"],
-        "extensions": {".mxf"},
-        "camera_label": None,  # detected from clip metadata
-    },
-    "Canon_CRM": {
-        "media_paths": [
-            "CONTENTS/CRM/REEL_*/*.CRM",
-            "CONTENTS/CRM/REEL_*/*.crm",
-            "CRM/REEL_*/*.CRM",
-            "CRM/REEL_*/*.crm",
-        ],
-        "folder_markers": ["CONTENTS/CRM", "CRM/REEL_001"],
-        "extensions": {".crm"},
-        "camera_label": None,
-    },
-    "Canon_MP4": {
-        "media_paths": [
-            "DCIM/*/*.MP4",
-            "DCIM/*/*.mp4",
-        ],
-        "folder_markers": ["DCIM"],
-        "extensions": {".mp4"},
-        "camera_label": None,
-    },
-    # --- ARRI ---
-    # Alexa Mini / Mini LF / 35: A001/A001XXXX/*.mxf (ProRes in MXF)
-    # The subfolder has the card name + random ARRI suffix
-    "ARRI": {
-        "media_paths": [
-            "*/*.mxf",     # A001XXXX/*.mxf (ProRes in MXF container)
-            "*/*.mov",     # A001XXXX/*.mov (ProRes in MOV container)
-            "*/*/*.mxf",   # C001R3HC/C001R3HC/*.mxf (double-nested ARRI structure)
-            "*/*/*.mov",   # C001R3HC/C001R3HC/*.mov (double-nested ARRI structure)
-            "*/*.ari",     # ARRIRAW
-            "*/*/*.ari",   # double-nested ARRIRAW
-            "*.mxf",
-            "*.mov",
-            "*.ari",
-        ],
-        "folder_markers": [],  # ARRI doesn't have distinctive folders
-        "extensions": {".mxf", ".ari", ".mov"},
-        "camera_label": None,
-    },
-    # --- Sony ---
-    # FX3 / FX6 / Venice / A7S: M4ROOT/CLIP/*.MP4
-    "Sony": {
-        "media_paths": [
-            "M4ROOT/CLIP/*.MP4",
-            "M4ROOT/CLIP/*.mp4",
-            "PRIVATE/M4ROOT/CLIP/*.MP4",    # Sony alternate structure (D002 style)
-            "PRIVATE/M4ROOT/CLIP/*.mp4",
-            "XDROOT/Clip/*.MXF",
-            "XDROOT/Clip/*.mxf",
-        ],
-        "folder_markers": ["M4ROOT", "XDROOT", "SONY", "PRIVATE/M4ROOT"],
-        "extensions": {".mp4", ".mxf"},
-        "camera_label": None,
-    },
-    # --- RED ---
-    # R3D files in numbered subfolders
-    "RED": {
-        "media_paths": [
-            "*/*.R3D",
-            "*/*.r3d",
-            "*.R3D",
-        ],
-        "folder_markers": [],
-        "extensions": {".r3d"},
-        "camera_label": "RED",
-    },
-    # --- Blackmagic ---
-    "Blackmagic": {
-        "media_paths": [
-            "*.braw",
-            "*.BRAW",
-        ],
-        "folder_markers": [],
-        "extensions": {".braw"},
-        "camera_label": None,
-    },
+    "Canon_MXF": {"extensions": {".mxf"}},
+    "Canon_CRM": {"extensions": {".crm"}},
+    "Canon_MP4": {"extensions": {".mp4"}},
+    "ARRI": {"extensions": {".mxf", ".ari", ".mov"}},
+    "Sony": {"extensions": {".mp4", ".mxf"}},
+    "RED": {"extensions": {".r3d"}},
+    "Blackmagic": {"extensions": {".braw"}},
 }
 
 # Video extensions we process
@@ -153,22 +82,11 @@ VIDEO_EXTENSIONS = {
 }
 
 # Extensions to skip (audio-only, sidecar, system files)
+# Note: Photo extensions removed — now handled by PhotoDetector in detectors.py
 SKIP_EXTENSIONS = {
     ".wav", ".bwf", ".xml", ".xmp", ".srt", ".ale",
-    ".bin", ".cif", ".mif", ".thm", ".jpg", ".jpeg",
-    ".png", ".tiff", ".ds_store",
+    ".bin", ".cif", ".mif", ".thm", ".ds_store",
 }
-
-# Clip filename → card ID pattern
-# Matches: A001C001..., B005C009..., C005C001..., A_0003C059...
-CLIP_CARD_PATTERN = re.compile(r'^([A-Z]_?\d{3,4})C\d{3,4}', re.IGNORECASE)
-
-# RED clip filename → card ID pattern
-# RED uses underscore separator: A001_C001_0101AB.R3D
-RED_CLIP_PATTERN = re.compile(r'^([A-Z]\d{3,4})_C\d{3,4}', re.IGNORECASE)
-
-# Canon card folder prefix pattern: "Canon" + card ID (with optional underscore)
-CANON_CARD_PATTERN = re.compile(r'^Canon([A-Z]_?\d{3,4})$', re.IGNORECASE)
 
 # Minimum clip duration in seconds to not be considered a phantom clip
 MIN_CLIP_DURATION_SEC = 1.0
@@ -187,6 +105,8 @@ class MediaClip:
     card_id: str           # e.g., "A001", "B005" (extracted from filename)
     camera_type: str       # e.g., "ARRI", "Sony", "Canon_MXF"
     card_folder: str       # the folder this was found in
+    # Detection evidence from evidence-fusion architecture
+    detection: Optional[CameraDetectionResult] = None
     # Populated after Resolve import:
     width: Optional[int] = None
     height: Optional[int] = None
@@ -207,10 +127,18 @@ class CardInfo:
     clips: List[MediaClip] = field(default_factory=list)
     already_proxied: bool = False   # True if all clips have existing proxies
     proxied_count: int = 0          # Number of clips with existing proxies
+    # Detection evidence aggregated from clips
+    detection: Optional[CameraDetectionResult] = None
+    # Card identity collision tracking (Phase 2)
+    offload_index: Optional[int] = None
+    collision_warning: Optional[str] = None
+    # Proxy status (Phase 3): "none", "partial", "complete"
+    proxy_status: str = "none"
+    proxy_folder: Optional[str] = None
 
     @property
     def clip_count(self) -> int:
-        return len([c for c in self.clips ])
+        return len(self.clips)
 
 
 @dataclass
@@ -265,356 +193,15 @@ class RenderResult:
     error: Optional[str] = None
     duration_sec: float = 0
     xml_files_cleaned: int = 0
+    _expected_stems: Optional[set] = field(default=None, repr=False)
 
 
 # ============================================================================
-# CAMERA MODEL DETECTION
+# CAMERA MODEL DETECTION (delegated to detectors.py)
 # ============================================================================
-
-# Canon model name → friendly label mapping
-CANON_MODEL_MAP = {
-    "EOS C500 Mark II": "C500Mk2",
-    "EOS C300 Mark III": "C300Mk3",
-    "EOS C300 Mark II": "C300Mk2",
-    "EOS C400": "C400",
-    "EOS C200": "C200",
-    "EOS C70": "C70",
-    "EOS R5 C": "R5C",
-    "EOS R5C": "R5C",
-    "EOS R5": "R5",
-}
-
-
-# Sony systemKind → friendly label mapping
-SONY_MODEL_MAP = {
-    "ILME-FX3": "FX3",
-    "ILME-FX6": "FX6",
-    "ILME-FX9": "FX9",
-    "ILME-FX30": "FX30",
-    "ILCE-7SM3": "A7SIII",
-    "ILCE-7SM4": "A7SIV",
-    "ILCE-7M4": "A7IV",
-    "ILCE-7RM5": "A7RV",
-    "ILCE-1": "A1",
-    "ILCE-9M3": "A9III",
-    "MPC-2610": "Venice",
-    "MPC-2510": "Venice2",
-    "PMW-F55": "F55",
-    "PXW-FX9": "FX9",
-    "PXW-FS7M2": "FS7II",
-    "PXW-FS5M2": "FS5II",
-    "PXW-Z280": "Z280",
-    "PXW-Z190": "Z190",
-}
-
-
-def detect_sony_model_from_mediapro(mp4_path: str) -> Optional[str]:
-    """
-    Read Sony camera model from MEDIAPRO.XML in the card's M4ROOT directory.
-    Sony stores systemKind (e.g. "ILME-FX3") in the Properties element.
-    """
-    clip_dir = Path(mp4_path).parent  # .../M4ROOT/CLIP/ or .../PRIVATE/M4ROOT/CLIP/
-    mediapro = clip_dir.parent / "MEDIAPRO.XML"
-    if not mediapro.exists():
-        mediapro = clip_dir.parent / "mediapro.xml"
-    # Try parent's parent if PRIVATE structure
-    if not mediapro.exists():
-        mediapro = clip_dir.parent.parent / "M4ROOT" / "MEDIAPRO.XML"
-    if not mediapro.exists():
-        return None
-
-    try:
-        import xml.etree.ElementTree as ET
-        tree = ET.parse(str(mediapro))
-        root = tree.getroot()
-        ns = {'sony': 'http://xmlns.sony.net/pro/metadata/mediaprofile'}
-        sys_el = root.find('.//sony:System', ns)
-        if sys_el is None:
-            sys_el = root.find('.//System')
-        if sys_el is not None:
-            kind = sys_el.get('systemKind', '')
-            if kind:
-                return SONY_MODEL_MAP.get(kind, kind)
-    except Exception:
-        pass
-    return None
-
-
-# ARRI Camera_model → friendly label mapping
-ARRI_MODEL_MAP = {
-    # Ordered longest-first to prevent substring shadowing
-    "ALEXA Mini LF": "Alexa Mini LF",
-    "ALEXA Mini": "Alexa Mini",
-    "ALEXA SXT W": "Alexa SXT W",
-    "ALEXA SXT": "Alexa SXT",
-    "ALEXA 35": "Alexa 35",
-    "ALEXA LF": "Alexa LF",
-    "ALEXA65": "Alexa 65",
-    "ALEXA": "Alexa",
-    "AMIRA": "Amira",
-    "ARRICAM": "Arricam",
-    "ARRIFLEX": "Arriflex",
-}
-
-# RED camera model keywords → friendly label
-# RED embeds model info in .r3d metadata; Resolve exposes it via GetClipProperty()
-RED_MODEL_MAP = {
-    # Ordered longest-first to prevent substring shadowing
-    "V-RAPTOR [X]": "V-Raptor X",
-    "V-RAPTOR XL": "V-Raptor XL",
-    "V-RAPTOR": "V-Raptor",
-    "DSMC3": "DSMC3",
-    "KOMODO-X": "Komodo-X",
-    "KOMODO": "Komodo",
-    "MONSTRO": "Monstro",
-    "HELIUM": "Helium",
-    "GEMINI": "Gemini",
-    "DRAGON": "Dragon",
-    "WEAPON": "Weapon",
-    "EPIC-W": "Epic-W",
-    "EPIC-X": "Epic-X",
-    "EPIC-M": "Epic-M",
-    "SCARLET-W": "Scarlet-W",
-    "SCARLET-X": "Scarlet-X",
-    "RAVEN": "Raven",
-    "RANGER": "Ranger",
-    "RED ONE": "RED ONE",
-}
-
-# Blackmagic camera model keywords → friendly label
-# Resolve reports these via GetClipProperty()
-BLACKMAGIC_MODEL_MAP = {
-    "URSA Mini Pro 12K": "URSA Mini Pro 12K",
-    "URSA Mini Pro G2": "URSA Mini Pro G2",
-    "URSA Mini Pro": "URSA Mini Pro",
-    "URSA Mini": "URSA Mini",
-    "URSA Broadcast G2": "URSA Broadcast G2",
-    "URSA Broadcast": "URSA Broadcast",
-    "PYXIS": "Pyxis",
-    "Pocket Cinema Camera 6K Pro": "BMPCC 6K Pro",
-    "Pocket Cinema Camera 6K G2": "BMPCC 6K G2",
-    "Pocket Cinema Camera 6K": "BMPCC 6K",
-    "Pocket Cinema Camera 4K": "BMPCC 4K",
-    "BMPCC": "BMPCC",
-    "Micro Cinema": "Micro Cinema",
-}
-
-
-def detect_model_from_resolve_metadata(camera_str: str, cam_type: str) -> Optional[str]:
-    """
-    Try to identify a specific camera model from the camera name string
-    reported by DaVinci Resolve's GetClipProperty().
-
-    This handles cameras where we can't identify the model from sidecars
-    (RED, Blackmagic) and also acts as a fallback for others.
-    """
-    if not camera_str:
-        return None
-
-    name = camera_str.strip()
-    name_upper = name.upper()
-
-    # RED: Resolve typically reports the sensor/body name
-    if cam_type == "RED":
-        for keyword, label in RED_MODEL_MAP.items():
-            if keyword.upper() in name_upper:
-                return label
-        # If no specific model matched, return the raw string cleaned up
-        if name:
-            return name
-
-    # Blackmagic: Resolve reports the full camera name
-    if cam_type == "Blackmagic":
-        for keyword, label in BLACKMAGIC_MODEL_MAP.items():
-            if keyword.upper() in name_upper:
-                return label
-        if name:
-            return name
-
-    # For ARRI/Canon/Sony, sidecar-based detection is preferred,
-    # but use Resolve metadata as fallback
-    if cam_type == "ARRI":
-        for keyword, label in ARRI_MODEL_MAP.items():
-            if keyword.upper() in name_upper:
-                return label
-    if cam_type.startswith("Canon"):
-        for keyword, label in CANON_MODEL_MAP.items():
-            if keyword.upper() in name_upper:
-                return label
-    if cam_type == "Sony":
-        for keyword, label in SONY_MODEL_MAP.items():
-            if keyword.upper() in name_upper:
-                return label
-
-    return None
-
-# Cache: ALE file path → camera model (avoid re-parsing)
-_ale_cache: Dict[str, Optional[str]] = {}
-
-
-def detect_arri_model_from_ale(clip_path: str) -> Optional[str]:
-    """
-    Read ARRI camera model from the ALE (Avid Log Exchange) file in the card folder.
-    ALE is a tab-delimited file with Manufacturer and Camera_model columns.
-    """
-    clip_dir = Path(clip_path).parent
-    # ALE file is in the same folder as clips, or one level up
-    ale_file = None
-    for search_dir in [clip_dir, clip_dir.parent]:
-        for f in search_dir.iterdir():
-            if f.suffix.lower() == '.ale':
-                ale_file = f
-                break
-        if ale_file:
-            break
-
-    if not ale_file:
-        return None
-
-    ale_key = str(ale_file)
-    if ale_key in _ale_cache:
-        return _ale_cache[ale_key]
-
-    try:
-        with open(ale_file, 'r', encoding='utf-8', errors='ignore') as f:
-            lines = f.readlines()
-
-        # Find column headers and Camera_model index
-        in_column = False
-        in_data = False
-        col_idx = -1
-        for line in lines:
-            line = line.strip()
-            if line == 'Column':
-                in_column = True
-                continue
-            if in_column:
-                cols = line.split('\t')
-                try:
-                    col_idx = cols.index('Camera_model')
-                except ValueError:
-                    _ale_cache[ale_key] = None
-                    return None
-                in_column = False
-                continue
-            if line == 'Data':
-                in_data = True
-                continue
-            if in_data and col_idx >= 0:
-                fields = line.split('\t')
-                if len(fields) > col_idx:
-                    model = fields[col_idx].strip()
-                    if model:
-                        result = ARRI_MODEL_MAP.get(model, model)
-                        _ale_cache[ale_key] = result
-                        return result
-
-        _ale_cache[ale_key] = None
-    except Exception:
-        _ale_cache[ale_key] = None
-    return None
-
-
-def detect_canon_model_from_crm(crm_path: str) -> Optional[str]:
-    """
-    Read Canon camera model from CRM (Cinema RAW Light) file header.
-    The model name is embedded as a string in the first ~512 bytes.
-    """
-    try:
-        import re
-        with open(crm_path, 'rb') as f:
-            data = f.read(512)
-        strings = re.findall(b'Canon EOS [\\x20-\\x7e]+', data)
-        if strings:
-            model_name = strings[0].decode().replace('Canon ', '')
-            return CANON_MODEL_MAP.get(model_name, model_name)
-    except Exception:
-        pass
-    return None
-
-
-def detect_canon_model_from_xml(mxf_path: str) -> Optional[str]:
-    """
-    Read Canon camera model from the XML sidecar alongside an MXF file.
-    Canon creates matching XML files: B001C001_260310NO_CANON.XML for .MXF
-    """
-    xml_path = Path(mxf_path).with_suffix('.XML')
-    if not xml_path.exists():
-        xml_path = Path(mxf_path).with_suffix('.xml')
-    if not xml_path.exists():
-        return None
-
-    try:
-        import xml.etree.ElementTree as ET
-        tree = ET.parse(str(xml_path))
-        root = tree.getroot()
-        # Handle namespace
-        ns = {'canon': 'http://www.canon.com/ns/VideoClip'}
-        model_el = root.find('.//canon:ModelName', ns)
-        if model_el is None:
-            # Try without namespace
-            model_el = root.find('.//ModelName')
-        if model_el is not None and model_el.text:
-            model_name = model_el.text.strip()
-            return CANON_MODEL_MAP.get(model_name, model_name)
-    except Exception:
-        pass
-
-    # Fallback: check INDEX.MIF in the same CLIPS folder
-    return _detect_canon_model_from_mif(mxf_path)
-
-
-# Cache: CLIPS folder path → model from MIF (avoid re-reading per clip)
-_mif_cache: Dict[str, Optional[str]] = {}
-
-
-def _detect_canon_model_from_mif(mxf_path: str) -> Optional[str]:
-    """
-    Read Canon camera model from INDEX.MIF in the same CLIPS folder.
-    MIF files contain the model as a null-terminated string after 'EOS'.
-    Works for C400, R5, R5C, C500Mk2, and other Canon XF-AVC cameras
-    where the XML sidecars use generic NewsML-G2 format without model info.
-    """
-    clips_dir = Path(mxf_path).parent
-    cache_key = str(clips_dir)
-    if cache_key in _mif_cache:
-        return _mif_cache[cache_key]
-
-    mif_path = clips_dir / "INDEX.MIF"
-    if not mif_path.exists():
-        _mif_cache[cache_key] = None
-        return None
-
-    try:
-        with open(mif_path, 'rb') as f:
-            # Read first 64KB — model string is in the header area
-            data = f.read(65536)
-
-        # Search for 'EOS ' (with trailing space) to reduce false positives
-        # in binary data. Canon models are always "EOS <model>".
-        idx = data.find(b'EOS ')
-        if idx < 0:
-            _mif_cache[cache_key] = None
-            return None
-
-        # Read null-terminated string starting at 'EOS', bounded to 100 bytes
-        try:
-            end = data.index(0, idx, idx + 100)
-        except ValueError:
-            end = idx + 30
-        model_str = data[idx:end].decode('ascii', errors='ignore').strip()
-
-        # Only accept if it matches a known Canon model
-        if model_str and model_str in CANON_MODEL_MAP:
-            result = CANON_MODEL_MAP[model_str]
-            _mif_cache[cache_key] = result
-            log.info(f"MIF detection: '{model_str}' → '{result}' from {mif_path}")
-            return result
-    except Exception as e:
-        log.debug(f"MIF detection failed for {mif_path}: {e}")
-
-    _mif_cache[cache_key] = None
-    return None
+# All model maps, sidecar parsing, and detection functions have been moved to
+# detectors.py as per-brand detector modules. The classify_media_file() dispatcher
+# in detectors.py handles evidence fusion and confidence scoring.
 
 
 # ============================================================================
@@ -641,145 +228,6 @@ def extract_card_id_from_filename(filename: str) -> Optional[str]:
     if match:
         return match.group(1).upper().replace('_', '')
     return None
-
-
-_ale_dir_cache: Dict[str, bool] = {}
-
-def _check_for_ale_cached(directory: Path) -> bool:
-    """Check if a directory contains .ale files, with caching."""
-    key = str(directory)
-    if key not in _ale_dir_cache:
-        try:
-            _ale_dir_cache[key] = any(
-                f.suffix.lower() == '.ale' for f in directory.iterdir() if f.is_file()
-            )
-        except OSError:
-            _ale_dir_cache[key] = False
-    return _ale_dir_cache[key]
-
-
-def classify_media_file(file_path: str) -> Optional[str]:
-    """
-    Classify a single media file by camera type based on its path structure,
-    file extension, and naming conventions.
-
-    Returns camera type string or None if the file is not recognized cinema camera media.
-
-    Classification priority:
-    1. Path structure (Canon CONTENTS/CLIPS, Sony M4ROOT/CLIP, etc.)
-    2. Unique extensions (.r3d → RED, .braw → Blackmagic, .crm → Canon CRM, .ari → ARRI)
-    3. Naming pattern + sidecar evidence (ARRI clips with ALE files)
-    4. None for unrecognized files (random .mov/.mp4 files are NOT assumed to be camera media)
-    """
-    fp = Path(file_path)
-    ext = fp.suffix.lower()
-    parts = fp.parts  # full path components for structure detection
-
-    # --- Unique extensions: unambiguous camera identification ---
-    if ext == '.r3d':
-        return "RED"
-    if ext == '.braw':
-        return "Blackmagic"
-    if ext == '.ari':
-        return "ARRI"
-    if ext == '.crm':
-        return "Canon_CRM"
-
-    # --- Path structure detection: check ancestor directories ---
-    # Join path parts for substring matching
-    path_str = file_path
-
-    # Canon XF-AVC: .../CONTENTS/CLIPS001/*.MXF
-    if ext == '.mxf' and '/CONTENTS/CLIPS' in path_str:
-        return "Canon_MXF"
-
-    # Canon MP4 (DCIM structure): .../DCIM/.../*.MP4
-    if ext == '.mp4' and '/DCIM/' in path_str:
-        return "Canon_MP4"
-
-    # Sony: .../M4ROOT/CLIP/*.MP4 or .../XDROOT/Clip/*.MXF
-    if '/M4ROOT/CLIP/' in path_str or '/M4ROOT/clip/' in path_str:
-        return "Sony"
-    if '/XDROOT/Clip/' in path_str or '/XDROOT/clip/' in path_str:
-        return "Sony"
-
-    # --- ARRI: requires evidence beyond just .mxf/.mov extension ---
-    if ext in ('.mxf', '.mov'):
-        filename = fp.name
-        # ARRI clips follow the pattern: A001C001_XXXXXX.mxf/mov
-        # The card ID pattern (letter + 3-4 digits + C + 3-4 digits) is strong evidence
-        if CLIP_CARD_PATTERN.match(fp.stem):
-            # Check for ALE sidecar (definitive ARRI evidence)
-            # Cache results per directory to avoid redundant iterdir() calls
-            clip_dir = fp.parent
-            has_ale = _check_for_ale_cached(clip_dir)
-            if not has_ale and clip_dir.parent != clip_dir:
-                has_ale = _check_for_ale_cached(clip_dir.parent)
-            if has_ale:
-                return "ARRI"
-
-            # No ALE but has standard cinema clip naming — could be ARRI ProRes
-            # Check if filename contains known non-ARRI markers
-            name_upper = filename.upper()
-            if '_CANON' in name_upper:
-                # Canon clip that ended up outside its normal structure
-                if ext == '.mxf':
-                    return "Canon_MXF"
-                return None
-            if ext == '.mxf':
-                # MXF with cinema naming but no ALE — likely ARRI but could be others
-                # Accept it as ARRI (will be refined via ALE model detection later)
-                return "ARRI"
-
-        # .mov/.mxf without cinema naming pattern — check for Blackmagic Video Assist
-        # before giving up. Video Assist recorders embed "blackmagic-design" metadata
-        # in the MOV container and use "bmd0" as the ProRes encoder library ID.
-        if ext == '.mov':
-            if _check_blackmagic_mov(file_path):
-                return "Blackmagic"
-
-        return None
-
-    return None
-
-
-# Cache for Blackmagic MOV checks (file path → result)
-_bmd_mov_cache: Dict[str, bool] = {}
-
-
-def _check_blackmagic_mov(file_path: str) -> bool:
-    """
-    Check if a MOV file was recorded by a Blackmagic device by looking for
-    'blackmagic-design' metadata tags in the file. These are stored in the
-    moov/udta atoms which can be at the start or end of the file.
-
-    Reads only the first and last 128KB — fast even on large files over network.
-    """
-    if file_path in _bmd_mov_cache:
-        return _bmd_mov_cache[file_path]
-
-    marker = b'blackmagic-design'
-    chunk_size = 128 * 1024
-    result = False
-
-    try:
-        file_size = os.path.getsize(file_path)
-        with open(file_path, 'rb') as f:
-            # Check start of file
-            head = f.read(chunk_size)
-            if marker in head:
-                result = True
-            elif file_size > chunk_size:
-                # Check end of file (moov atom often at end)
-                f.seek(-chunk_size, 2)
-                tail = f.read(chunk_size)
-                if marker in tail:
-                    result = True
-    except (OSError, IOError):
-        pass
-
-    _bmd_mov_cache[file_path] = result
-    return result
 
 
 def _find_card_folder(file_path: str, cam_type: str) -> str:
@@ -837,14 +285,14 @@ def _find_card_folder(file_path: str, cam_type: str) -> str:
 
 def scan_input_folder(input_path: str) -> List[CardInfo]:
     """
-    Scan an input folder for camera media files.
+    Scan an input folder for camera media files using evidence-fusion detection.
 
     Instead of guessing folder structure and working top-down, this does a
     bottom-up approach:
     1. Recursively find ALL video files under the input path
-    2. Classify each file by camera type using path structure + file characteristics
+    2. Classify each file using per-brand detector modules (evidence fusion)
     3. Extract card ID from each filename
-    4. Group clips into cards by (camera_type, card_id)
+    4. Group clips into cards by (camera_type, card_id, card_folder)
 
     This handles any folder layout — deeply nested, flat, or unconventional —
     because classification is based on file properties, not folder naming.
@@ -857,8 +305,11 @@ def scan_input_folder(input_path: str) -> List[CardInfo]:
     # Folders to skip during recursive scan
     SKIP_FOLDER_NAMES = {'Transfer Logs', 'ascmhl', '.Spotlight-V100', '.fseventsd'}
 
+    # Shared context for detector caches (ALE, MIF, Blackmagic MOV, etc.)
+    detection_context: dict = {}
+
     # Step 1: Recursively find and classify all media files
-    classified_files = []  # list of (file_path, camera_type)
+    classified_files = []  # list of (file_path, CameraDetectionResult)
 
     for root, dirs, files in os.walk(input_dir):
         # Skip hidden dirs, proxy dirs, report dirs
@@ -872,14 +323,14 @@ def scan_input_folder(input_path: str) -> List[CardInfo]:
             if filename.startswith('.'):
                 continue
             ext = Path(filename).suffix.lower()
-            if ext not in VIDEO_EXTENSIONS or ext in SKIP_EXTENSIONS:
+            if ext not in VIDEO_EXTENSIONS:
                 continue
 
             file_path = os.path.join(root, filename)
-            cam_type = classify_media_file(file_path)
+            result = _classify_media_file(file_path, detection_context)
 
-            if cam_type is not None:
-                classified_files.append((file_path, cam_type))
+            if result is not None and result.media_kind == "video":
+                classified_files.append((file_path, result))
 
     if not classified_files:
         log.info(f"No recognized camera media found in {input_path}")
@@ -887,12 +338,16 @@ def scan_input_folder(input_path: str) -> List[CardInfo]:
 
     log.info(f"Found {len(classified_files)} media file(s), classifying...")
 
-    # Step 2: Build clips with card IDs and refined camera types
+    # Step 2: Build clips with card IDs and camera types from detection
     cards_by_id: Dict[str, CardInfo] = {}
 
-    for file_path, cam_type in classified_files:
+    for file_path, detection in classified_files:
         fp = Path(file_path)
         filename = fp.name
+
+        # Use the detection result's camera_label as the type for grouping
+        # This already incorporates sidecar model refinement from the detector
+        cam_type = detection.camera_label
 
         # Extract card ID from filename
         card_id = extract_card_id_from_filename(filename)
@@ -907,29 +362,8 @@ def scan_input_folder(input_path: str) -> List[CardInfo]:
             # Last resort: use the immediate parent folder name
             card_id = fp.parent.name.upper()[:4]
 
-        # Determine the "card folder" — the most relevant ancestor for output routing
-        # For Canon: the folder containing CONTENTS/ (e.g., CanonA001/)
-        # For Sony: the folder containing M4ROOT/ (e.g., D001/)
-        # For ARRI: the parent of the clip subfolder
-        card_folder = _find_card_folder(file_path, cam_type)
-
-        # Refine camera type from metadata
-        if cam_type == "ARRI":
-            model = detect_arri_model_from_ale(file_path)
-            if model:
-                cam_type = model
-        elif cam_type.startswith("Canon") and fp.suffix.lower() == '.mxf':
-            model = detect_canon_model_from_xml(file_path)
-            if model:
-                cam_type = model
-        elif cam_type.startswith("Canon") and fp.suffix.lower() == '.crm':
-            model = detect_canon_model_from_crm(file_path)
-            if model:
-                cam_type = model
-        elif cam_type.startswith("Sony") and fp.suffix.lower() == '.mp4':
-            model = detect_sony_model_from_mediapro(file_path)
-            if model:
-                cam_type = model
+        # Determine the "card folder" for output routing
+        card_folder = _find_card_folder(file_path, detection.camera_type)
 
         clip = MediaClip(
             path=file_path,
@@ -938,22 +372,27 @@ def scan_input_folder(input_path: str) -> List[CardInfo]:
             card_id=card_id,
             camera_type=cam_type,
             card_folder=card_folder,
+            detection=detection,
         )
 
-        # Group by composite key to avoid collisions
-        composite_key = f"{cam_type}_{card_id}"
+        # Group by (camera_type, card_id, card_folder) to prevent offload collisions
+        composite_key = f"{cam_type}_{card_id}_{card_folder}"
         if composite_key in cards_by_id:
             cards_by_id[composite_key].clips.append(clip)
         else:
             cards_by_id[composite_key] = CardInfo(
                 card_id=card_id,
-                camera_type=cam_type,
+                camera_type=detection.camera_type,
                 camera_label=cam_type,
                 card_folder=card_folder,
                 clips=[clip],
+                detection=detection,
             )
 
     cards = sorted(cards_by_id.values(), key=lambda c: (c.camera_type, c.card_id))
+
+    # Detect card ID collisions (same camera_type + card_id from different folders)
+    _detect_card_collisions(cards)
 
     # Check for already-proxied clips by scanning _Proxy folders
     _detect_existing_proxies(cards, input_dir)
@@ -965,55 +404,115 @@ def scan_input_folder(input_path: str) -> List[CardInfo]:
     return cards
 
 
+def _detect_card_collisions(cards: List[CardInfo]):
+    """Detect when multiple cards share the same (camera_type, card_id) — separate offloads."""
+    id_groups: Dict[Tuple[str, str], List[CardInfo]] = defaultdict(list)
+    for card in cards:
+        id_groups[(card.camera_type, card.card_id)].append(card)
+
+    for (cam, cid), group in id_groups.items():
+        if len(group) > 1:
+            for i, card in enumerate(group):
+                card.offload_index = i + 1
+                card.collision_warning = (
+                    f"Multiple '{cid}' cards found for {cam}. "
+                    f"These appear to be separate offloads."
+                )
+
+
 def _detect_existing_proxies(cards: List[CardInfo], scan_dir: Path):
     """
-    Check for existing proxy files in _Proxy folders.
-    Looks for {CameraFolder}_Proxy directories at same level or parent level.
-    Matches by filename stem (source .MXF/.CRM/.MP4 → proxy .mov/.mp4).
+    Card-scoped proxy detection.
+
+    For each card, finds the corresponding _Proxy folder (based on the camera type
+    folder) and checks how many clips already have proxy files. Sets proxy_status:
+    - "complete": all clips have proxies → skip this card
+    - "partial": some clips have proxies → will clean & re-render all
+    - "none": no proxies found
+
+    Also maintains backward-compatible already_proxied/proxied_count fields.
     """
-    # Build a set of all existing proxy file stems from all _Proxy folders
-    proxy_stems: Dict[str, set] = {}  # proxy_folder_name → set of stems
-
-    # Search for _Proxy folders at scan_dir level and one level up
-    search_dirs = [scan_dir]
-    if scan_dir.parent != scan_dir:
-        search_dirs.append(scan_dir.parent)
-
-    for search_dir in search_dirs:
-        if not search_dir.exists():
-            continue
-        for item in search_dir.iterdir():
-            if item.is_dir() and item.name.endswith('_Proxy'):
-                stems = set()
-                for f in item.iterdir():
-                    if f.is_file() and f.suffix.lower() in ('.mov', '.mp4'):
-                        stems.add(f.stem)
-                if stems:
-                    # Key by the base name without _Proxy
-                    base_name = item.name[:-6]  # strip "_Proxy"
-                    proxy_stems[base_name] = stems
-                    log.debug(f"Found {len(stems)} proxies in {item.name}")
-
-    if not proxy_stems:
-        return
-
-    # For each card, check if its clips have matching proxies
     for card in cards:
-        # Try to find the matching _Proxy folder
-        # The proxy folder name is based on the camera type folder name
-        # e.g., AlexaMini_Proxy, C300Mk3_Proxy, FX3_Proxy
-        matched_stems = set()
+        # Find the camera type folder for this card
+        cam_folder = _find_camera_type_folder(card)
+        if not cam_folder:
+            continue
 
-        # Check all proxy folders for matches
-        for proxy_base, stems in proxy_stems.items():
-            for clip in card.clips:
-                clip_stem = Path(clip.filename).stem
-                if clip_stem in stems:
-                    matched_stems.add(clip_stem)
+        cam_folder_path = Path(cam_folder)
+        proxy_folder = cam_folder_path.parent / f"{cam_folder_path.name}_Proxy"
 
-        card.proxied_count = len(matched_stems)
-        if card.proxied_count >= card.clip_count and card.clip_count > 0:
+        # Also check scan_dir level as fallback
+        if not proxy_folder.exists():
+            proxy_folder = scan_dir / f"{cam_folder_path.name}_Proxy"
+        if not proxy_folder.exists():
+            # Try with camera_label as the folder name
+            proxy_folder = scan_dir / f"{card.camera_label}_Proxy"
+        if not proxy_folder.exists():
+            continue
+
+        # Collect proxy stems from this specific folder
+        proxy_stems = set()
+        try:
+            for f in proxy_folder.iterdir():
+                if f.is_file() and f.suffix.lower() in ('.mov', '.mp4'):
+                    proxy_stems.add(f.stem)
+        except OSError:
+            continue
+
+        if not proxy_stems:
+            continue
+
+        # Match card clips against proxies in this folder only
+        matched = 0
+        for clip in card.clips:
+            clip_stem = Path(clip.filename).stem
+            if clip_stem in proxy_stems:
+                matched += 1
+
+        card.proxied_count = matched
+        card.proxy_folder = str(proxy_folder)
+
+        if matched >= card.clip_count and card.clip_count > 0:
+            card.proxy_status = "complete"
             card.already_proxied = True
+            log.debug(f"Card {card.card_id} ({card.camera_label}): fully proxied "
+                      f"({matched}/{card.clip_count} in {proxy_folder.name})")
+        elif matched > 0:
+            card.proxy_status = "partial"
+            card.already_proxied = False
+            log.debug(f"Card {card.card_id} ({card.camera_label}): partially proxied "
+                      f"({matched}/{card.clip_count} in {proxy_folder.name})")
+
+
+def cleanup_partial_proxies(card: CardInfo):
+    """
+    Delete all proxy files for a partially-proxied card before re-rendering.
+    Only deletes files whose stems match clips in this card.
+    """
+    if not card.proxy_folder or card.proxy_status != "partial":
+        return 0
+
+    proxy_dir = Path(card.proxy_folder)
+    if not proxy_dir.exists():
+        return 0
+
+    clip_stems = {Path(c.filename).stem for c in card.clips}
+    deleted = 0
+    for f in proxy_dir.iterdir():
+        if f.is_file() and f.stem in clip_stems and f.suffix.lower() in ('.mov', '.mp4'):
+            try:
+                f.unlink()
+                deleted += 1
+            except OSError as e:
+                log.warning(f"Failed to delete partial proxy {f}: {e}")
+
+    if deleted:
+        log.info(f"Cleaned {deleted} partial proxies for {card.card_id} ({card.camera_label})")
+        card.proxy_status = "none"
+        card.proxied_count = 0
+        card.already_proxied = False
+
+    return deleted
 
 
 # ============================================================================
@@ -1061,12 +560,21 @@ class ReorgMove:
 
 
 @dataclass
+class ReorgConflict:
+    """A destination collision in a reorganization plan."""
+    move_indices: List[int]      # Indices of moves that collide
+    destination: str             # The contested destination path
+    conflict_type: str           # "duplicate_card", "duplicate_report", "cross_type"
+
+
+@dataclass
 class ReorgPlan:
     """Complete reorganization plan."""
     job_name: str
     root_path: str       # where the reorganized structure will be created
     moves: List[ReorgMove] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
+    conflicts: List[ReorgConflict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -1085,6 +593,14 @@ class ReorgPlan:
                 for m in self.moves
             ],
             "warnings": self.warnings,
+            "conflicts": [
+                {
+                    "move_indices": c.move_indices,
+                    "destination": c.destination,
+                    "conflict_type": c.conflict_type,
+                }
+                for c in self.conflicts
+            ],
         }
 
 
@@ -1274,6 +790,91 @@ def _find_audio_folders(
     return results
 
 
+def _find_photo_folders(
+    input_path: str,
+    exclude_paths: List[str] = None,
+) -> List[dict]:
+    """
+    Find folders containing photos under the input path.
+    Returns list of dicts with path, camera_model, date, file_count.
+
+    Photos are identified by extension (.jpg, .heic, .cr2, .arw, etc.)
+    in known camera structures (DCIM) or as standalone photo folders.
+    """
+    input_dir = Path(input_path).resolve()
+    exclude = {str(Path(p).resolve()) for p in (exclude_paths or [])}
+    results = []
+    seen_roots: set = set()
+
+    for root, dirs, files in os.walk(input_dir):
+        # Skip proxy, report, and hidden dirs
+        dirs[:] = [d for d in dirs if not d.startswith('.')
+                   and not d.endswith('_Proxy')
+                   and not d.endswith('_Reports')]
+
+        root_path = Path(root)
+
+        # Check if this folder contains photo files
+        photo_files = [
+            f for f in files
+            if not f.startswith('.')
+            and Path(f).suffix.lower() in PHOTO_EXTENSIONS
+        ]
+
+        if not photo_files:
+            continue
+
+        # Find the card root for this photo folder
+        card_root = root_path
+        # If in or under DCIM, the card root is the parent of DCIM
+        if root_path.name == "DCIM":
+            card_root = root_path.parent
+        else:
+            for parent in root_path.parents:
+                if parent.name == "DCIM":
+                    card_root = parent.parent
+                    break
+
+        # Skip if already handled as video card
+        if str(card_root.resolve()) in exclude:
+            continue
+        if str(card_root) in seen_roots:
+            continue
+        seen_roots.add(str(card_root))
+
+        # Determine camera model from raw extension
+        camera_model = "Unknown"
+        for f in photo_files:
+            ext = Path(f).suffix.lower()
+            if ext in ('.cr2', '.cr3'):
+                camera_model = "Canon"
+                break
+            elif ext == '.arw':
+                camera_model = "Sony"
+                break
+            elif ext == '.nef':
+                camera_model = "Nikon"
+                break
+            elif ext == '.raf':
+                camera_model = "Fujifilm"
+                break
+            elif ext == '.orf':
+                camera_model = "Olympus"
+                break
+
+        date = _extract_date_from_ancestors(card_root)
+        file_count = _count_files_in_tree(str(card_root))
+
+        results.append({
+            "path": str(card_root),
+            "camera_model": camera_model,
+            "date": date,
+            "file_count": file_count,
+        })
+
+    return results
+
+
 def build_reorganize_plan(
     input_path: str,
     cards: List[CardInfo],
@@ -1423,11 +1024,47 @@ def build_reorganize_plan(
                 file_count=_count_files_in_tree(str(reports_folder)),
             ))
 
+    # --- Photo folders ---
+    photo_folders = _find_photo_folders(input_path, exclude_paths=video_card_paths)
+    for pf_info in photo_folders:
+        date = pf_info["date"] or "Unknown_Date"
+        photo_path = Path(pf_info["path"])
+        camera_model = pf_info.get("camera_model", "Unknown")
+        photo_dir = input_dir / job_name / date / "Photos" / camera_model
+        dest = photo_dir / photo_path.name
+
+        plan.moves.append(ReorgMove(
+            source=pf_info["path"],
+            destination=str(dest),
+            media_type="photo",
+            camera_model=camera_model,
+            reel=photo_path.name,
+            date=date,
+            file_count=pf_info["file_count"],
+        ))
+
     # --- Validate no duplicate destinations ---
-    seen_dests: Dict[str, str] = {}  # dest → source that claimed it
-    for move in plan.moves:
+    # Report conflicts instead of silently auto-suffixing
+    seen_dests: Dict[str, int] = {}  # dest → index of first move claiming it
+    for i, move in enumerate(plan.moves):
         if move.destination in seen_dests:
-            # Disambiguate with a counter suffix
+            first_idx = seen_dests[move.destination]
+            # Check if this is a report-folder collision (harmless) vs card collision
+            first_move = plan.moves[first_idx]
+            if move.media_type != first_move.media_type:
+                conflict_type = "cross_type"
+            elif "_Reports" in Path(move.source).name or "_Reports" in Path(first_move.source).name:
+                conflict_type = "duplicate_report"
+            else:
+                conflict_type = "duplicate_card"
+
+            plan.conflicts.append(ReorgConflict(
+                move_indices=[first_idx, i],
+                destination=move.destination,
+                conflict_type=conflict_type,
+            ))
+
+            # Still auto-suffix for now (user can review conflicts in UI)
             base_dest = move.destination
             counter = 2
             while move.destination in seen_dests:
@@ -1437,7 +1074,7 @@ def build_reorganize_plan(
                 f"Destination conflict: '{Path(move.source).name}' "
                 f"renamed to '{Path(move.destination).name}' to avoid collision."
             )
-        seen_dests[move.destination] = move.source
+        seen_dests[move.destination] = i
 
     return plan
 
@@ -1706,6 +1343,7 @@ class PreflightResult:
     disk_space_needed_gb: float = 0
     disk_space_available_gb: float = 0
     estimated_render_time_min: float = 0
+    skipped_cards: List[dict] = field(default_factory=list)  # Cards skipped due to complete proxies
 
     def add_warning(self, msg: str):
         self.warnings.append(msg)
@@ -1761,43 +1399,28 @@ def run_preflight_checks(cards: List[CardInfo], output_path: str,
     except Exception:
         pass
 
-    # Check for duplicate proxies already in output — skip already-proxied clips
-    # Check both the specified output_dir AND per-camera _Proxy folders
-    all_proxy_stems = set()
-
-    # Collect from specified output dir
-    if output_dir.exists() and output_dir.is_dir():
-        all_proxy_stems.update(
-            f.stem for f in output_dir.iterdir()
-            if f.is_file() and f.suffix.lower() in {'.mov', '.mp4'}
-        )
-
-    # Collect from per-camera _Proxy folders (sibling of camera type folders)
-    for card in cards:
-        cam_folder = _find_camera_type_folder(card)
-        if cam_folder:
-            proxy_folder = Path(cam_folder).parent / f"{Path(cam_folder).name}_Proxy"
-            if proxy_folder.exists() and proxy_folder.is_dir():
-                all_proxy_stems.update(
-                    f.stem for f in proxy_folder.iterdir()
-                    if f.is_file() and f.suffix.lower() in {'.mov', '.mp4'}
-                )
-
-    if all_proxy_stems:
-        for card in cards:
-            incoming = set(Path(c.filename).stem for c in card.clips)
-            overlap = incoming & all_proxy_stems
-            if overlap:
-                card.clips = [c for c in card.clips
-                              if Path(c.filename).stem not in all_proxy_stems]
-                result.add_warning(
-                    f"{card.camera_type} {card.card_id}: Skipping {len(overlap)} clip(s) — "
-                    f"proxies already exist"
-                )
-        # Remove cards with no remaining clips
-        empty_cards = [c for c in cards if not any(True for cl in c.clips)]
-        for ec in empty_cards:
-            cards.remove(ec)
+    # Handle proxy status per card (uses scan-time detection from _detect_existing_proxies)
+    skipped_cards = []
+    for card in cards[:]:  # iterate copy since we may remove items
+        if card.proxy_status == "complete":
+            # Fully proxied → skip entirely
+            skipped_cards.append({
+                "card_id": card.card_id,
+                "camera_label": card.camera_label,
+                "clip_count": card.clip_count,
+                "reason": "All clips already proxied",
+            })
+            result.add_warning(
+                f"{card.camera_label} {card.card_id}: Skipping — all {card.clip_count} clips already proxied"
+            )
+            cards.remove(card)
+        elif card.proxy_status == "partial":
+            # Partially proxied → clean existing proxies for this card, re-render all
+            cleaned = cleanup_partial_proxies(card)
+            result.add_warning(
+                f"{card.camera_label} {card.card_id}: Cleaned {cleaned} partial proxies — will re-render all {card.clip_count} clips"
+            )
+    result.skipped_cards = skipped_cards
 
     # Estimate disk space needed
     all_clips = [c for card in cards for c in card.clips ]
@@ -1889,23 +1512,32 @@ def read_clip_properties(resolve, clips: List[MediaClip]) -> List[MediaClip]:
         return clips
 
     # Read properties from each imported clip
-    # Build a filename → clip mapping for reliable matching
-    clip_map = {c.filename: c for c in clips}
+    # Build a path → clip mapping for reliable matching (handles duplicate basenames)
+    path_map = {c.path: c for c in clips}
+    filename_map: Dict[str, List[MediaClip]] = defaultdict(list)
+    for c in clips:
+        filename_map[c.filename].append(c)
 
     for mp_item in imported:
         props = mp_item.GetClipProperty()
         if not props:
             continue
 
-        # Match by filename
-        item_name = mp_item.GetName()
-        clip = clip_map.get(item_name)
+        # Match by full file path first (handles duplicate basenames across offloads)
+        file_path = str(props.get("File Path", ""))
+        clip = path_map.get(file_path)
         if not clip:
-            # Try with common variations
-            for key in clip_map:
-                if Path(key).stem == Path(item_name).stem:
-                    clip = clip_map[key]
-                    break
+            # Fall back to filename matching for compatibility
+            item_name = mp_item.GetName()
+            candidates = filename_map.get(item_name, [])
+            if len(candidates) == 1:
+                clip = candidates[0]
+            elif not candidates:
+                # Try stem matching as last resort
+                for key, group in filename_map.items():
+                    if Path(key).stem == Path(item_name).stem and len(group) == 1:
+                        clip = group[0]
+                        break
         if not clip:
             continue
 
@@ -1950,20 +1582,19 @@ def read_clip_properties(resolve, clips: List[MediaClip]) -> List[MediaClip]:
         # Codec
         clip.codec = str(props.get("Video Codec", props.get("Codec", "")))
 
-        # Camera model from Resolve metadata — refine the camera type.
+        # Camera model from Resolve metadata — add as evidence to detection result.
         # Prefer "Camera Type" (full model like "Canon EOS C400") over
         # "Camera #" (often just the unit letter like "A").
         camera = props.get("Camera Type", "") or props.get("Camera #", "")
         if camera:
             camera_str = str(camera).strip()
-            refined = detect_model_from_resolve_metadata(camera_str, clip.camera_type)
-            if refined:
-                clip.camera_type = refined
+            if clip.detection:
+                # Add Resolve evidence to the detection result
+                improved = _add_resolve_evidence(camera_str, clip.detection)
+                if improved:
+                    clip.camera_type = clip.detection.camera_label
             elif clip.camera_type in CAMERA_STRUCTURES:
-                # Only use the raw Resolve string when camera_type is still
-                # a generic classification (e.g., "Canon_MXF", "ARRI").
-                # If sidecar/MIF detection already refined it to a specific
-                # model like "C400", don't overwrite it.
+                # Legacy fallback for clips without detection result
                 clip.camera_type = camera_str
 
     # Cleanup temp project
@@ -1990,21 +1621,10 @@ def _find_camera_type_folder(card: CardInfo) -> str:
     # as the highest-level folder that contains camera-specific content.
 
     # Use card_folder as starting point — it's where clips were found.
-    # card_folder is set by process_potential_card to the folder passed in.
     card_folder = Path(card.card_folder)
 
-    # Check if card_folder itself is the camera type folder
-    # (this happens when scanning from camera type level, e.g., scan C300Mk3/)
-    # In that case, card_folder IS the camera type folder.
-
-    # When scanning from Videos/, children are tried as cards.
-    # For Canon: C300Mk3 fails → CanonB001 succeeds → card_folder = C300Mk3 (the child tried)
-    #   Wait, actually process_potential_card is called on CanonB001 (grandchild) not C300Mk3
-    # For ARRI: AlexaMini succeeds → card_folder = AlexaMini
-    # For Sony: FX3 fails → D001 succeeds → card_folder = FX3 (child) or D001 (grandchild)?
-
-    # The safest approach: walk up from card_folder, checking if siblings include _Proxy folders
-    # or if the parent has _Proxy children for other camera types.
+    # Walk up from card_folder, checking if siblings include _Proxy folders
+    # or if the parent has a project-level name like "Videos".
     current = card_folder
     while current != current.parent:
         parent = current.parent
@@ -2080,7 +1700,8 @@ def build_timeline_specs(cards: List[CardInfo]) -> List[TimelineSpec]:
 
 def render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
                    bitrate: int = 0, auto_render: bool = False,
-                   progress_callback=None) -> List[RenderResult]:
+                   progress_callback=None,
+                   output_mode: str = "sibling") -> List[RenderResult]:
     """
     Create Resolve project, timelines, and render jobs for proxy transcoding.
 
@@ -2124,6 +1745,7 @@ def render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
             camera_label=spec.camera_label,
             output_dir="",
             source_clip_count=len(spec.clips),
+            _expected_stems={Path(c.filename).stem for c in spec.clips},
         )
 
         # Use per-spec bitrate or auto-suggest
@@ -2180,15 +1802,21 @@ def render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
         except Exception as e:
             log.warning(f"  Could not get frame count for '{tl_name}': {e}")
 
-        # Determine output directory: per-spec if camera_folder differs from output_base,
-        # otherwise use output_base directly
-        if spec.camera_folder:
-            # Derive output: sibling of camera folder with _Proxy suffix
-            # e.g., Videos/AlexaMini → Videos/AlexaMini_Proxy
-            cam_folder = Path(spec.camera_folder)
-            proxy_dir = str(cam_folder.parent / f"{cam_folder.name}_Proxy")
+        # Determine output directory based on output_mode
+        if output_mode == "custom_root":
+            # Custom root mode: {output_base}/{CameraFolder}_Proxy/
+            if spec.camera_folder:
+                cam_name = Path(spec.camera_folder).name
+                proxy_dir = str(Path(output_base) / f"{cam_name}_Proxy")
+            else:
+                proxy_dir = output_base
         else:
-            proxy_dir = output_base
+            # Sibling mode (default): {CameraFolder}/../{CameraFolder}_Proxy/
+            if spec.camera_folder:
+                cam_folder = Path(spec.camera_folder)
+                proxy_dir = str(cam_folder.parent / f"{cam_folder.name}_Proxy")
+            else:
+                proxy_dir = output_base
         os.makedirs(proxy_dir, exist_ok=True)
         result.output_dir = proxy_dir
 
@@ -2389,16 +2017,24 @@ def render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
 
 
 def _post_render_cleanup(result: RenderResult) -> RenderResult:
-    """Clean up after rendering: delete XML artifacts, count output files."""
+    """Clean up after rendering: delete XML artifacts, count output files.
+
+    Verification is job-scoped — only counts output files whose stems match
+    the expected clips for this specific render job, not the entire folder.
+    """
     output_dir = Path(result.output_dir)
     if not output_dir.exists():
         return result
 
-    # Count output media files
-    output_files = [
+    # Count output media files scoped to this job's expected outputs
+    all_media = [
         f for f in output_dir.iterdir()
         if f.is_file() and f.suffix.lower() in {'.mov', '.mp4'}
     ]
+    if result._expected_stems is not None:
+        output_files = [f for f in all_media if f.stem in result._expected_stems]
+    else:
+        output_files = all_media
     result.output_clip_count = len(output_files)
 
     # Delete XML artifacts from Premiere XML preset

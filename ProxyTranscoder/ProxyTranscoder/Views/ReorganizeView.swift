@@ -30,6 +30,33 @@ struct ReorganizeView: View {
 
                 Divider()
 
+                // Conflicts
+                if let conflicts = plan.conflicts, !conflicts.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label("\(conflicts.count) destination conflict(s) detected",
+                              systemImage: "exclamationmark.triangle.fill")
+                            .font(.subheadline)
+                            .foregroundStyle(.red)
+                        ForEach(conflicts) { conflict in
+                            HStack {
+                                Image(systemName: "arrow.triangle.merge")
+                                    .foregroundStyle(.red)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(URL(fileURLWithPath: conflict.destination).lastPathComponent)
+                                        .font(.caption)
+                                        .fontWeight(.medium)
+                                    Text("Type: \(conflict.conflictType.replacingOccurrences(of: "_", with: " "))")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal)
+                    .padding(.vertical, 6)
+                    Divider()
+                }
+
                 // Warnings
                 if !plan.warnings.isEmpty {
                     warningsSection(plan.warnings)
@@ -184,17 +211,20 @@ private struct ReelNode: Identifiable {
 }
 
 /// Build reel nodes from moves, merging report folders into their parent card's entry.
+/// Uses destination folder name to differentiate duplicate offloads that were auto-suffixed.
 private func reelNodes(from moves: [ReorgMoveInfo], idPrefix: String) -> [ReelNode] {
-    // Group by reel, summing file counts (card + reports share the same reel)
+    // Group by destination folder name — this keeps auto-suffixed duplicates separate
+    // while still merging report folders into their parent card (same destination base).
     var reelTotals: [(name: String, fileCount: Int)] = []
-    var seen: [String: Int] = [:]  // reel name → index in reelTotals
+    var seen: [String: Int] = [:]  // destination folder name → index in reelTotals
 
-    for move in moves.sorted(by: { $0.reel < $1.reel }) {
-        if let idx = seen[move.reel] {
+    for move in moves.sorted(by: { $0.destination < $1.destination }) {
+        let destName = URL(fileURLWithPath: move.destination).lastPathComponent
+        if let idx = seen[destName] {
             reelTotals[idx].fileCount += move.fileCount
         } else {
-            seen[move.reel] = reelTotals.count
-            reelTotals.append((name: move.reel, fileCount: move.fileCount))
+            seen[destName] = reelTotals.count
+            reelTotals.append((name: destName, fileCount: move.fileCount))
         }
     }
 
@@ -208,9 +238,10 @@ private func buildTree(from plan: ReorgPlanResult) -> [DateGroup] {
     return byDate.keys.sorted().map { date in
         let moves = byDate[date]!
 
-        // Split into video and audio
+        // Split into video, audio, and photo
         let videoMoves = moves.filter { $0.mediaType == "video" }
         let audioMoves = moves.filter { $0.mediaType == "audio" }
+        let photoMoves = moves.filter { $0.mediaType == "photo" }
 
         var categories: [CategoryNode] = []
 
@@ -238,6 +269,19 @@ private func buildTree(from plan: ReorgPlanResult) -> [DateGroup] {
                 )
             }
             categories.append(CategoryNode(id: "\(date)_Audio", name: "Audio", icon: "speaker.wave.2", models: models))
+        }
+
+        if !photoMoves.isEmpty {
+            let byModel = Dictionary(grouping: photoMoves, by: \.cameraModel)
+            let models = byModel.keys.sorted().map { model in
+                ModelNode(
+                    id: "\(date)_Photos_\(model)",
+                    name: model,
+                    icon: "camera",
+                    reels: reelNodes(from: byModel[model]!, idPrefix: "\(date)_Photos_\(model)")
+                )
+            }
+            categories.append(CategoryNode(id: "\(date)_Photos", name: "Photos", icon: "photo", models: models))
         }
 
         return DateGroup(id: date, date: formatDate(date), categories: categories)

@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 struct PreflightView: View {
     @Environment(AppState.self) private var appState
@@ -97,15 +98,84 @@ struct PreflightView: View {
                             }
                         }
 
-                        // Output path
+                        // Skipped cards
+                        if let skipped = pf.skippedCards, !skipped.isEmpty {
+                            GroupBox {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    ForEach(skipped) { card in
+                                        HStack {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .foregroundStyle(.green)
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text("\(card.cameraLabel) \(card.cardId)")
+                                                    .font(.body)
+                                                Text("\(card.clipCount) clips — \(card.reason)")
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            Spacer()
+                                        }
+                                    }
+                                }
+                                .padding(.vertical, 4)
+                            } label: {
+                                Label("Skipped Cards", systemImage: "arrow.right.circle")
+                            }
+                        }
+
+                        // Output routing
                         GroupBox("Output") {
-                            HStack {
-                                Image(systemName: "folder")
-                                Text(pf.outputPath)
-                                    .font(.system(.body, design: .monospaced))
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                Spacer()
+                            VStack(alignment: .leading, spacing: 12) {
+                                HStack {
+                                    Image(systemName: "folder")
+                                    Text(pf.outputPath)
+                                        .font(.system(.body, design: .monospaced))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Spacer()
+                                }
+
+                                HStack(spacing: 12) {
+                                    Text("Proxy Destination:")
+                                        .font(.subheadline)
+                                    Picker("", selection: Bindable(appState).outputMode) {
+                                        Text("Next to Source").tag("sibling")
+                                        Text("Custom Folder").tag("custom_root")
+                                    }
+                                    .pickerStyle(.segmented)
+                                    .frame(maxWidth: 300)
+                                }
+
+                                if appState.outputMode == "custom_root" {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        HStack {
+                                            Text(appState.customOutputPath ?? "No folder selected")
+                                                .font(.system(.body, design: .monospaced))
+                                                .foregroundStyle(appState.customOutputPath != nil ? .primary : .secondary)
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                            Spacer()
+                                            Button("Choose...") {
+                                                let panel = NSOpenPanel()
+                                                panel.canChooseFiles = false
+                                                panel.canChooseDirectories = true
+                                                panel.allowsMultipleSelection = false
+                                                panel.prompt = "Select Proxy Output Folder"
+                                                if panel.runModal() == .OK, let url = panel.url {
+                                                    appState.customOutputPath = url.path
+                                                }
+                                            }
+                                            .buttonStyle(.bordered)
+                                        }
+
+                                        if let error = appState.customOutputError {
+                                            Label(error, systemImage: "exclamationmark.triangle.fill")
+                                                .font(.caption)
+                                                .foregroundStyle(.red)
+                                        }
+                                    }
+                                    .padding(.leading, 4)
+                                }
                             }
                             .padding(.vertical, 4)
                         }
@@ -123,7 +193,7 @@ struct PreflightView: View {
                         }
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(!pf.passed)
+                    .disabled(!appState.canStartRender)
                 }
                 .padding()
             }

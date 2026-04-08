@@ -142,27 +142,75 @@ struct CardRow: View {
                 .padding(.vertical, 1)
             }
         } label: {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(card.cardId)
-                        .font(.headline)
-                    Text(card.cameraLabel)
-                        .font(.caption)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 4) {
+                            Text(card.displayLabel)
+                                .font(.headline)
+
+                            // Detection confidence indicator
+                            if let detection = card.detection {
+                                if detection.confidence == "conflicting" {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .foregroundStyle(.red)
+                                        .font(.caption)
+                                        .help("Conflicting detection: \(detection.conflictReason ?? "multiple camera types")")
+                                } else if detection.confidence == "inferred" {
+                                    Image(systemName: "questionmark.circle.fill")
+                                        .foregroundStyle(.orange)
+                                        .font(.caption)
+                                        .help("Detection inferred — not confirmed by sidecar or metadata")
+                                }
+                            }
+                        }
+                        Text(card.cameraLabel)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer()
+
+                    Text("\(card.clipCount) clips")
                         .foregroundStyle(.secondary)
+
+                    // Proxy status badges
+                    if let status = card.proxyStatus {
+                        switch status {
+                        case "complete":
+                            Label("Fully Proxied", systemImage: "checkmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.green)
+                        case "partial":
+                            Label("Partial — will re-render", systemImage: "arrow.clockwise.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        default:
+                            if card.alreadyProxied {
+                                Label("Proxied", systemImage: "checkmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.green)
+                            } else if card.proxiedCount > 0 {
+                                Text("\(card.proxiedCount)/\(card.clipCount) proxied")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+                    } else if card.alreadyProxied {
+                        Label("Proxied", systemImage: "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                    } else if card.proxiedCount > 0 {
+                        Text("\(card.proxiedCount)/\(card.clipCount) proxied")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
                 }
 
-                Spacer()
-
-                Text("\(card.clipCount) clips")
-                    .foregroundStyle(.secondary)
-
-                if card.alreadyProxied {
-                    Label("Proxied", systemImage: "checkmark.circle.fill")
-                        .font(.caption)
-                        .foregroundStyle(.green)
-                } else if card.proxiedCount > 0 {
-                    Text("\(card.proxiedCount)/\(card.clipCount) proxied")
-                        .font(.caption)
+                // Card collision warning
+                if let warning = card.collisionWarning {
+                    Label(warning, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption2)
                         .foregroundStyle(.orange)
                 }
             }
