@@ -63,10 +63,10 @@ Requires: Xcode, macOS 14+, Python 3 (for the bridge subprocess), DaVinci Resolv
 - `REDDetector` — `.r3d` extension (definitive), Resolve metadata for model
 - `BlackmagicDetector` — `.braw` extension (definitive), MOV header check for Video Assist
 - `CanonDetector` — path structure (`/CONTENTS/CLIPS`, `/DCIM/`), XML sidecar, MIF binary, CRM header
-- `SonyDetector` — path structure (`/M4ROOT/CLIP/`, `/XDROOT/Clip/`), `MEDIAPRO.XML` sidecar
+- `SonyDetector` — path structure (`/M4ROOT/CLIP/`, `/XDROOT/Clip/`), `MEDIAPRO.XML` sidecar, per-clip Non-Real Time Meta XML sidecar (fallback when M4ROOT stripped)
 - `ARRIDetector` — `.ari` extension (definitive), cinema naming + ALE sidecar for `.mxf`/`.mov`
 - `PhotoDetector` — photo extensions in known structures (DCIM, raw extensions)
-- `AudioRecorderDetector` — folder-based detection for Sound Devices, Tentacle, Zoom
+- `AudioRecorderDetector` — folder-based detection for Sound Devices, Zaxcom (Nova, Nomad, Deva), Tentacle, Zoom
 
 **Data flow:**
 ```
@@ -130,9 +130,13 @@ Proxy detection is **card-scoped** — each card is checked against its specific
 
 **MP3 companion card detection** — audio recorders like the Sound Devices 833 write MP3 copies to a second SD card. These folders contain only `.mp3` files and lack recorder clues in their path. They're matched to a known recorder on the same date and labeled as `{recorder} MP3` (e.g., `833 MP3`).
 
-**Job name inference** — strips common DIT suffixes like "Backup", "Master", "Copy" from volume names. Falls back to the folder name.
+**Job name inference** — strips common DIT suffixes like "Backup", "Master", "Copy" from volume names. When the input is a subfolder of a volume (e.g., `/Volumes/BACKUP/ado_5982_paypal-webinar`), checks the folder's own name first. Falls back to searching children.
 
-**Date extraction** — walks up ancestor folders looking for `YYYY_MM_DD` or `YYYYMMDD` patterns. Falls back to file modification time.
+**Anti-nesting** — when the detected job name matches the input folder name, `root_path = input_dir` (no nested job folder). `scan_path` is stored in the plan to decouple cleanup walk from `root_path`. This handles template-structured drives where the scan target IS the job folder.
+
+**Date extraction** — walks up ancestor folders looking for `YYYY_MM_DD` or `YYYYMMDD` patterns. Falls back to YYMMDD embedded in clip filenames (e.g., `A001C001_260203N5_CANON.CRM` → `20260203`), using the earliest date across all clips in a card to handle timezone drift. Last resort: file modification time.
+
+**Card name mismatch detection** — when a DIT folder name follows the `{Letter}_{Model}` pattern (e.g., `A_C400`) and the embedded model doesn't match the CRM/XML-detected camera, the folder is renamed to the card_id (e.g., `A001`). Correctly labeled folders are kept as-is.
 
 ## Output Routing
 
