@@ -251,11 +251,18 @@ def _find_card_folder(file_path: str, cam_type: str) -> str:
         return str(fp.parent)
 
     if cam_type == "Canon_CRM":
+        reel_candidate = None
         for parent in fp.parents:
             if (parent / "CONTENTS").exists():
                 return str(parent)
             if parent.name == "CRM":
                 return str(parent.parent)
+            # CRM files in REEL_XXX without CRM/ wrapper — save as
+            # candidate but keep looking for CRM/ (which takes priority)
+            if reel_candidate is None and re.match(r'^REEL_\d+$', parent.name, re.IGNORECASE):
+                reel_candidate = str(parent.parent)
+        if reel_candidate:
+            return reel_candidate
         return str(fp.parent)
 
     if cam_type == "Canon_MP4":
@@ -269,6 +276,9 @@ def _find_card_folder(file_path: str, cam_type: str) -> str:
             if (parent / "M4ROOT").exists():
                 return str(parent)
             if parent.name in ("M4ROOT", "XDROOT"):
+                return str(parent.parent)
+            # DITs sometimes strip M4ROOT, leaving clips in a bare CLIP/ folder
+            if parent.name == "CLIP":
                 return str(parent.parent)
         return str(fp.parent)
 
@@ -525,6 +535,13 @@ _DRIVE_NAME_SUFFIXES = re.compile(
     re.IGNORECASE,
 )
 
+# Job name pattern: 2-5 letter client abbreviation, separator, 4-digit number,
+# separator, short description. e.g. "ado_5950_spot-int", "emo-2317-example"
+# Allows multiple separators (DITs sometimes add extra spaces like "ado_ 5950")
+_JOB_NAME_PATTERN = re.compile(
+    r'[a-zA-Z]{2,5}[-_ ]+\d{4}[-_ ]+[a-zA-Z][-a-zA-Z0-9_ ]*'
+)
+
 # Reel/roll pattern: A001, B002, C003 etc. at start of folder name
 _REEL_PATTERN = re.compile(r'^([A-Z]\d{3,4})', re.IGNORECASE)
 
@@ -534,10 +551,29 @@ _SOUND_ROLL_PATTERN = re.compile(r'^Sound Roll\s+(\d+)', re.IGNORECASE)
 # Date patterns found in folder names
 _DATE_UNDERSCORE = re.compile(r'(\d{4})_(\d{2})_(\d{2})')  # 2026_03_31
 _DATE_COMPACT = re.compile(r'(20\d{6})')                     # 20260331
+_DATE_DASHED = re.compile(r'(\d{4})-(\d{2})-(\d{2})')       # 2025-12-04
+
+# YYMMDD date embedded in cinema camera clip filenames after card+clip ID:
+#   A001C001_260203N5_CANON.CRM        → 260203
+#   B_0001C001X260203_143122CO_CANON   → 260203
+#   C001C001_260203PU.MP4              → 260203
+_CLIP_DATE_PATTERN = re.compile(
+    r'[A-Z]_?\d{3,4}C\d{3,4}[_X](\d{6})', re.IGNORECASE
+)
 
 # Sound Devices recorder patterns in folder names
 _SD_RECORDER_PATTERN = re.compile(
     r'\b(833|633|688|664|mixpre[- ]?\d+|scorpio)\b', re.IGNORECASE
+)
+
+# Zaxcom recorder patterns in folder names.
+# "maxx" requires "zaxcom" prefix to avoid false positives in job names.
+_ZAXCOM_RECORDER_PATTERN = re.compile(
+    r'\b(nova\s*\d*|nomad\s*\d*|deva\s*\d*|zaxcom\s*maxx)\b', re.IGNORECASE
+)
+# Looser pattern for use inside Zaxcom CSV reports (already confirmed Zaxcom)
+_ZAXCOM_CSV_PATTERN = re.compile(
+    r'\b(nova\s*\d*|nomad\s*\d*|deva\s*\d*|maxx)\b', re.IGNORECASE
 )
 
 # Tentacle TrackE pattern
@@ -572,6 +608,7 @@ class ReorgPlan:
     """Complete reorganization plan."""
     job_name: str
     root_path: str       # where the reorganized structure will be created
+    scan_path: str = ""  # original input path — used for cleanup walk root
     moves: List[ReorgMove] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     conflicts: List[ReorgConflict] = field(default_factory=list)
@@ -580,6 +617,7 @@ class ReorgPlan:
         return {
             "job_name": self.job_name,
             "root_path": self.root_path,
+            "scan_path": self.scan_path,
             "moves": [
                 {
                     "source": m.source,
@@ -604,24 +642,122 @@ class ReorgPlan:
         }
 
 
+def _looks_like_job_name(name: str) -> bool:
+    """Check if a string matches the common job name pattern (e.g. ado_5950_spot-int)."""
+    return bool(_JOB_NAME_PATTERN.fullmatch(name.strip()))
+
+
+def _extract_job_name_from_string(s: str) -> Optional[str]:
+    """Extract a job name pattern from a longer string (e.g. folder name).
+
+    Strips trailing date patterns first (DITs append YYYYMMDD to folder names),
+    then normalizes stray whitespace in the result.
+    """
+    # Strip trailing dates that DITs append to folder names
+    cleaned = re.sub(r'[-_ ]*(20\d{6})$', '', s)
+    cleaned = re.sub(r'[-_ ]*(\d{4}_\d{2}_\d{2})$', '', cleaned)
+    cleaned = cleaned.rstrip('-_ ')
+
+    m = _JOB_NAME_PATTERN.search(cleaned)
+    if not m:
+        return None
+
+    result = m.group(0).strip()
+    # Remove stray whitespace (e.g. "ado_ 5950" → "ado_5950")
+    result = re.sub(r'\s+', '', result)
+    # Clean trailing separators
+    result = result.rstrip('-_')
+    return result if result else None
+
+
 def detect_job_name(input_path: str) -> str:
     """
-    Try to infer a job name from the volume name or top-level folder.
-    Strips common suffixes like 'Backup', 'Master', etc.
+    Try to infer a job name from the volume name, folder names, or file metadata.
+
+    Strategy:
+    1. Check the volume name or top-level folder — if it looks like a job name, use it.
+    2. If not, search immediate children and DIT wrapper folder names for a job name pattern.
+    3. If still nothing, check Sound Devices CSV sound reports for a "Job" field.
+    4. Fall back to the volume/folder name (user can always override during reorg).
     """
     p = Path(input_path).resolve()
 
-    # If input is on an external volume, use the volume name
+    # Determine the top-level name (volume or folder)
     parts = p.parts
     if len(parts) >= 3 and parts[1] == "Volumes":
-        volume_name = parts[2]
-        cleaned = _DRIVE_NAME_SUFFIXES.sub('', volume_name).strip()
-        if cleaned:
-            return cleaned
+        top_name = parts[2]
+    else:
+        top_name = p.name
 
-    # Otherwise use the top-level folder name provided
-    cleaned = _DRIVE_NAME_SUFFIXES.sub('', p.name).strip()
-    return cleaned or p.name
+    # If scanning a subfolder (not the volume root itself), check the
+    # folder's own name first.  This handles template-structured drives
+    # where the job folder lives on a generically-named volume (e.g.
+    # /Volumes/BACKUP/ado_5982_paypal-webinar — "BACKUP" is the volume,
+    # but the scanned folder IS the job).
+    if len(parts) > 3 and parts[1] == "Volumes":
+        folder_name = p.name
+        cleaned_folder = _DRIVE_NAME_SUFFIXES.sub('', folder_name).strip()
+        if cleaned_folder and _looks_like_job_name(cleaned_folder):
+            return cleaned_folder
+        extracted = _extract_job_name_from_string(folder_name)
+        if extracted:
+            return extracted
+
+    cleaned_top = _DRIVE_NAME_SUFFIXES.sub('', top_name).strip()
+
+    # If the top-level name itself looks like a job name, use it directly
+    if _looks_like_job_name(cleaned_top):
+        return cleaned_top
+
+    # Search folder names for a job name pattern.
+    # Typical structures vary in depth:
+    #   /Volumes/DriveName/Source/Video/CameraModel/C001_job_date  (4 deep from volume)
+    #   /Volumes/DriveName/Video/CameraModel/C001_job_date         (3 deep from volume)
+    #   /Volumes/DriveName/C001_job_date                           (1 deep from volume)
+    candidates = []
+
+    def _search_dirs(directory: Path):
+        try:
+            for item in sorted(directory.iterdir()):
+                if not item.is_dir() or item.name.startswith('.'):
+                    continue
+                extracted = _extract_job_name_from_string(item.name)
+                if extracted:
+                    candidates.append(extracted)
+                else:
+                    _search_dirs(item)
+        except PermissionError:
+            pass
+
+    _search_dirs(p)
+
+    # If we found job name candidates, prefer the most complete (longest) one.
+    # Multiple sources may have the same job at different verbosity levels
+    # (e.g. "ado-5950-spot-int" from audio vs "ado_5950_spotlights-fy26-intuit"
+    # from DIT wrapper folders). The longest variant has the most detail.
+    if candidates:
+        return max(candidates, key=len)
+
+    # Check Sound Devices CSV sound reports for a "Job" field
+    try:
+        for csv_path in p.rglob('*.CSV'):
+            try:
+                with open(csv_path, 'r', errors='ignore') as f:
+                    for line in f:
+                        if line.startswith('Job,'):
+                            job_val = line.split(',', 1)[1].strip()
+                            if job_val:
+                                return job_val
+                        # Stop reading after the header section
+                        if line.strip() == '' or line.startswith('Track'):
+                            break
+            except (OSError, UnicodeDecodeError):
+                continue
+    except PermissionError:
+        pass
+
+    # Fall back to cleaned top-level name
+    return cleaned_top or top_name
 
 
 def _count_files_in_tree(path: str) -> int:
@@ -651,6 +787,34 @@ def _extract_date_from_ancestors(path: Path) -> Optional[str]:
 
 
 
+def _extract_date_from_clip_filenames(clips: list) -> Optional[str]:
+    """
+    Extract the earliest recording date from clip filenames.
+
+    Cinema cameras embed YYMMDD in clip names after the card+clip ID:
+        A001C001_260203N5_CANON.CRM  →  260203  →  20260203
+        C001C001_260203PU.MP4        →  260203  →  20260203
+
+    Uses the earliest date across all clips, since timezone drift only
+    pushes dates forward — a camera set to UTC+1 in a US timezone will
+    show the next day for late-afternoon clips, but the first clips of
+    the shooting day are always correct.
+    """
+    dates = set()
+    for clip in clips:
+        m = _CLIP_DATE_PATTERN.search(clip.filename)
+        if m:
+            yymmdd = m.group(1)
+            month = int(yymmdd[2:4])
+            day = int(yymmdd[4:6])
+            if 1 <= month <= 12 and 1 <= day <= 31:
+                dates.add(f"20{yymmdd}")
+
+    if dates:
+        return min(dates)
+    return None
+
+
 def _detect_recorder_model(audio_folder: Path) -> str:
     """
     Detect audio recorder model from folder names or metadata.
@@ -663,6 +827,9 @@ def _detect_recorder_model(audio_folder: Path) -> str:
         m = _SD_RECORDER_PATTERN.search(name)
         if m:
             return m.group(1).replace('-', '').replace(' ', '')
+        m = _ZAXCOM_RECORDER_PATTERN.search(name)
+        if m:
+            return m.group(1).replace(' ', '')
         m = _TRACKE_PATTERN.search(name)
         if m:
             return "TrackE"
@@ -674,11 +841,64 @@ def _detect_recorder_model(audio_folder: Path) -> str:
                 m = _SD_RECORDER_PATTERN.search(child.name)
                 if m:
                     return m.group(1).replace('-', '').replace(' ', '')
+                m = _ZAXCOM_RECORDER_PATTERN.search(child.name)
+                if m:
+                    return m.group(1).replace(' ', '')
                 m = _TRACKE_PATTERN.search(child.name)
                 if m:
                     return "TrackE"
     except OSError:
         pass
+
+    # Check files in the folder for recorder clues.
+    # MHL filenames from OffShoot contain the card label, e.g.
+    # "OffShoot Media Hash List - ... - 833 SD1 - EMO Main.mhl"
+    # Sound Devices CSV sound reports start with "SOUND REPORT".
+    # Zaxcom CSV sound reports start with "Zaxcom Sound Report".
+    # DevaMirror.log indicates a Zaxcom Deva mirror card.
+    # Prefer specific model (from MHL/CSV) over generic fallback.
+    has_sd_csv = False
+    zaxcom_model = None
+    try:
+        for f in audio_folder.iterdir():
+            if f.is_dir():
+                continue
+            if f.name == 'DevaMirror.log':
+                # Zaxcom Deva mirror card — but the actual recorder might be
+                # a Nova or Nomad, so check CSV first for specific model
+                if not zaxcom_model:
+                    zaxcom_model = "Zaxcom"
+            if f.suffix.lower() == '.mhl':
+                m = _SD_RECORDER_PATTERN.search(f.stem)
+                if m:
+                    return m.group(1).replace('-', '').replace(' ', '')
+                m = _ZAXCOM_RECORDER_PATTERN.search(f.stem)
+                if m:
+                    return m.group(1).replace(' ', '')
+            if f.suffix.lower() == '.csv':
+                try:
+                    with open(f, 'r', errors='ignore') as fh:
+                        first_line = fh.readline()
+                        if first_line.startswith('SOUND REPORT'):
+                            has_sd_csv = True
+                        elif first_line.startswith('Zaxcom Sound Report'):
+                            # Second line has model: "Sound Report created by Zaxcom NOVA1"
+                            second_line = fh.readline()
+                            m = _ZAXCOM_CSV_PATTERN.search(second_line)
+                            if m:
+                                zaxcom_model = m.group(1).replace(' ', '')
+                            else:
+                                zaxcom_model = "Zaxcom"
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+    if zaxcom_model:
+        return zaxcom_model
+
+    if has_sd_csv:
+        return "SoundDevices"
 
     # Check for SDINFO.JSON in subdirectories
     for root, dirs, files in os.walk(str(audio_folder)):
@@ -771,6 +991,34 @@ def _find_audio_folders(
         # Extract metadata
         recorder = _detect_recorder_model(card_root)
         date = _extract_date_from_ancestors(card_root)
+
+        # Fallback: check MHL files for offload date (written by the
+        # Mac's clock, so reliable even if recorder clock was wrong)
+        if not date:
+            try:
+                for _f in card_root.iterdir():
+                    if _f.suffix.lower() == '.mhl':
+                        m = _DATE_DASHED.search(_f.stem)
+                        if m:
+                            date = f"{m.group(1)}{m.group(2)}{m.group(3)}"
+                            break
+            except OSError:
+                pass
+
+        # Last resort: use modification time of first audio file
+        if not date:
+            try:
+                for _r, _, _fs in os.walk(str(card_root)):
+                    for _f in _fs:
+                        if os.path.splitext(_f)[1].lower() in AUDIO_EXTENSIONS:
+                            mtime = os.path.getmtime(os.path.join(_r, _f))
+                            date = datetime.fromtimestamp(mtime).strftime('%Y%m%d')
+                            break
+                    if date:
+                        break
+            except OSError:
+                pass
+
         reel_match = _SOUND_ROLL_PATTERN.match(card_root.name)
         if reel_match:
             reel = f"Sound Roll {reel_match.group(1)}"
@@ -807,10 +1055,17 @@ def _find_photo_folders(
     seen_roots: set = set()
 
     for root, dirs, files in os.walk(input_dir):
-        # Skip proxy, report, and hidden dirs
+        # Skip directories that contain non-photo images:
+        # - Reports/Report Data: OffShoot/ShotPut report thumbnails
+        # - THMBNL: Sony camera thumbnail directory (inside M4ROOT)
+        # - Transfer Logs: OffShoot transfer logs
+        # - PRIVATE: Sony camera system directory
         dirs[:] = [d for d in dirs if not d.startswith('.')
                    and not d.endswith('_Proxy')
-                   and not d.endswith('_Reports')]
+                   and not d.endswith('_Reports')
+                   and d not in ('Reports', 'Report Data',
+                                 'Transfer Logs', 'THMBNL',
+                                 'PRIVATE')]
 
         root_path = Path(root)
 
@@ -875,6 +1130,86 @@ def _find_photo_folders(
     return results
 
 
+def _extract_mhl_card_label(card_path: Path) -> Optional[str]:
+    """
+    Extract the card label from an OffShoot MHL filename.
+
+    OffShoot MHL format:
+      "OffShoot Media Hash List - 2025-12-04 at 13.14.47 - C001R3HC - EMO Main.mhl"
+
+    The card label is the second-to-last segment between " - " delimiters.
+    This is the name the DIT gave the card in OffShoot, which preserves the
+    camera's original naming (e.g. "C001R3HC", "CanonA001").
+    """
+    try:
+        for f in card_path.iterdir():
+            if f.suffix.lower() == '.mhl' and 'OffShoot' in f.name:
+                parts = f.stem.split(' - ')
+                if len(parts) >= 4:
+                    return parts[-2].strip()
+    except OSError:
+        pass
+    return None
+
+
+# Generic card names that cameras or OSes assign — not meaningful for identification.
+# The Sony FX3 is notorious for formatting every card as "Untitled".
+_GENERIC_CARD_NAMES = frozenset({
+    'untitled', 'no name', 'noname', 'eos_digital', 'canon',
+    'nikon', 'sony', 'card', 'memory card', 'sd card',
+})
+
+
+def _get_clean_card_name(
+    card_path: Path, card_id: str, camera_label: str = "",
+) -> str:
+    """
+    Get a clean card folder name, stripping DIT-appended job metadata
+    while preserving the camera's original card identity.
+
+    Priority:
+    1. MHL card label (most reliable — DIT's own label for the card)
+    2. card_id if the folder has a generic name (e.g. "Untitled" from FX3)
+    3. card_id if the folder contains a mismatched camera model
+    4. Original folder name if it doesn't look like it has DIT suffixes
+    5. card_id as last resort
+    """
+    folder_name = card_path.name
+
+    # Try MHL first — OffShoot MHL files contain the original card label
+    mhl_label = _extract_mhl_card_label(card_path)
+    if mhl_label:
+        return mhl_label
+
+    # Replace generic/meaningless card names with the detected card_id.
+    # The FX3 formats every card as "Untitled", but clip filenames like
+    # "C001C001_260219ZK.MP4" contain the real reel number (C001).
+    if folder_name.lower().strip() in _GENERIC_CARD_NAMES:
+        return card_id
+
+    # Check for DIT naming pattern: {Letter}_{Model} or {Letter}_CAM_{Model}
+    # (e.g., "A_C400", "B_CAM_C500"). If the embedded model doesn't match
+    # the detected camera, the DIT mislabeled it — use card_id instead.
+    if camera_label:
+        dit_model_match = re.match(
+            r'^[A-Z]_(?:CAM_)?(.+)$', folder_name, re.IGNORECASE
+        )
+        if dit_model_match:
+            dit_model = dit_model_match.group(1)
+            if dit_model.upper() not in camera_label.upper():
+                return card_id
+
+    # If the folder name doesn't start with the card ID + separator,
+    # it probably wasn't modified by a DIT — keep as-is
+    if not re.match(re.escape(card_id) + r'[-_ ]', folder_name, re.IGNORECASE):
+        return folder_name
+
+    # Folder starts with card_id + separator — likely has DIT suffix.
+    # Fall back to card_id since we can't reliably distinguish the
+    # camera's own suffix from DIT metadata without an MHL.
+    return card_id
+
+
 def build_reorganize_plan(
     input_path: str,
     cards: List[CardInfo],
@@ -889,9 +1224,19 @@ def build_reorganize_plan(
     if not job_name:
         job_name = detect_job_name(input_path)
 
+    # If the input folder IS the job folder (name matches the detected job
+    # name), don't nest — use input_dir as the root.  This handles template-
+    # structured drives where the scan target is already the job folder.
+    input_job = _extract_job_name_from_string(input_dir.name)
+    if input_dir.name == job_name or (input_job and input_job == job_name):
+        root = input_dir
+    else:
+        root = input_dir / job_name
+
     plan = ReorgPlan(
         job_name=job_name,
-        root_path=str(input_dir / job_name),
+        root_path=str(root),
+        scan_path=str(input_dir),
     )
 
     # --- Video cards ---
@@ -906,7 +1251,13 @@ def build_reorganize_plan(
         reel = card.card_id
 
         if not date:
-            # Fallback: use modification time of first clip
+            # Extract from clip filenames — cinema cameras embed YYMMDD
+            # in clip names (e.g., A001C001_260203N5_CANON.CRM → 20260203).
+            # Uses earliest date to handle timezone drift across midnight.
+            date = _extract_date_from_clip_filenames(card.clips)
+
+        if not date:
+            # Last resort: file modification time (unreliable after copying)
             if card.clips:
                 try:
                     mtime = os.path.getmtime(card.clips[0].path)
@@ -923,10 +1274,15 @@ def build_reorganize_plan(
 
         camera_model = card.camera_label or card.camera_type
 
-        # Card folder goes directly under camera model — the card folder name
-        # already contains the reel identity (e.g., CanonA_0003).
-        camera_dir = input_dir / job_name / date / "Videos" / camera_model
-        dest = camera_dir / card_path.name
+        # Strip DIT-appended metadata from the card folder name.
+        # DITs often append job name, date, etc. when offloading, e.g.
+        # "C001_emo_ado_5950_spotlights_20251204" → "C001R3HC".
+        # The camera's own card label (e.g. "C001R3HC", "CanonA001") must
+        # be preserved — only job/date metadata should be stripped.
+        folder_name = _get_clean_card_name(card_path, reel, camera_model)
+
+        camera_dir = root / date / "Videos" / camera_model
+        dest = camera_dir / folder_name
         file_count = _count_files_in_tree(str(card_path))
 
         plan.moves.append(ReorgMove(
@@ -945,7 +1301,8 @@ def build_reorganize_plan(
         # place — they belong to the DIT's offload job, not the camera card.
         reports_folder = card_path.parent / f"{card_path.name}_Reports"
         if reports_folder.is_dir():
-            report_dest = camera_dir / reports_folder.name
+            # Rename report folder to match the cleaned card name
+            report_dest = camera_dir / f"{folder_name}_Reports"
             plan.moves.append(ReorgMove(
                 source=str(reports_folder),
                 destination=str(report_dest),
@@ -989,7 +1346,7 @@ def build_reorganize_plan(
             )
 
         audio_path = Path(af["path"])
-        audio_dir = input_dir / job_name / date / "Audio" / af["recorder_model"]
+        audio_dir = root / date / "Audio" / af["recorder_model"]
         # MP3 companion cards get a descriptive folder name instead of
         # the original (often just a date like "2026_03_31")
         if af["is_mp3_card"]:
@@ -1030,7 +1387,7 @@ def build_reorganize_plan(
         date = pf_info["date"] or "Unknown_Date"
         photo_path = Path(pf_info["path"])
         camera_model = pf_info.get("camera_model", "Unknown")
-        photo_dir = input_dir / job_name / date / "Photos" / camera_model
+        photo_dir = root / date / "Photos" / camera_model
         dest = photo_dir / photo_path.name
 
         plan.moves.append(ReorgMove(
@@ -1202,14 +1559,22 @@ def execute_reorganize(
             })
 
     # --- Clean up empty directories ---
-    # Can't use _remove_empty_dirs here because we need to skip the reorg root
-    # (destination tree) and track which dirs were cleaned for the undo log.
-    input_dir = Path(plan.root_path).parent
+    # Walk the input tree bottom-up and remove directories that are now empty
+    # (only .DS_Store files, no real content). Track removals for undo.
+    # Skip the walk root and reorg_root (where the log file will be written).
+    # When scan_root != reorg_root (nested case), also skip anything inside
+    # reorg_root as belt-and-suspenders protection for destination dirs.
+    # When they're equal (anti-nesting case), we can't skip the whole tree
+    # — destination dirs are protected by having files in them.
+    scan_root = Path(plan.scan_path) if plan.scan_path else Path(plan.root_path).parent
     reorg_root = Path(plan.root_path)
+    protect_reorg_tree = scan_root != reorg_root
     cleaned_dirs = []
-    for dirpath, dirnames, filenames in os.walk(str(input_dir), topdown=False):
+    for dirpath, dirnames, filenames in os.walk(str(scan_root), topdown=False):
         dp = Path(dirpath)
-        if dp == input_dir or dp == reorg_root or dp.is_relative_to(reorg_root):
+        if dp == scan_root or dp == reorg_root:
+            continue
+        if protect_reorg_tree and dp.is_relative_to(reorg_root):
             continue
         significant = [f for f in filenames if f != '.DS_Store']
         # Check actual children on disk — dirnames may be stale after earlier removals
@@ -1238,6 +1603,7 @@ def execute_reorganize(
             "timestamp": datetime.now().isoformat(),
             "job_name": plan.job_name,
             "root_path": plan.root_path,
+            "scan_path": plan.scan_path,
             "moves": log_entries,
             "cleaned_dirs": cleaned_dirs,
             "errors": errors,

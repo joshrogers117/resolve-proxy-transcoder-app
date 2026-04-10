@@ -427,7 +427,7 @@ def handle_reorganize_execute(params, req_id):
     if job_name and job_name != plan.job_name:
         # Rebuild the plan with the new job name
         cards = _state.get("cards_raw", [])
-        path = params.get("path", str(Path(plan.root_path).parent))
+        path = params.get("path", plan.scan_path or str(Path(plan.root_path).parent))
         plan = build_reorganize_plan(path, cards, job_name=job_name)
         _state["reorg_plan"] = plan
 
@@ -475,6 +475,58 @@ def handle_reorganize_undo(params, req_id):
         _streaming_active.clear()
 
 
+def handle_detect_reorg_log(params):
+    """Search for a _reorganize_log.json in the given path."""
+    path = params.get("path")
+    if not path:
+        raise ValueError("Missing required parameter: path")
+
+    # Search for the log file — it lives inside the job name folder
+    from pathlib import Path
+    input_dir = Path(path).resolve()
+    for item in sorted(input_dir.iterdir()):
+        if not item.is_dir() or item.name.startswith('.'):
+            continue
+        log_file = item / "_reorganize_log.json"
+        if log_file.is_file():
+            import json as _json
+            try:
+                with open(log_file, 'r') as f:
+                    log_data = _json.load(f)
+                return {
+                    "found": True,
+                    "log_path": str(log_file),
+                    "job_name": log_data.get("job_name", ""),
+                    "timestamp": log_data.get("timestamp", ""),
+                    "move_count": len([
+                        m for m in log_data.get("moves", [])
+                        if m.get("action") == "move"
+                    ]),
+                }
+            except (OSError, _json.JSONDecodeError):
+                pass
+    # Also check the input dir itself
+    log_file = input_dir / "_reorganize_log.json"
+    if log_file.is_file():
+        import json as _json
+        try:
+            with open(log_file, 'r') as f:
+                log_data = _json.load(f)
+            return {
+                "found": True,
+                "log_path": str(log_file),
+                "job_name": log_data.get("job_name", ""),
+                "timestamp": log_data.get("timestamp", ""),
+                "move_count": len([
+                    m for m in log_data.get("moves", [])
+                    if m.get("action") == "move"
+                ]),
+            }
+        except (OSError, _json.JSONDecodeError):
+            pass
+    return {"found": False}
+
+
 def handle_cancel(params):
     """Signal render cancellation."""
     _cancel_render.set()
@@ -497,6 +549,7 @@ METHODS = {
     "scan": handle_scan,
     "preflight": handle_preflight,
     "detect_job_name": handle_detect_job_name,
+    "detect_reorg_log": handle_detect_reorg_log,
     "reorganize_plan": handle_reorganize_plan,
 }
 

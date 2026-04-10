@@ -3,6 +3,7 @@ import SwiftUI
 struct ScanResultsView: View {
     @Environment(AppState.self) private var appState
     @State private var showReorganize = false
+    @State private var showUndoConfirm = false
 
     /// Group cards by camera type for display
     private var groupedCards: [(cameraType: String, cards: [CardInfo])] {
@@ -73,6 +74,27 @@ struct ScanResultsView: View {
                     }
                 }
                 .buttonStyle(.bordered)
+
+                if let log = appState.detectedReorgLog {
+                    Button("Undo Reorganization") {
+                        showUndoConfirm = true
+                    }
+                    .buttonStyle(.bordered)
+                    .confirmationDialog(
+                        "Undo previous reorganization?",
+                        isPresented: $showUndoConfirm,
+                        titleVisibility: .visible
+                    ) {
+                        Button("Undo", role: .destructive) {
+                            Task {
+                                await appState.undoReorganize(logPath: log.logPath)
+                            }
+                        }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text("This will move \(log.moveCount ?? 0) folders back to their original locations.")
+                    }
+                }
 
                 Spacer()
 

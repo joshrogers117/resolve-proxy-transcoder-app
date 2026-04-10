@@ -274,6 +274,22 @@ struct JobNameResult: Codable {
     }
 }
 
+struct ReorgLogInfo: Codable {
+    let found: Bool
+    let logPath: String?
+    let jobName: String?
+    let timestamp: String?
+    let moveCount: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case found
+        case logPath = "log_path"
+        case jobName = "job_name"
+        case timestamp
+        case moveCount = "move_count"
+    }
+}
+
 struct ReorgExecuteResult: Codable {
     let success: Bool
     let movesCompleted: Int
@@ -317,6 +333,7 @@ final class AppState {
     var reorgProgress: Int = 0
     var reorgMessage: String = ""
     var reorgResult: ReorgExecuteResult?
+    var detectedReorgLog: ReorgLogInfo?
 
     // Output routing
     var outputMode: String = "sibling" {  // "sibling" or "custom_root"
@@ -384,6 +401,8 @@ final class AppState {
                 step = .error
             } else {
                 cards = result.cards
+                // Check for a previous reorganization log (enables cross-session undo)
+                await detectReorgLog()
                 step = .scanResults
             }
         } catch {
@@ -456,6 +475,19 @@ final class AppState {
 
     // MARK: - Reorganize Actions
 
+    func detectReorgLog() async {
+        guard let folder = selectedFolder else { return }
+        do {
+            let result: ReorgLogInfo = try await bridge.send(
+                method: "detect_reorg_log",
+                params: ["path": folder.path]
+            )
+            detectedReorgLog = result.found ? result : nil
+        } catch {
+            detectedReorgLog = nil
+        }
+    }
+
     func detectJobName() async {
         guard let folder = selectedFolder else { return }
         do {
@@ -527,8 +559,8 @@ final class AppState {
         }
     }
 
-    func undoReorganize() async {
-        guard let logPath = reorgResult?.logPath else { return }
+    func undoReorganize(logPath: String? = nil) async {
+        guard let path = logPath ?? reorgResult?.logPath ?? detectedReorgLog?.logPath else { return }
         step = .reorganizing
         reorgProgress = 0
         reorgMessage = "Undoing reorganization..."
@@ -538,7 +570,7 @@ final class AppState {
         do {
             let result: ReorgExecuteResult = try await bridge.sendStreaming(
                 method: "reorganize_undo",
-                params: ["log_path": logPath]
+                params: ["log_path": path]
             ) { [weak self] update in
                 self?.reorgProgress = update.pct
                 self?.reorgMessage = update.message
@@ -625,6 +657,7 @@ final class AppState {
         reorgProgress = 0
         reorgMessage = ""
         reorgResult = nil
+        detectedReorgLog = nil
         renderProgress = 0
         renderMessage = ""
         renderTimelines = []

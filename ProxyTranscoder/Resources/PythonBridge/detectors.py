@@ -107,7 +107,8 @@ CANON_CARD_PATTERN = re.compile(r'^Canon([A-Z]_?\d{3,4})$', re.IGNORECASE)
 PHOTO_EXTENSIONS = {
     '.jpg', '.jpeg', '.heif', '.heic', '.dng',
     '.cr2', '.cr3', '.arw', '.nef', '.raf', '.orf',
-    '.png', '.tiff', '.tif',
+    # .png and .tiff excluded — design/export formats, not camera output.
+    # Including them causes false positives on project folders (Exports/, etc.)
 }
 
 # Audio extensions
@@ -574,6 +575,23 @@ class SonyDetector(BaseDetector):
             ))
 
         if not is_sony:
+            # Fallback: check for Sony Non-Real Time Meta XML sidecar.
+            # DITs sometimes strip M4ROOT when organizing offloads, leaving
+            # MP4 files in a bare CLIP/ folder. The XML sidecar (e.g.,
+            # C001C001_260203PUM01.XML) contains <Device manufacturer="Sony"
+            # modelName="ILME-FX3"/> which definitively identifies the camera.
+            ext = file_path.suffix.lower()
+            if ext in ('.mp4', '.mxf'):
+                model = self._detect_model_from_clip_xml(file_path)
+                if model:
+                    evidence.append(DetectionEvidence(
+                        method="sidecar",
+                        source=f"Sony clip XML: {model}",
+                        confidence="definitive",
+                        camera_type="Sony",
+                        camera_label=model,
+                    ))
+                    return evidence
             return []
 
         # Try MEDIAPRO.XML for specific model
@@ -588,6 +606,41 @@ class SonyDetector(BaseDetector):
             ))
 
         return evidence
+
+    def _detect_model_from_clip_xml(self, file_path: Path) -> Optional[str]:
+        """Read Sony camera model from per-clip Non-Real Time Meta XML sidecar.
+
+        Sony cameras write a companion XML for each clip:
+            C001C001_260203PU.MP4  →  C001C001_260203PUM01.XML
+        The XML contains <Device manufacturer="Sony" modelName="ILME-FX3"/>.
+        """
+        stem = file_path.stem
+        # Try the standard M01 sidecar naming
+        xml_path = file_path.parent / f"{stem}M01.XML"
+        if not xml_path.exists():
+            xml_path = file_path.parent / f"{stem}M01.xml"
+        if not xml_path.exists():
+            return None
+
+        try:
+            import xml.etree.ElementTree as ET
+            tree = ET.parse(str(xml_path))
+            root = tree.getroot()
+            # Namespace varies; try with and without
+            ns = {'nrt': 'urn:schemas-professionalDisc:nonRealTimeMeta:ver.2.20'}
+            device = root.find('.//nrt:Device', ns)
+            if device is None:
+                device = root.find('.//{urn:schemas-professionalDisc:nonRealTimeMeta:ver.2.10}Device')
+            if device is None:
+                device = root.find('.//Device')
+            if device is not None:
+                mfr = device.get('manufacturer', '')
+                model = device.get('modelName', '')
+                if mfr.lower() == 'sony' and model:
+                    return self.MODEL_MAP.get(model, model)
+        except Exception:
+            pass
+        return None
 
     def _detect_model_from_mediapro(self, mp4_path: str) -> Optional[str]:
         """Read Sony camera model from MEDIAPRO.XML in M4ROOT directory."""
@@ -964,7 +1017,7 @@ class PhotoDetector(BaseDetector):
                 camera_type="Photo",
                 camera_label=manufacturer,
             ))
-        elif ext in ('.jpg', '.jpeg', '.heif', '.heic', '.png', '.tiff', '.tif'):
+        elif ext in ('.jpg', '.jpeg', '.heif', '.heic'):
             # Generic photo — only if in a recognizable structure
             if '/DCIM/' in path_str:
                 evidence.append(DetectionEvidence(
