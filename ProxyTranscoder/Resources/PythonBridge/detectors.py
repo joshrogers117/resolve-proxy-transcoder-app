@@ -543,25 +543,35 @@ class CanonDetector(BaseDetector):
                 ))
             return evidence
 
-        # --- MXF in Canon structure: CONTENTS/CLIPS ---
-        if ext == '.mxf' and '/CONTENTS/CLIPS' in path_str:
-            evidence.append(DetectionEvidence(
-                method="path_structure",
-                source="/CONTENTS/CLIPS",
-                confidence="definitive",
-                camera_type="Canon_MXF",
-            ))
-            # Try XML sidecar for model
-            model = self._detect_model_from_xml(str(file_path), context)
-            if model:
+        # --- MXF in Canon structure: CONTENTS/CLIPS (standard) or CLIPSxxx (DIT-flattened) ---
+        if ext == '.mxf':
+            in_standard = '/CONTENTS/CLIPS' in path_str
+            in_flattened = bool(re.search(r'/CLIPS\d+/', path_str))
+            has_canon_name = '_CANON' in file_path.name.upper()
+            if in_standard or in_flattened or has_canon_name:
+                if in_standard:
+                    source, confidence = "/CONTENTS/CLIPS", "definitive"
+                elif in_flattened:
+                    source, confidence = "/CLIPSxxx (flattened)", "definitive"
+                else:
+                    source, confidence = "_CANON in filename", "strong"
                 evidence.append(DetectionEvidence(
-                    method="sidecar",
-                    source=f"XML sidecar: {model}",
-                    confidence="definitive",
+                    method="path_structure" if (in_standard or in_flattened) else "naming_pattern",
+                    source=source,
+                    confidence=confidence,
                     camera_type="Canon_MXF",
-                    camera_label=model,
                 ))
-            return evidence
+                # Try XML sidecar for model (Canon writes one per clip)
+                model = self._detect_model_from_xml(str(file_path), context)
+                if model:
+                    evidence.append(DetectionEvidence(
+                        method="sidecar",
+                        source=f"XML sidecar: {model}",
+                        confidence="definitive",
+                        camera_type="Canon_MXF",
+                        camera_label=model,
+                    ))
+                return evidence
 
         # --- MP4 in DCIM structure ---
         if ext == '.mp4' and '/DCIM/' in path_str:
@@ -571,16 +581,15 @@ class CanonDetector(BaseDetector):
                 confidence="definitive",
                 camera_type="Canon_MP4",
             ))
-            return evidence
-
-        # --- MXF with _CANON marker in filename (outside normal structure) ---
-        if ext == '.mxf' and '_CANON' in file_path.name.upper():
-            evidence.append(DetectionEvidence(
-                method="naming_pattern",
-                source="_CANON in filename",
-                confidence="strong",
-                camera_type="Canon_MXF",
-            ))
+            model = self._detect_model_from_mxf_header(str(file_path), context)
+            if model:
+                evidence.append(DetectionEvidence(
+                    method="header_bytes",
+                    source=f"MP4 header: Canon EOS {model}",
+                    confidence="strong",
+                    camera_type="Canon_MP4",
+                    camera_label=model,
+                ))
             return evidence
 
         return evidence
@@ -622,6 +631,59 @@ class CanonDetector(BaseDetector):
 
         return self._detect_model_from_mif(mxf_path, context)
 
+    def _detect_model_from_mxf_header(self, mxf_path: str, context: dict) -> Optional[str]:
+        """Read Canon model from MXF file header metadata.
+
+        Canon cinema cameras embed the product/model name in the MXF header
+        partition as ASCII or UTF-16BE strings (e.g. "Canon EOS C400",
+        "Canon EOS C300 Mark III"). Cached per-folder since every clip on a
+        card is shot on the same body.
+        """
+        folder_key = str(Path(mxf_path).parent)
+        mxf_cache = context.setdefault('mxf_header_cache', {})
+        if folder_key in mxf_cache:
+            return mxf_cache[folder_key]
+
+        try:
+            with open(mxf_path, 'rb') as f:
+                data = f.read(524288)  # 512KB — MXF header partition
+        except Exception as e:
+            log.debug(f"MXF header read failed for {mxf_path}: {e}")
+            mxf_cache[folder_key] = None
+            return None
+
+        # UTF-16BE is how MXF stores UTF strings per SMPTE 377M; also try ASCII.
+        candidates = [
+            data.decode('utf-16-be', errors='ignore'),
+            data.decode('ascii', errors='ignore'),
+            data.decode('utf-16-le', errors='ignore'),
+        ]
+
+        # Longest model names first to avoid substring shadowing
+        # ("C300 Mark III" before "C300 Mark II").
+        models_sorted = sorted(self.MODEL_MAP.items(), key=lambda kv: -len(kv[0]))
+
+        for text in candidates:
+            for model_name, label in models_sorted:
+                if model_name in text:
+                    mxf_cache[folder_key] = label
+                    log.info(f"MXF header detection: '{model_name}' → '{label}' from {mxf_path}")
+                    return label
+
+            # Unknown-but-recognizable Canon EOS model: capture the raw name.
+            m = re.search(r'Canon EOS ([A-Z0-9][A-Za-z0-9 ]{1,30})', text)
+            if m:
+                raw = m.group(1).strip()
+                raw = re.split(r'[^A-Za-z0-9 ]', raw)[0].strip()
+                if raw:
+                    label = self.MODEL_MAP.get(f"EOS {raw}", raw)
+                    mxf_cache[folder_key] = label
+                    log.info(f"MXF header detection (unmapped): 'EOS {raw}' → '{label}' from {mxf_path}")
+                    return label
+
+        mxf_cache[folder_key] = None
+        return None
+
     def _detect_model_from_mif(self, mxf_path: str, context: dict) -> Optional[str]:
         """Read Canon model from INDEX.MIF binary in CLIPS folder."""
         clips_dir = Path(mxf_path).parent
@@ -634,7 +696,7 @@ class CanonDetector(BaseDetector):
         if not mif_path.exists():
             mif_cache[cache_key] = None
             context['mif_cache'] = mif_cache
-            return None
+            return self._detect_model_from_mxf_header(mxf_path, context)
 
         try:
             with open(mif_path, 'rb') as f:
@@ -663,7 +725,7 @@ class CanonDetector(BaseDetector):
 
         mif_cache[cache_key] = None
         context['mif_cache'] = mif_cache
-        return None
+        return self._detect_model_from_mxf_header(mxf_path, context)
 
     def add_resolve_evidence(self, camera_str: str, cam_type: str, result: CameraDetectionResult) -> bool:
         if not cam_type.startswith("Canon") and cam_type not in self.MODEL_MAP.values():
@@ -784,8 +846,60 @@ class SonyDetector(BaseDetector):
                 camera_type="Sony",
                 camera_label=model,
             ))
+            return evidence
+
+        # Fallback: scan MXF/MP4 header for Sony systemKind strings
+        model = self._detect_model_from_file_header(str(file_path), context)
+        if model:
+            evidence.append(DetectionEvidence(
+                method="header_bytes",
+                source=f"file header: {model}",
+                confidence="strong",
+                camera_type="Sony",
+                camera_label=model,
+            ))
 
         return evidence
+
+    def _detect_model_from_file_header(self, file_path: str, context: dict) -> Optional[str]:
+        """Scan first 512 KB for Sony model identifiers (ILME-, ILCE-, PXW-, etc.).
+
+        Cached per folder since a card contains clips from a single body.
+        """
+        folder_key = str(Path(file_path).parent)
+        cache = context.setdefault('sony_header_cache', {})
+        if folder_key in cache:
+            return cache[folder_key]
+
+        try:
+            with open(file_path, 'rb') as f:
+                data = f.read(524288)
+        except Exception:
+            cache[folder_key] = None
+            return None
+
+        models_sorted = sorted(self.MODEL_MAP.items(), key=lambda kv: -len(kv[0]))
+        texts = [
+            data.decode('ascii', errors='ignore'),
+            data.decode('utf-16-be', errors='ignore'),
+            data.decode('utf-16-le', errors='ignore'),
+        ]
+        for text in texts:
+            for keyword, label in models_sorted:
+                if keyword in text:
+                    cache[folder_key] = label
+                    log.info(f"Sony header detection: '{keyword}' → '{label}' from {file_path}")
+                    return label
+            m = re.search(r'\b(ILME-[A-Z0-9]+|ILCE-[A-Z0-9]+|PXW-[A-Z0-9]+|PMW-[A-Z0-9]+|MPC-[0-9]+)\b', text)
+            if m:
+                raw = m.group(1)
+                label = self.MODEL_MAP.get(raw, raw)
+                cache[folder_key] = label
+                log.info(f"Sony header detection (unmapped): '{raw}' → '{label}' from {file_path}")
+                return label
+
+        cache[folder_key] = None
+        return None
 
     def _detect_model_from_clip_xml(self, file_path: Path) -> Optional[str]:
         """Read Sony camera model from per-clip Non-Real Time Meta XML sidecar.
@@ -961,6 +1075,8 @@ class ARRIDetector(BaseDetector):
             ))
             # Get specific model from ALE
             model = self._detect_model_from_ale(str(file_path), context)
+            if not model:
+                model = self._detect_model_from_file_header(str(file_path), context)
             if model:
                 evidence.append(DetectionEvidence(
                     method="sidecar",
@@ -979,8 +1095,51 @@ class ARRIDetector(BaseDetector):
                 confidence="inferred",
                 camera_type="ARRI",
             ))
+            # Try MXF header for ALEXA/AMIRA model strings
+            model = self._detect_model_from_file_header(str(file_path), context)
+            if model:
+                evidence.append(DetectionEvidence(
+                    method="header_bytes",
+                    source=f"MXF header: {model}",
+                    confidence="strong",
+                    camera_type="ARRI",
+                    camera_label=model,
+                ))
 
         return evidence
+
+    def _detect_model_from_file_header(self, file_path: str, context: dict) -> Optional[str]:
+        """Scan first 512 KB of an ARRI file for ALEXA/AMIRA model strings.
+
+        Cached per folder — all clips on a card come from the same body.
+        """
+        folder_key = str(Path(file_path).parent)
+        cache = context.setdefault('arri_header_cache', {})
+        if folder_key in cache:
+            return cache[folder_key]
+
+        try:
+            with open(file_path, 'rb') as f:
+                data = f.read(524288)
+        except Exception:
+            cache[folder_key] = None
+            return None
+
+        models_sorted = sorted(self.MODEL_MAP.items(), key=lambda kv: -len(kv[0]))
+        texts = [
+            data.decode('ascii', errors='ignore'),
+            data.decode('utf-16-be', errors='ignore'),
+            data.decode('utf-16-le', errors='ignore'),
+        ]
+        for text in texts:
+            for keyword, label in models_sorted:
+                if keyword in text:
+                    cache[folder_key] = label
+                    log.info(f"ARRI header detection: '{keyword}' → '{label}' from {file_path}")
+                    return label
+
+        cache[folder_key] = None
+        return None
 
     def _check_for_ale_cached(self, directory: Path, cache: dict) -> bool:
         """Check if a directory contains .ale files, with caching."""

@@ -31,6 +31,7 @@ import logging
 import importlib
 import threading
 from pathlib import Path
+from typing import Optional
 
 # Redirect all Python logging to stderr AND a debug log file
 logging.basicConfig(stream=sys.stderr, level=logging.INFO,
@@ -134,13 +135,39 @@ def _serialize_detection(detection):
     }
 
 
+_GENERIC_LABEL_MAP = {
+    "Canon_MXF": "Canon Cinema",
+    "Canon_CRM": "Canon Cinema",
+    "Canon_MP4": "Canon",
+    "ARRI": "ARRI Camera",
+    "Sony": "Sony Camera",
+    "RED": "RED Camera",
+    "Blackmagic": "Blackmagic Camera",
+}
+
+
+def _friendly_label(label: Optional[str], fallback: Optional[str] = None) -> str:
+    """Map ecosystem codes to human-readable names so the UI never shows
+    internal identifiers like 'Canon_MXF' or bare 'Sony'."""
+    if label and label not in _GENERIC_LABEL_MAP:
+        return label
+    if label in _GENERIC_LABEL_MAP:
+        return _GENERIC_LABEL_MAP[label]
+    if fallback and fallback not in _GENERIC_LABEL_MAP:
+        return fallback
+    if fallback in _GENERIC_LABEL_MAP:
+        return _GENERIC_LABEL_MAP[fallback]
+    return "Unknown"
+
+
 def serialize_card(card):
     """Convert CardInfo to JSON-safe dict."""
+    label = _friendly_label(card.camera_label, card.camera_type)
     return {
         "card_id": card.card_id,
         "card_path": str(card.card_folder),
         "camera_type": card.camera_type,
-        "camera_label": card.camera_label,
+        "camera_label": label,
         "clip_count": len(card.clips),
         "already_proxied": getattr(card, "already_proxied", False),
         "proxied_count": getattr(card, "proxied_count", 0),
@@ -172,7 +199,7 @@ def serialize_render_result(r):
     return {
         "timeline_name": r.timeline_name,
         "card_id": r.card_id,
-        "camera_label": r.camera_label,
+        "camera_label": _friendly_label(r.camera_label),
         "output_dir": str(r.output_dir) if r.output_dir else None,
         "source_clip_count": r.source_clip_count,
         "output_clip_count": r.output_clip_count,
@@ -256,28 +283,30 @@ def handle_preflight(params):
         # Update card-level camera_type/label from the refined clip data
         if card.clips:
             refined_type = card.clips[0].camera_type
-            if refined_type and refined_type != card.camera_label:
-                # Only overwrite if current type is still a generic classification
-                if card.camera_type in ("Canon_MXF", "Canon_CRM", "Canon_MP4",
-                                        "ARRI", "Sony", "RED", "Blackmagic"):
-                    card.camera_type = refined_type
-                    card.camera_label = refined_type
-                    # Propagate detection from first clip to card level
-                    if card.clips[0].detection:
-                        card.detection = card.clips[0].detection
+            # Only overwrite if current type is still a generic ecosystem classification
+            if refined_type and card.camera_type in (
+                "Canon_MXF", "Canon_CRM", "Canon_MP4",
+                "ARRI", "Sony", "RED", "Blackmagic",
+            ) and refined_type != card.camera_type:
+                card.camera_type = refined_type
+                card.camera_label = refined_type
+                # Propagate detection from first clip to card level
+                if card.clips[0].detection:
+                    card.detection = card.clips[0].detection
 
     # Run preflight
     source_path = str(Path(cards[0].card_folder).parent)
     bitrate = 8000  # default for estimation
     pf = run_preflight_checks(cards, output_path, source_path, bitrate)
 
-    # Build camera summary
+    # Build camera summary — always use the friendly model label so generic
+    # ecosystem codes ("Canon_MXF", "Sony", "ARRI") never reach the UI.
     camera_summary = {}
     total_clips = 0
     for c in cards:
         count = len(c.clips)
         total_clips += count
-        cam = c.camera_type or "Unknown"
+        cam = _friendly_label(c.camera_label, c.camera_type)
         camera_summary[cam] = camera_summary.get(cam, 0) + count
 
     return {
@@ -291,7 +320,10 @@ def handle_preflight(params):
         "camera_summary": camera_summary,
         "cards": [serialize_card(c) for c in cards],
         "output_path": output_path,
-        "skipped_cards": getattr(pf, "skipped_cards", []),
+        "skipped_cards": [
+            {**s, "camera_label": _friendly_label(s.get("camera_label"))}
+            for s in getattr(pf, "skipped_cards", [])
+        ],
     }
 
 
