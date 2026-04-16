@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 struct ResultsSummaryView: View {
     @Environment(AppState.self) private var appState
@@ -7,134 +8,233 @@ struct ResultsSummaryView: View {
         appState.renderResult?.results ?? []
     }
 
-    private var successCount: Int {
-        results.filter(\.success).count
-    }
-
-    private var failCount: Int {
-        results.filter { !$0.success }.count
-    }
+    private var successCount: Int { results.filter(\.success).count }
+    private var failCount: Int { results.filter { !$0.success }.count }
 
     private var skippedCards: [SkippedCardInfo] {
         appState.preflightResult?.skippedCards ?? []
     }
 
+    private var firstOutput: String? {
+        results.first(where: { $0.success })?.outputDir
+    }
+
     var body: some View {
-        VStack(spacing: 0) {
-            // Header
-            VStack(spacing: 12) {
-                Image(systemName: failCount == 0 ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                    .font(.system(size: 48))
-                    .foregroundStyle(failCount == 0 ? .green : .orange)
+        ScrollView {
+            VStack(spacing: Spacing.lg) {
+                StatusBanner(
+                    failCount: failCount,
+                    totalRendered: appState.renderResult?.totalRendered ?? 0,
+                    skippedCount: skippedCards.count
+                )
 
-                Text("Render Complete")
-                    .font(.title2)
-                    .fontWeight(.semibold)
-
-                if let renderResult = appState.renderResult {
-                    HStack(spacing: 16) {
-                        Text("\(renderResult.totalRendered) clips rendered")
-                        if !skippedCards.isEmpty {
-                            Text("\(skippedCards.count) cards skipped")
-                                .foregroundStyle(.orange)
-                        }
-                    }
-                    .foregroundStyle(.secondary)
-                }
-            }
-            .padding(.top, 32)
-            .padding(.bottom, 20)
-
-            Divider()
-
-            // Results list
-            List {
                 if !results.isEmpty {
-                    Section("Rendered") {
-                        ForEach(results) { result in
-                            HStack {
-                                Image(systemName: result.success ? "checkmark.circle.fill" : "xmark.circle.fill")
-                                    .foregroundStyle(result.success ? .green : .red)
-
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(result.timelineName)
-                                        .font(.headline)
-                                    Text(result.cameraLabel)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-
-                                Spacer()
-
-                                VStack(alignment: .trailing, spacing: 2) {
-                                    Text("\(result.outputClipCount)/\(result.sourceClipCount) clips")
-                                        .font(.subheadline)
-
-                                    if let outputDir = result.outputDir {
-                                        Text(URL(fileURLWithPath: outputDir).lastPathComponent)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-
-                                    if let error = result.error {
-                                        Text(error)
-                                            .font(.caption)
-                                            .foregroundStyle(.red)
-                                    }
-                                }
-                            }
-                            .padding(.vertical, 4)
-                        }
-                    }
+                    RenderedCard(results: results)
                 }
 
                 if !skippedCards.isEmpty {
-                    Section("Skipped (Already Proxied)") {
-                        ForEach(skippedCards) { card in
-                            HStack {
-                                Image(systemName: "arrow.right.circle")
-                                    .foregroundStyle(.orange)
+                    SkippedCard(cards: skippedCards)
+                }
+            }
+            .padding(Spacing.xl)
+            .frame(maxWidth: 820)
+            .frame(maxWidth: .infinity)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            actionBar
+        }
+    }
 
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(card.cardId)
-                                        .font(.headline)
-                                    Text(card.cameraLabel)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
+    private var actionBar: some View {
+        HStack(spacing: Spacing.sm) {
+            if let firstOutput {
+                Button {
+                    NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: firstOutput)
+                } label: {
+                    Label("Reveal in Finder", systemImage: "folder")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+            }
 
-                                Spacer()
+            Spacer()
 
-                                Text("\(card.clipCount) clips")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                            }
-                            .padding(.vertical, 4)
+            Button {
+                appState.reset()
+            } label: {
+                Label("New Job", systemImage: "plus.circle.fill")
+                    .frame(minWidth: 100)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .keyboardShortcut(.defaultAction)
+        }
+        .padding(.horizontal, Spacing.lg)
+        .padding(.vertical, Spacing.md)
+        .background(.thinMaterial)
+        .overlay(Divider(), alignment: .top)
+    }
+}
+
+// MARK: - Status Banner
+
+private struct StatusBanner: View {
+    let failCount: Int
+    let totalRendered: Int
+    let skippedCount: Int
+
+    private var symbol: String {
+        failCount == 0 ? "checkmark.seal.fill" : "exclamationmark.triangle.fill"
+    }
+
+    private var color: Color {
+        failCount == 0 ? .green : .orange
+    }
+
+    private var title: String {
+        failCount == 0 ? "Render Complete" : "Render Completed with Errors"
+    }
+
+    private var subtitle: String {
+        var parts: [String] = ["\(totalRendered) clip\(totalRendered == 1 ? "" : "s") rendered"]
+        if failCount > 0 { parts.append("\(failCount) failed") }
+        if skippedCount > 0 { parts.append("\(skippedCount) card\(skippedCount == 1 ? "" : "s") skipped") }
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        HStack(spacing: Spacing.md) {
+            Image(systemName: symbol)
+                .font(.system(size: 36))
+                .foregroundStyle(color)
+                .symbolRenderingMode(.hierarchical)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.title2)
+                    .fontWeight(.semibold)
+                Text(subtitle)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+        }
+        .cardStyle()
+    }
+}
+
+// MARK: - Rendered card
+
+private struct RenderedCard: View {
+    let results: [RenderResultItem]
+
+    var body: some View {
+        SectionCard(
+            title: "Rendered",
+            symbol: "checkmark.circle",
+            trailing: "\(results.count)"
+        ) {
+            VStack(spacing: 0) {
+                ForEach(Array(results.enumerated()), id: \.element.id) { index, result in
+                    ResultRow(result: result)
+                        .padding(.vertical, Spacing.sm)
+                    if index < results.count - 1 {
+                        Divider()
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct ResultRow: View {
+    let result: RenderResultItem
+
+    var body: some View {
+        HStack(alignment: .top, spacing: Spacing.sm) {
+            Image(systemName: result.success ? "checkmark.circle.fill" : "xmark.circle.fill")
+                .foregroundStyle(result.success ? .green : .red)
+                .padding(.top, 2)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(result.timelineName)
+                    .font(.body)
+                    .fontWeight(.medium)
+                Text(result.cameraLabel)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if let error = result.error {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .lineLimit(2)
+                }
+            }
+
+            Spacer()
+
+            VStack(alignment: .trailing, spacing: Spacing.xs) {
+                Chip(
+                    text: "\(result.outputClipCount)/\(result.sourceClipCount) clips",
+                    tone: result.success ? .success : .warning,
+                    monospacedDigits: true
+                )
+                if let outputDir = result.outputDir {
+                    Button {
+                        NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: outputDir)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "folder")
+                            Text(URL(fileURLWithPath: outputDir).lastPathComponent)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
                         }
+                        .font(.caption)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .help("Reveal in Finder")
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Skipped card
+
+private struct SkippedCard: View {
+    let cards: [SkippedCardInfo]
+
+    var body: some View {
+        SectionCard(
+            title: "Skipped — Already Proxied",
+            symbol: "arrow.right.circle",
+            tone: .orange,
+            trailing: "\(cards.count)"
+        ) {
+            VStack(spacing: 0) {
+                ForEach(Array(cards.enumerated()), id: \.element.id) { index, card in
+                    HStack(spacing: Spacing.sm) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(card.cameraLabel) · \(card.cardId)")
+                                .font(.body)
+                                .fontWeight(.medium)
+                            Text(card.reason)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Chip(text: "\(card.clipCount) clips", tone: .neutral, monospacedDigits: true)
+                    }
+                    .padding(.vertical, Spacing.sm)
+                    if index < cards.count - 1 {
+                        Divider()
                     }
                 }
             }
-            .listStyle(.inset)
-
-            Divider()
-
-            // Bottom bar
-            HStack {
-                if let firstOutput = results.first(where: { $0.success })?.outputDir {
-                    Button("Reveal in Finder") {
-                        NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: firstOutput)
-                    }
-                    .buttonStyle(.bordered)
-                }
-
-                Spacer()
-
-                Button("New Job") {
-                    appState.reset()
-                }
-                .buttonStyle(.borderedProminent)
-            }
-            .padding()
         }
     }
 }

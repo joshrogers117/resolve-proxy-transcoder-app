@@ -8,7 +8,9 @@ struct ProxyTranscoderApp: App {
         WindowGroup {
             ContentView()
                 .environment(appState)
-                .frame(minWidth: 800, minHeight: 600)
+                .frame(minWidth: 900, minHeight: 640)
         }
+        .windowStyle(.titleBar)
+        .windowToolbarStyle(.unified(showsTitle: false))
     }
 }

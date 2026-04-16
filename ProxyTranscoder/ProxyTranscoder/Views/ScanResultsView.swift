@@ -2,117 +2,155 @@ import SwiftUI
 
 struct ScanResultsView: View {
     @Environment(AppState.self) private var appState
+    @State private var selectedCardId: CardInfo.ID?
     @State private var showReorganize = false
     @State private var showUndoConfirm = false
 
-    /// Group cards by camera type for display
+    /// Group cards by camera model (cameraLabel) when detected, falling back
+    /// to cameraType so the header always reflects the specific model.
     private var groupedCards: [(cameraType: String, cards: [CardInfo])] {
-        let grouped = Dictionary(grouping: appState.cards, by: \.cameraType)
-        return grouped
-            .sorted { $0.key < $1.key }
-            .map { (cameraType: $0.key, cards: $0.value) }
+        Dictionary(grouping: appState.cards) { card in
+            card.cameraLabel.isEmpty ? card.cameraType : card.cameraLabel
+        }
+        .sorted { $0.key < $1.key }
+        .map { ($0.key, $0.value) }
     }
 
     private var totalClips: Int {
         appState.cards.reduce(0) { $0 + $1.clipCount }
     }
 
+    private var selectedCard: CardInfo? {
+        guard let id = selectedCardId else { return nil }
+        return appState.cards.first { $0.id == id }
+    }
+
     var body: some View {
-        VStack(spacing: 0) {
-            // Header
-            HStack {
-                Button {
-                    appState.reset()
-                } label: {
-                    Label("Back", systemImage: "chevron.left")
-                }
-                .buttonStyle(.borderless)
+        NavigationSplitView {
+            sidebar
+                .navigationSplitViewColumnWidth(min: 280, ideal: 340)
+        } detail: {
+            detail
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            actionBar
+        }
+        .onAppear {
+            if selectedCardId == nil {
+                selectedCardId = appState.cards.first?.id
+            }
+        }
+    }
 
-                Spacer()
+    // MARK: - Sidebar
 
-                VStack(alignment: .trailing, spacing: 2) {
-                    Text("\(appState.cards.count) cards found")
-                        .font(.headline)
-                    Text("\(totalClips) total clips")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+    private var sidebar: some View {
+        List(selection: $selectedCardId) {
+            ForEach(groupedCards, id: \.cameraType) { group in
+                Section {
+                    ForEach(group.cards) { card in
+                        CardSidebarRow(card: card)
+                            .tag(Optional(card.id))
+                    }
+                } header: {
+                    SectionLabel(
+                        title: displayName(for: group.cameraType),
+                        symbol: "camera",
+                        trailing: "\(group.cards.count)"
+                    )
                 }
             }
-            .padding()
+        }
+        .listStyle(.sidebar)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            sidebarFooter
+        }
+    }
 
-            Divider()
+    private var sidebarFooter: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("\(appState.cards.count) cards")
+                    .font(.subheadline)
+                    .fontWeight(.medium)
+                Text("\(totalClips) clips total")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, Spacing.md)
+        .padding(.vertical, Spacing.sm)
+        .background(.thinMaterial)
+        .overlay(Divider(), alignment: .top)
+    }
 
-            // Card list
-            List {
-                ForEach(groupedCards, id: \.cameraType) { group in
-                    Section {
-                        ForEach(group.cards) { card in
-                            CardRow(card: card)
-                        }
-                    } header: {
-                        HStack {
-                            Label(displayName(for: group.cameraType), systemImage: "camera")
-                                .font(.headline)
-                            Spacer()
-                            Text("\(group.cards.count) \(group.cards.count == 1 ? "card" : "cards")")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
+    // MARK: - Detail
+
+    @ViewBuilder
+    private var detail: some View {
+        if let card = selectedCard {
+            CardDetailView(card: card)
+        } else {
+            ContentUnavailableView(
+                "Select a card",
+                systemImage: "sidebar.left",
+                description: Text("Choose a card from the sidebar to see its clips.")
+            )
+        }
+    }
+
+    // MARK: - Action bar
+
+    private var actionBar: some View {
+        HStack(spacing: Spacing.sm) {
+            Button("Reorganize Footage") {
+                Task {
+                    await appState.detectJobName()
+                    await appState.buildReorgPlan()
+                    showReorganize = true
                 }
             }
-            .listStyle(.sidebar)
+            .buttonStyle(.bordered)
 
-            // Bottom bar
-            Divider()
-            HStack {
-                Button("Reorganize Footage") {
-                    Task {
-                        await appState.detectJobName()
-                        await appState.buildReorgPlan()
-                        showReorganize = true
-                    }
+            if let log = appState.detectedReorgLog {
+                Button("Undo Reorganization") {
+                    showUndoConfirm = true
                 }
                 .buttonStyle(.bordered)
-
-                if let log = appState.detectedReorgLog {
-                    Button("Undo Reorganization") {
-                        showUndoConfirm = true
-                    }
-                    .buttonStyle(.bordered)
-                    .confirmationDialog(
-                        "Undo previous reorganization?",
-                        isPresented: $showUndoConfirm,
-                        titleVisibility: .visible
-                    ) {
-                        Button("Undo", role: .destructive) {
-                            Task {
-                                await appState.undoReorganize(logPath: log.logPath)
-                            }
+                .confirmationDialog(
+                    "Undo previous reorganization?",
+                    isPresented: $showUndoConfirm,
+                    titleVisibility: .visible
+                ) {
+                    Button("Undo", role: .destructive) {
+                        Task {
+                            await appState.undoReorganize(logPath: log.logPath)
                         }
-                        Button("Cancel", role: .cancel) {}
-                    } message: {
-                        Text("This will move \(log.moveCount ?? 0) folders back to their original locations.")
                     }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("This will move \(log.moveCount ?? 0) folders back to their original locations.")
                 }
-
-                Spacer()
-
-                Button("Run Preflight") {
-                    Task {
-                        await appState.runPreflight()
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(!appState.resolveConnected)
-                .help(appState.resolveConnected ? "Check clips and disk space" : "Connect to DaVinci Resolve first")
             }
-            .padding()
-            .sheet(isPresented: $showReorganize) {
-                ReorganizeView()
-                    .environment(appState)
-                    .frame(minWidth: 600, minHeight: 500)
+
+            Spacer()
+
+            Button("Run Preflight") {
+                Task { await appState.runPreflight() }
             }
+            .buttonStyle(.borderedProminent)
+            .disabled(!appState.resolveConnected)
+            .help(appState.resolveConnected ? "Check clips and disk space" : "Connect to DaVinci Resolve first")
+        }
+        .padding(.horizontal, Spacing.lg)
+        .padding(.vertical, Spacing.md)
+        .background(.thinMaterial)
+        .overlay(Divider(), alignment: .top)
+        .sheet(isPresented: $showReorganize) {
+            ReorganizeView()
+                .environment(appState)
+                .frame(minWidth: 600, minHeight: 500)
         }
     }
 
@@ -121,128 +159,198 @@ struct ScanResultsView: View {
     }
 }
 
-struct CardRow: View {
+// MARK: - Sidebar Row
+
+private struct CardSidebarRow: View {
     let card: CardInfo
-    @State private var isExpanded = false
 
     var body: some View {
-        DisclosureGroup(isExpanded: $isExpanded) {
-            ForEach(card.clips) { clip in
-                HStack {
-                    Text(clip.filename)
-                        .font(.system(.body, design: .monospaced))
-
-                    Spacer()
-
-                    if let res = clip.resolution {
-                        Text(res)
-                            .font(.caption)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(.quaternary)
-                            .cornerRadius(4)
-                    }
-
-                    if let fps = clip.fps {
-                        Text(fpsLabel(fps))
-                            .font(.caption)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(.quaternary)
-                            .cornerRadius(4)
-                    }
-
-                    if let ch = clip.audioChannels {
-                        Text("\(ch)ch")
-                            .font(.caption)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(.quaternary)
-                            .cornerRadius(4)
-                    }
+        HStack(spacing: Spacing.sm) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: Spacing.xs) {
+                    Text(card.displayLabel)
+                        .font(.body)
+                        .fontWeight(.medium)
+                        .lineLimit(1)
+                    CardHealthIndicator(card: card)
                 }
-                .padding(.vertical, 1)
+                Text(card.cameraLabel)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
-        } label: {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 4) {
-                            Text(card.displayLabel)
-                                .font(.headline)
 
-                            // Detection confidence indicator
-                            if let detection = card.detection {
-                                if detection.confidence == "conflicting" {
-                                    Image(systemName: "exclamationmark.triangle.fill")
-                                        .foregroundStyle(.red)
-                                        .font(.caption)
-                                        .help("Conflicting detection: \(detection.conflictReason ?? "multiple camera types")")
-                                } else if detection.confidence == "inferred" {
-                                    Image(systemName: "questionmark.circle.fill")
-                                        .foregroundStyle(.orange)
-                                        .font(.caption)
-                                        .help("Detection inferred — not confirmed by sidecar or metadata")
-                                }
-                            }
-                        }
-                        Text(card.cameraLabel)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
+            Spacer(minLength: Spacing.xs)
 
-                    Spacer()
+            VStack(alignment: .trailing, spacing: 3) {
+                Text("\(card.clipCount)")
+                    .font(.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                proxyStatusChip
+            }
+        }
+        .padding(.vertical, 2)
+    }
 
-                    Text("\(card.clipCount) clips")
-                        .foregroundStyle(.secondary)
+    @ViewBuilder
+    private var proxyStatusChip: some View {
+        switch card.proxyStatus {
+        case "complete":
+            Chip(text: "Proxied", symbol: "checkmark", tone: .success)
+        case "partial":
+            Chip(text: "Partial", symbol: "arrow.clockwise", tone: .warning)
+        default:
+            if card.alreadyProxied {
+                Chip(text: "Proxied", symbol: "checkmark", tone: .success)
+            } else if card.proxiedCount > 0 {
+                Chip(text: "\(card.proxiedCount)/\(card.clipCount)", tone: .warning, monospacedDigits: true)
+            } else {
+                EmptyView()
+            }
+        }
+    }
+}
 
-                    // Proxy status badges
-                    if let status = card.proxyStatus {
-                        switch status {
-                        case "complete":
-                            Label("Fully Proxied", systemImage: "checkmark.circle.fill")
-                                .font(.caption)
-                                .foregroundStyle(.green)
-                        case "partial":
-                            Label("Partial — will re-render", systemImage: "arrow.clockwise.circle.fill")
-                                .font(.caption)
-                                .foregroundStyle(.orange)
-                        default:
-                            if card.alreadyProxied {
-                                Label("Proxied", systemImage: "checkmark.circle.fill")
-                                    .font(.caption)
-                                    .foregroundStyle(.green)
-                            } else if card.proxiedCount > 0 {
-                                Text("\(card.proxiedCount)/\(card.clipCount) proxied")
-                                    .font(.caption)
-                                    .foregroundStyle(.orange)
-                            }
-                        }
-                    } else if card.alreadyProxied {
-                        Label("Proxied", systemImage: "checkmark.circle.fill")
-                            .font(.caption)
-                            .foregroundStyle(.green)
-                    } else if card.proxiedCount > 0 {
-                        Text("\(card.proxiedCount)/\(card.clipCount) proxied")
-                            .font(.caption)
+// MARK: - Health Indicator (confidence + collision, consolidated)
+
+private struct CardHealthIndicator: View {
+    let card: CardInfo
+    @State private var showDetail = false
+
+    private var hasIssue: Bool {
+        card.collisionWarning != nil || card.hasDetectionWarning
+    }
+
+    private var symbol: String {
+        if card.detection?.confidence == "conflicting" {
+            return "exclamationmark.triangle.fill"
+        }
+        return "questionmark.circle.fill"
+    }
+
+    private var tint: Color {
+        card.detection?.confidence == "conflicting" ? .red : .orange
+    }
+
+    var body: some View {
+        if hasIssue {
+            Button {
+                showDetail = true
+            } label: {
+                Image(systemName: symbol)
+                    .font(.caption)
+                    .foregroundStyle(tint)
+            }
+            .buttonStyle(.plain)
+            .popover(isPresented: $showDetail, arrowEdge: .trailing) {
+                VStack(alignment: .leading, spacing: Spacing.sm) {
+                    if let warning = card.collisionWarning {
+                        Label(warning, systemImage: "exclamationmark.triangle")
                             .foregroundStyle(.orange)
                     }
+                    if let detection = card.detection {
+                        if detection.confidence == "conflicting" {
+                            Label("Conflicting detection: \(detection.conflictReason ?? "multiple camera types")", systemImage: "exclamationmark.triangle")
+                                .foregroundStyle(.red)
+                        } else if detection.confidence == "inferred" {
+                            Label("Detection inferred — not confirmed by sidecar or metadata", systemImage: "questionmark.circle")
+                                .foregroundStyle(.orange)
+                        } else if detection.confidence == "unresolved" {
+                            Label("Detection unresolved", systemImage: "questionmark.circle")
+                                .foregroundStyle(.orange)
+                        }
+                    }
                 }
+                .font(.callout)
+                .padding(Spacing.md)
+                .frame(maxWidth: 360)
+            }
+        }
+    }
+}
 
-                // Card collision warning
-                if let warning = card.collisionWarning {
-                    Label(warning, systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
+// MARK: - Detail Pane
+
+private struct CardDetailView: View {
+    let card: CardInfo
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            Divider()
+            Table(card.clips) {
+                TableColumn("Filename") { clip in
+                    Text(clip.filename)
+                        .font(.system(.body, design: .monospaced))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
+                TableColumn("Resolution") { clip in
+                    if let r = clip.resolution { Text(r).monospacedDigit() }
+                    else { Text("—").foregroundStyle(.tertiary) }
+                }
+                .width(min: 80, ideal: 110)
+                TableColumn("FPS") { clip in
+                    if let f = clip.fps { Text(fpsLabel(f)).monospacedDigit() }
+                    else { Text("—").foregroundStyle(.tertiary) }
+                }
+                .width(min: 60, ideal: 80)
+                TableColumn("Audio") { clip in
+                    if let ch = clip.audioChannels, ch > 0 { Text("\(ch) ch").monospacedDigit() }
+                    else { Text("—").foregroundStyle(.tertiary) }
+                }
+                .width(min: 60, ideal: 80)
+                TableColumn("Codec") { clip in
+                    if let c = clip.codec { Text(c) }
+                    else { Text(clip.extension.uppercased()).foregroundStyle(.secondary) }
+                }
+                .width(min: 70, ideal: 100)
+            }
+        }
+    }
+
+    private var header: some View {
+        HStack(alignment: .top, spacing: Spacing.md) {
+            VStack(alignment: .leading, spacing: Spacing.xs) {
+                Text(card.displayLabel)
+                    .font(.title2)
+                    .fontWeight(.semibold)
+                Text(card.cameraLabel)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            HStack(spacing: Spacing.xs) {
+                Chip(text: "\(card.clipCount) clips", tone: .neutral, monospacedDigits: true)
+                proxyChip
+            }
+        }
+        .padding(Spacing.lg)
+    }
+
+    @ViewBuilder
+    private var proxyChip: some View {
+        switch card.proxyStatus {
+        case "complete":
+            Chip(text: "Fully Proxied", symbol: "checkmark.circle.fill", tone: .success)
+        case "partial":
+            Chip(text: "Partial — will re-render", symbol: "arrow.clockwise.circle.fill", tone: .warning)
+        default:
+            if card.alreadyProxied {
+                Chip(text: "Proxied", symbol: "checkmark.circle.fill", tone: .success)
+            } else if card.proxiedCount > 0 {
+                Chip(text: "\(card.proxiedCount)/\(card.clipCount) proxied", tone: .warning, monospacedDigits: true)
+            } else {
+                EmptyView()
             }
         }
     }
 
     private func fpsLabel(_ fps: Double) -> String {
-        if fps == fps.rounded() {
-            return "\(Int(fps))fps"
-        }
-        return String(format: "%.2ffps", fps)
+        if fps == fps.rounded() { return "\(Int(fps))" }
+        return String(format: "%.2f", fps)
     }
 }

@@ -1,222 +1,457 @@
 import SwiftUI
+import AppKit
 
 struct ReorganizeView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.dismiss) private var dismiss
+    @State private var expandedIds: Set<String> = []
+    @State private var treeInitialized = false
 
     var body: some View {
         VStack(spacing: 0) {
-            // Header
-            HStack {
-                Button {
-                    dismiss()
-                } label: {
-                    Label("Back", systemImage: "chevron.left")
-                }
-                .buttonStyle(.borderless)
-
-                Spacer()
-
-                Text("Reorganize Footage")
-                    .font(.headline)
-            }
-            .padding()
+            header
 
             Divider()
 
             if let plan = appState.reorgPlan {
-                // Job name editor
-                jobNameSection
+                ScrollView {
+                    VStack(alignment: .leading, spacing: Spacing.md) {
+                        JobNameCard()
 
-                Divider()
-
-                // Conflicts
-                if let conflicts = plan.conflicts, !conflicts.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Label("\(conflicts.count) destination conflict(s) detected",
-                              systemImage: "exclamationmark.triangle.fill")
-                            .font(.subheadline)
-                            .foregroundStyle(.red)
-                        ForEach(conflicts) { conflict in
-                            HStack {
-                                Image(systemName: "arrow.triangle.merge")
-                                    .foregroundStyle(.red)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(URL(fileURLWithPath: conflict.destination).lastPathComponent)
-                                        .font(.caption)
-                                        .fontWeight(.medium)
-                                    Text("Type: \(conflict.conflictType.replacingOccurrences(of: "_", with: " "))")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
+                        if let conflicts = plan.conflicts, !conflicts.isEmpty {
+                            ConflictsCard(conflicts: conflicts)
                         }
-                    }
-                    .padding(.horizontal)
-                    .padding(.vertical, 6)
-                    Divider()
-                }
 
-                // Warnings
-                if !plan.warnings.isEmpty {
-                    warningsSection(plan.warnings)
-                    Divider()
-                }
-
-                // Tree preview
-                treePreview(plan)
-
-                // Bottom bar
-                Divider()
-                HStack {
-                    Text("\(plan.moves.count) folders to move")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-
-                    Spacer()
-
-                    Button("Skip") {
-                        dismiss()
-                    }
-                    .buttonStyle(.bordered)
-
-                    Button("Reorganize") {
-                        dismiss()
-                        Task {
-                            await appState.executeReorganize()
+                        if !plan.warnings.isEmpty {
+                            IssuesListCard(
+                                title: "Warnings",
+                                symbol: "exclamationmark.triangle",
+                                tone: .orange,
+                                items: plan.warnings
+                            )
                         }
+
+                        PreviewCard(
+                            plan: plan,
+                            expandedIds: $expandedIds
+                        )
                     }
-                    .buttonStyle(.borderedProminent)
+                    .padding(Spacing.lg)
                 }
-                .padding()
+
+                footer(plan: plan)
             } else {
-                ProgressView("Building reorganization plan...")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                VStack(spacing: Spacing.md) {
+                    ProgressView()
+                    Text("Building reorganization plan…")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .onAppear {
+            if !treeInitialized, let plan = appState.reorgPlan {
+                expandedIds = defaultExpansion(plan: plan)
+                treeInitialized = true
+            }
+        }
+        .onChange(of: appState.reorgPlan?.moves.count ?? 0) { _, _ in
+            if let plan = appState.reorgPlan {
+                expandedIds = defaultExpansion(plan: plan)
             }
         }
     }
 
-    // MARK: - Job Name
+    private var header: some View {
+        HStack {
+            Button {
+                dismiss()
+            } label: {
+                Label("Back", systemImage: "chevron.left")
+            }
+            .buttonStyle(.borderless)
 
-    @MainActor
-    private var jobNameSection: some View {
-        @Bindable var state = appState
-        return HStack {
-            Label("Job Name", systemImage: "folder.badge.gearshape")
+            Spacer()
+
+            Text("Reorganize Footage")
+                .font(.headline)
+
+            Spacer()
+
+            Button {
+                dismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.borderless)
+            .help("Close")
+        }
+        .padding(Spacing.md)
+    }
+
+    private func footer(plan: ReorgPlanResult) -> some View {
+        HStack(spacing: Spacing.sm) {
+            Text("\(plan.moves.count) folders to move")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
 
-            TextField("Job name", text: $state.reorgJobName)
-                .textFieldStyle(.roundedBorder)
-                .frame(maxWidth: 400)
+            Spacer()
 
-            Button("Update Preview") {
-                Task {
-                    await appState.buildReorgPlan(jobName: appState.reorgJobName)
-                }
+            Button("Skip") {
+                dismiss()
             }
             .buttonStyle(.bordered)
-            .controlSize(.small)
+            .controlSize(.large)
+
+            Button {
+                dismiss()
+                Task { await appState.executeReorganize() }
+            } label: {
+                Label("Reorganize", systemImage: "folder.badge.gearshape")
+                    .frame(minWidth: 120)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .keyboardShortcut(.defaultAction)
         }
-        .padding(.horizontal)
-        .padding(.vertical, 8)
+        .padding(.horizontal, Spacing.lg)
+        .padding(.vertical, Spacing.md)
+        .background(.thinMaterial)
+        .overlay(Divider(), alignment: .top)
     }
 
-    // MARK: - Warnings
-
-    private func warningsSection(_ warnings: [String]) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(warnings, id: \.self) { warning in
-                Label(warning, systemImage: "exclamationmark.triangle")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
+    private func defaultExpansion(plan: ReorgPlanResult) -> Set<String> {
+        // Expand dates + categories by default; collapse models & reels.
+        var ids: Set<String> = []
+        let tree = buildTree(from: plan)
+        for date in tree {
+            ids.insert("date_\(date.id)")
+            for category in date.categories {
+                ids.insert(category.id)
             }
         }
-        .padding(.horizontal)
-        .padding(.vertical, 6)
+        return ids
     }
+}
 
-    // MARK: - Tree Preview
+// MARK: - Job Name
 
-    private func treePreview(_ plan: ReorgPlanResult) -> some View {
-        let tree = buildTree(from: plan)
+private struct JobNameCard: View {
+    @Environment(AppState.self) private var appState
 
-        return List {
-            ForEach(tree) { dateGroup in
-                Section {
-                    ForEach(dateGroup.categories) { category in
-                        DisclosureGroup {
-                            ForEach(category.models) { model in
-                                DisclosureGroup {
-                                    ForEach(model.reels) { reel in
-                                        HStack {
-                                            Label(reel.name, systemImage: "sdcard")
-                                            Spacer()
-                                            Text("\(reel.fileCount) files")
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
-                                } label: {
-                                    HStack {
-                                        Label(model.name, systemImage: model.icon)
-                                        Spacer()
-                                        Text("\(model.reels.count) \(model.reels.count == 1 ? "reel" : "reels")")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                            }
-                        } label: {
-                            Label(category.name, systemImage: category.icon)
-                                .font(.headline)
+    var body: some View {
+        @Bindable var state = appState
+        SectionCard(title: "Job Name", symbol: "folder.badge.gearshape") {
+            HStack(spacing: Spacing.sm) {
+                TextField("Job name", text: $state.reorgJobName)
+                    .textFieldStyle(.roundedBorder)
+
+                Button("Update Preview") {
+                    Task { await appState.buildReorgPlan(jobName: appState.reorgJobName) }
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+    }
+}
+
+// MARK: - Conflicts
+
+private struct ConflictsCard: View {
+    let conflicts: [ReorgConflictInfo]
+
+    var body: some View {
+        SectionCard(
+            title: "Destination Conflicts",
+            symbol: "arrow.triangle.merge",
+            tone: .red,
+            trailing: "\(conflicts.count)"
+        ) {
+            VStack(spacing: 0) {
+                ForEach(Array(conflicts.enumerated()), id: \.element.id) { index, conflict in
+                    HStack(spacing: Spacing.sm) {
+                        Image(systemName: "arrow.triangle.merge")
+                            .foregroundStyle(.red)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(URL(fileURLWithPath: conflict.destination).lastPathComponent)
+                                .font(.body)
+                                .fontWeight(.medium)
+                            Text(conflict.conflictType.replacingOccurrences(of: "_", with: " ").capitalized)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
+                        Spacer()
                     }
-                } header: {
-                    Label(dateGroup.date, systemImage: "calendar")
-                        .font(.headline)
+                    .padding(.vertical, Spacing.xs)
+                    if index < conflicts.count - 1 {
+                        Divider()
+                    }
                 }
             }
         }
-        .listStyle(.sidebar)
+    }
+}
+
+// MARK: - Issues list (warnings)
+
+private struct IssuesListCard: View {
+    let title: String
+    let symbol: String
+    let tone: Color
+    let items: [String]
+
+    var body: some View {
+        SectionCard(title: title, symbol: symbol, tone: tone, trailing: "\(items.count)") {
+            VStack(alignment: .leading, spacing: Spacing.sm) {
+                ForEach(items, id: \.self) { item in
+                    HStack(alignment: .top, spacing: Spacing.sm) {
+                        Image(systemName: "circle.fill")
+                            .font(.system(size: 5))
+                            .foregroundStyle(tone)
+                            .padding(.top, 7)
+                        Text(item)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Preview
+
+private struct PreviewCard: View {
+    let plan: ReorgPlanResult
+    @Binding var expandedIds: Set<String>
+
+    private var tree: [DateGroup] { buildTree(from: plan) }
+
+    private var allIds: Set<String> {
+        var ids: Set<String> = []
+        for date in tree {
+            ids.insert("date_\(date.id)")
+            for category in date.categories {
+                ids.insert(category.id)
+                for model in category.models {
+                    ids.insert(model.id)
+                }
+            }
+        }
+        return ids
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Spacing.sm) {
+            HStack(spacing: Spacing.xs) {
+                Image(systemName: "folder.badge.plus")
+                    .foregroundStyle(.secondary)
+                Text("Preview")
+                    .font(.headline)
+                Spacer()
+                Button("Expand All") { expandedIds = allIds }
+                    .buttonStyle(.borderless)
+                    .controlSize(.small)
+                Button("Collapse All") { expandedIds = [] }
+                    .buttonStyle(.borderless)
+                    .controlSize(.small)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(tree) { date in
+                    DateSection(
+                        date: date,
+                        expandedIds: $expandedIds
+                    )
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .cardStyle()
+    }
+}
+
+private struct DateSection: View {
+    let date: DateGroup
+    @Binding var expandedIds: Set<String>
+
+    private var id: String { "date_\(date.id)" }
+    private var isExpanded: Bool {
+        get { expandedIds.contains(id) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            DisclosureHeader(
+                title: date.date,
+                symbol: "calendar",
+                trailing: "\(totalFiles) file\(totalFiles == 1 ? "" : "s")",
+                expanded: expandedIds.contains(id),
+                toggle: { toggle() }
+            )
+            .font(.headline)
+
+            if expandedIds.contains(id) {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(date.categories) { category in
+                        CategorySection(category: category, expandedIds: $expandedIds)
+                    }
+                }
+                .padding(.leading, Spacing.md)
+            }
+        }
+    }
+
+    private var totalFiles: Int {
+        date.categories.flatMap(\.models).flatMap(\.reels).reduce(0) { $0 + $1.fileCount }
+    }
+
+    private func toggle() {
+        if expandedIds.contains(id) { expandedIds.remove(id) } else { expandedIds.insert(id) }
+    }
+}
+
+private struct CategorySection: View {
+    let category: CategoryNode
+    @Binding var expandedIds: Set<String>
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            DisclosureHeader(
+                title: category.name,
+                symbol: category.icon,
+                trailing: "\(category.models.count) model\(category.models.count == 1 ? "" : "s")",
+                expanded: expandedIds.contains(category.id),
+                toggle: { toggle() }
+            )
+
+            if expandedIds.contains(category.id) {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(category.models) { model in
+                        ModelSection(model: model, expandedIds: $expandedIds)
+                    }
+                }
+                .padding(.leading, Spacing.md)
+            }
+        }
+    }
+
+    private func toggle() {
+        if expandedIds.contains(category.id) { expandedIds.remove(category.id) } else { expandedIds.insert(category.id) }
+    }
+}
+
+private struct ModelSection: View {
+    let model: ModelNode
+    @Binding var expandedIds: Set<String>
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            DisclosureHeader(
+                title: model.name,
+                symbol: model.icon,
+                trailing: "\(model.reels.count) reel\(model.reels.count == 1 ? "" : "s")",
+                expanded: expandedIds.contains(model.id),
+                toggle: { toggle() }
+            )
+
+            if expandedIds.contains(model.id) {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(model.reels) { reel in
+                        HStack(spacing: Spacing.xs) {
+                            Image(systemName: "sdcard")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .frame(width: 16)
+                            Text(reel.name)
+                                .font(.callout)
+                            Spacer()
+                            Text("\(reel.fileCount) file\(reel.fileCount == 1 ? "" : "s")")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
+                        .padding(.vertical, 3)
+                        .padding(.leading, Spacing.lg)
+                    }
+                }
+            }
+        }
+    }
+
+    private func toggle() {
+        if expandedIds.contains(model.id) { expandedIds.remove(model.id) } else { expandedIds.insert(model.id) }
+    }
+}
+
+private struct DisclosureHeader: View {
+    let title: String
+    let symbol: String
+    let trailing: String?
+    let expanded: Bool
+    let toggle: () -> Void
+
+    var body: some View {
+        Button(action: toggle) {
+            HStack(spacing: Spacing.xs) {
+                Image(systemName: "chevron.right")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .rotationEffect(.degrees(expanded ? 90 : 0))
+                    .frame(width: 12)
+                Image(systemName: symbol)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 18)
+                Text(title)
+                Spacer()
+                if let trailing {
+                    Text(trailing)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+            }
+            .contentShape(Rectangle())
+            .padding(.vertical, 3)
+        }
+        .buttonStyle(.plain)
+        .animation(.easeInOut(duration: 0.15), value: expanded)
     }
 }
 
 // MARK: - Tree Data Structures
 
-private struct DateGroup: Identifiable {
-    let id: String        // raw YYYYMMDD — stable ID for SwiftUI
-    let date: String      // formatted display string
+struct DateGroup: Identifiable {
+    let id: String
+    let date: String
     let categories: [CategoryNode]
 }
 
-private struct CategoryNode: Identifiable {
-    let id: String   // e.g., "20260331_Videos" — unique across dates
-    let name: String  // "Videos" or "Audio"
+struct CategoryNode: Identifiable {
+    let id: String
+    let name: String
     let icon: String
     let models: [ModelNode]
 }
 
-private struct ModelNode: Identifiable {
-    let id: String   // e.g., "20260331_Videos_C400"
+struct ModelNode: Identifiable {
+    let id: String
     let name: String
     let icon: String
     let reels: [ReelNode]
 }
 
-private struct ReelNode: Identifiable {
-    let id: String   // e.g., "20260331_Videos_C400_A0003"
+struct ReelNode: Identifiable {
+    let id: String
     let name: String
     let fileCount: Int
 }
 
-/// Build reel nodes from moves, merging report folders into their parent card's entry.
-/// Uses destination folder name to differentiate duplicate offloads that were auto-suffixed.
 private func reelNodes(from moves: [ReorgMoveInfo], idPrefix: String) -> [ReelNode] {
-    // Group by destination folder name — this keeps auto-suffixed duplicates separate
-    // while still merging report folders into their parent card (same destination base).
     var reelTotals: [(name: String, fileCount: Int)] = []
-    var seen: [String: Int] = [:]  // destination folder name → index in reelTotals
+    var seen: [String: Int] = [:]
 
     for move in moves.sorted(by: { $0.destination < $1.destination }) {
         let destName = URL(fileURLWithPath: move.destination).lastPathComponent
@@ -231,14 +466,12 @@ private func reelNodes(from moves: [ReorgMoveInfo], idPrefix: String) -> [ReelNo
     return reelTotals.map { ReelNode(id: "\(idPrefix)_\($0.name)", name: $0.name, fileCount: $0.fileCount) }
 }
 
-private func buildTree(from plan: ReorgPlanResult) -> [DateGroup] {
-    // Group moves by date
+func buildTree(from plan: ReorgPlanResult) -> [DateGroup] {
     let byDate = Dictionary(grouping: plan.moves, by: \.date)
 
     return byDate.keys.sorted().map { date in
         let moves = byDate[date]!
 
-        // Split into video, audio, and photo
         let videoMoves = moves.filter { $0.mediaType == "video" }
         let audioMoves = moves.filter { $0.mediaType == "audio" }
         let photoMoves = moves.filter { $0.mediaType == "photo" }
@@ -307,21 +540,44 @@ struct ReorganizeProgressView: View {
     @Environment(AppState.self) private var appState
 
     var body: some View {
-        VStack(spacing: 20) {
-            ProgressView(value: Double(appState.reorgProgress), total: 100)
-                .progressViewStyle(.linear)
-                .frame(maxWidth: 400)
+        VStack {
+            Spacer()
+            VStack(alignment: .leading, spacing: Spacing.md) {
+                HStack(spacing: Spacing.md) {
+                    Image(systemName: "folder.badge.gearshape")
+                        .font(.system(size: 36))
+                        .foregroundStyle(.tint)
+                        .symbolRenderingMode(.hierarchical)
 
-            Text(appState.reorgMessage)
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Reorganizing Footage")
+                            .font(.title3)
+                            .fontWeight(.semibold)
+                        Text(appState.reorgMessage.isEmpty ? "Preparing…" : appState.reorgMessage)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
 
-            Text("\(appState.reorgProgress)%")
-                .font(.title2)
-                .fontWeight(.semibold)
-                .monospacedDigit()
+                    Spacer()
+
+                    Text("\(appState.reorgProgress)%")
+                        .font(.system(.largeTitle, design: .rounded))
+                        .fontWeight(.bold)
+                        .monospacedDigit()
+                        .foregroundStyle(.tint)
+                }
+
+                ProgressView(value: Double(appState.reorgProgress), total: 100)
+                    .progressViewStyle(.linear)
+            }
+            .cardStyle()
+            .frame(maxWidth: 560)
+
+            Spacer()
         }
-        .padding()
+        .padding(Spacing.xl)
     }
 }
 
@@ -331,76 +587,111 @@ struct ReorganizeCompleteView: View {
     @Environment(AppState.self) private var appState
 
     var body: some View {
-        VStack(spacing: 20) {
+        Group {
             if let result = appState.reorgResult {
-                if result.success {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 48))
-                        .foregroundStyle(.green)
-
-                    Text("Reorganization Complete")
-                        .font(.title2)
-                        .fontWeight(.semibold)
-
-                    Text("\(result.movesCompleted) of \(result.totalMoves) folders moved successfully")
-                        .foregroundStyle(.secondary)
-                } else {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 48))
-                        .foregroundStyle(.orange)
-
-                    Text("Reorganization Completed with Errors")
-                        .font(.title2)
-                        .fontWeight(.semibold)
-
-                    Text("\(result.movesCompleted) of \(result.totalMoves) folders moved")
-                        .foregroundStyle(.secondary)
-
-                    ForEach(result.errors, id: \.self) { error in
-                        Text(error)
-                            .font(.caption)
-                            .foregroundStyle(.red)
-                    }
-                }
-
-                if let logPath = result.logPath {
-                    Button("Show Log in Finder") {
-                        NSWorkspace.shared.selectFile(logPath, inFileViewerRootedAtPath: "")
-                    }
-                    .buttonStyle(.bordered)
-
-                    Button("Undo Reorganization") {
-                        Task {
-                            await appState.undoReorganize()
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                    .foregroundStyle(.orange)
-                }
-            }
-
-            HStack {
-                Button("Start Over") {
-                    appState.reset()
-                }
-                .buttonStyle(.bordered)
-
-                Button("Continue to Scan") {
-                    // Re-scan the reorganized folder
-                    if let folder = appState.selectedFolder {
-                        Task {
-                            // Update selected folder to the new reorganized root
-                            if let plan = appState.reorgPlan {
-                                appState.selectedFolder = URL(fileURLWithPath: plan.rootPath)
-                            }
-                            await appState.scan(folder: appState.selectedFolder ?? folder)
-                        }
-                    }
-                }
-                .buttonStyle(.borderedProminent)
+                content(result: result)
+            } else {
+                ContentUnavailableView("No result", systemImage: "folder")
             }
         }
-        .padding()
+    }
+
+    @ViewBuilder
+    private func content(result: ReorgExecuteResult) -> some View {
+        ScrollView {
+            VStack(spacing: Spacing.lg) {
+                banner(result: result)
+
+                if !result.errors.isEmpty {
+                    IssuesListCard(
+                        title: "Errors",
+                        symbol: "xmark.octagon",
+                        tone: .red,
+                        items: result.errors
+                    )
+                }
+            }
+            .padding(Spacing.xl)
+            .frame(maxWidth: 720)
+            .frame(maxWidth: .infinity)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            actionBar(result: result)
+        }
+    }
+
+    private func banner(result: ReorgExecuteResult) -> some View {
+        let symbol = result.success ? "checkmark.seal.fill" : "exclamationmark.triangle.fill"
+        let color: Color = result.success ? .green : .orange
+        let title = result.success ? "Reorganization Complete" : "Reorganization Completed with Errors"
+
+        return HStack(spacing: Spacing.md) {
+            Image(systemName: symbol)
+                .font(.system(size: 36))
+                .foregroundStyle(color)
+                .symbolRenderingMode(.hierarchical)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.title2)
+                    .fontWeight(.semibold)
+                Text("\(result.movesCompleted) of \(result.totalMoves) folders moved")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+        }
+        .cardStyle()
+    }
+
+    private func actionBar(result: ReorgExecuteResult) -> some View {
+        HStack(spacing: Spacing.sm) {
+            if let logPath = result.logPath {
+                Button {
+                    NSWorkspace.shared.selectFile(logPath, inFileViewerRootedAtPath: "")
+                } label: {
+                    Label("Show Log", systemImage: "doc.text")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+
+                Button {
+                    Task { await appState.undoReorganize() }
+                } label: {
+                    Label("Undo", systemImage: "arrow.uturn.backward")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+                .tint(.orange)
+            }
+
+            Spacer()
+
+            Button("Start Over") {
+                appState.reset()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.large)
+
+            Button {
+                if let plan = appState.reorgPlan {
+                    appState.selectedFolder = URL(fileURLWithPath: plan.rootPath)
+                }
+                if let folder = appState.selectedFolder {
+                    Task { await appState.scan(folder: folder) }
+                }
+            } label: {
+                Label("Continue to Scan", systemImage: "arrow.right.circle.fill")
+                    .frame(minWidth: 140)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .keyboardShortcut(.defaultAction)
+        }
+        .padding(.horizontal, Spacing.lg)
+        .padding(.vertical, Spacing.md)
+        .background(.thinMaterial)
+        .overlay(Divider(), alignment: .top)
     }
 }
-

@@ -30,6 +30,7 @@ import re
 import json
 import itertools
 import shutil
+import subprocess
 import argparse
 import logging
 from pathlib import Path
@@ -244,10 +245,16 @@ def _find_card_folder(file_path: str, cam_type: str) -> str:
     fp = Path(file_path)
 
     if cam_type == "Canon_MXF":
-        # Walk up to find the folder that contains CONTENTS/
+        # Standard layout: {Card}/CONTENTS/CLIPS001/*.MXF
+        # Flattened DIT layout: {Card}/CLIPS001/*.MXF (CONTENTS stripped)
+        clips_parent = None
         for parent in fp.parents:
             if (parent / "CONTENTS").exists():
                 return str(parent)
+            if clips_parent is None and re.match(r'^CLIPS\d+$', parent.name, re.IGNORECASE):
+                clips_parent = str(parent.parent)
+        if clips_parent:
+            return clips_parent
         return str(fp.parent)
 
     if cam_type == "Canon_CRM":
@@ -1268,6 +1275,18 @@ def _get_clean_card_name(
     if folder_name.lower().strip() in _GENERIC_CARD_NAMES:
         return card_id
 
+    # Folder is named after the camera model (DIT convention): use card_id
+    # as the reel identifier so the destination isn't {Model}/{Model}/.
+    # Matches exact ("C300Mk3" == "C300Mk3"), prefix either direction
+    # ("R5" ↔ "R5C", "C500Mk2" ↔ "C500Mk2_Backup").
+    if camera_label and len(folder_name) >= 2 and len(camera_label) >= 2:
+        fn_upper = folder_name.upper()
+        cl_upper = camera_label.upper()
+        if (fn_upper == cl_upper
+                or fn_upper.startswith(cl_upper)
+                or cl_upper.startswith(fn_upper)):
+            return card_id
+
     # Check for DIT naming pattern: {Letter}_{Model} or {Letter}_CAM_{Model}
     # (e.g., "A_C400", "B_CAM_C500"). If the embedded model doesn't match
     # the detected camera, the DIT mislabeled it — use card_id instead.
@@ -1815,6 +1834,7 @@ def estimate_proxy_size(clips: List[MediaClip], bitrate_kbps: int) -> float:
 def run_preflight_checks(cards: List[CardInfo], output_path: str,
                           source_path: str, bitrate: int) -> PreflightResult:
     """Run pre-flight validation before rendering."""
+    log.info("preflight: output_path=%r source_path=%r", output_path, source_path)
     result = PreflightResult()
 
     # Check output directory is writable (test on parent, don't create the dir itself)
@@ -1839,12 +1859,40 @@ def run_preflight_checks(cards: List[CardInfo], output_path: str,
     except Exception:
         pass
 
-    # Check disk space
+    # Check disk space — walk up to the nearest existing ancestor so
+    # that a not-yet-created proxy folder still returns the volume's free
+    # space. Surface the reason in a warning if the check still fails.
+    probe = Path(output_path)
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
     try:
-        stat = shutil.disk_usage(output_path)
+        stat = shutil.disk_usage(str(probe))
         result.disk_space_available_gb = stat.free / (1024 ** 3)
-    except Exception:
-        pass
+        log.info("preflight: disk_usage(%s).free=%.2f GB (probe from %s)",
+                 probe, result.disk_space_available_gb, output_path)
+    except Exception as e:
+        log.warning("disk_usage failed for %s: %s", probe, e)
+
+    # statvfs returns 0 for some userspace filesystems (LucidLink, certain
+    # SMB mounts). Fall back to parsing `df -k` which uses a different path.
+    if result.disk_space_available_gb <= 0:
+        try:
+            df_out = subprocess.run(
+                ["df", "-k", str(probe)],
+                capture_output=True, text=True, timeout=5, check=True,
+            ).stdout.strip().splitlines()
+            if len(df_out) >= 2:
+                # columns: Filesystem 1024-blocks Used Available Capacity Mounted
+                cols = df_out[-1].split()
+                avail_kb = int(cols[3])
+                result.disk_space_available_gb = avail_kb / (1024 ** 2)
+                log.info("preflight: df fallback free=%.2f GB for %s",
+                         result.disk_space_available_gb, probe)
+        except Exception as e:
+            result.add_warning(
+                f"Could not determine free space on '{probe}': {e}"
+            )
+            log.warning("df fallback failed for %s: %s", probe, e)
 
     # Handle proxy status per card (uses scan-time detection from _detect_existing_proxies)
     skipped_cards = []

@@ -7,220 +7,321 @@ struct PreflightView: View {
     private var preflight: PreflightResult? { appState.preflightResult }
 
     var body: some View {
-        VStack(spacing: 0) {
-            // Header
-            HStack {
-                Button {
-                    appState.step = .scanResults
-                } label: {
-                    Label("Back", systemImage: "chevron.left")
-                }
-                .buttonStyle(.borderless)
+        if let pf = preflight {
+            content(pf: pf)
+        } else {
+            ContentUnavailableView("No preflight results", systemImage: "checklist")
+        }
+    }
 
-                Spacer()
+    private func content(pf: PreflightResult) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: Spacing.lg) {
+                StatusBanner(pf: pf)
 
-                if let pf = preflight {
-                    Label(
-                        pf.passed ? "Preflight Passed" : "Preflight Failed",
-                        systemImage: pf.passed ? "checkmark.circle.fill" : "xmark.circle.fill"
+                LazyVGrid(
+                    columns: [GridItem(.adaptive(minimum: 160), spacing: Spacing.md)],
+                    spacing: Spacing.md
+                ) {
+                    StatCard(title: "Cards", value: "\(pf.totalCards)", icon: "sdcard")
+                    StatCard(title: "Clips", value: "\(pf.totalClips)", icon: "film")
+                    StatCard(
+                        title: "Estimated",
+                        value: formatGB(pf.estimatedSizeGb),
+                        icon: "internaldrive"
                     )
-                    .font(.headline)
-                    .foregroundStyle(pf.passed ? .green : .red)
+                    StatCard(
+                        title: "Available",
+                        value: formatGB(pf.availableSizeGb),
+                        icon: "externaldrive",
+                        tone: pf.availableSizeGb < pf.estimatedSizeGb ? .orange : nil
+                    )
+                    .overlay(alignment: .topTrailing) {
+                        if appState.isRefreshingPreflight {
+                            ProgressView()
+                                .controlSize(.small)
+                                .padding(Spacing.sm)
+                        }
+                    }
                 }
+
+                if !pf.cameraSummary.isEmpty {
+                    CameraSummaryCard(cameraSummary: pf.cameraSummary)
+                }
+
+                if !pf.errors.isEmpty {
+                    IssuesCard(title: "Errors", symbol: "xmark.octagon", tone: .red, items: pf.errors)
+                }
+
+                if !pf.warnings.isEmpty {
+                    IssuesCard(title: "Warnings", symbol: "exclamationmark.triangle", tone: .orange, items: pf.warnings)
+                }
+
+                if let skipped = pf.skippedCards, !skipped.isEmpty {
+                    SkippedCardsCard(cards: skipped)
+                }
+
+                OutputCard(outputPath: pf.outputPath)
             }
-            .padding()
+            .padding(Spacing.xl)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            actionBar
+        }
+    }
 
-            Divider()
+    private var actionBar: some View {
+        HStack {
+            Spacer()
+            Button {
+                Task { await appState.startRender() }
+            } label: {
+                Label("Start Render", systemImage: "play.fill")
+                    .frame(minWidth: 120)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .disabled(!appState.canStartRender)
+        }
+        .padding(.horizontal, Spacing.lg)
+        .padding(.vertical, Spacing.md)
+        .background(.thinMaterial)
+        .overlay(Divider(), alignment: .top)
+    }
 
-            if let pf = preflight {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 20) {
-                        // Summary cards
-                        HStack(spacing: 16) {
-                            StatCard(title: "Cards", value: "\(pf.totalCards)", icon: "sdcard")
-                            StatCard(title: "Clips", value: "\(pf.totalClips)", icon: "film")
-                            StatCard(
-                                title: "Est. Size",
-                                value: String(format: "%.1f GB", pf.estimatedSizeGb),
-                                icon: "internaldrive"
-                            )
-                            StatCard(
-                                title: "Available",
-                                value: String(format: "%.1f GB", pf.availableSizeGb),
-                                icon: "externaldrive"
-                            )
-                        }
+    /// Format a GB value, scaling up to TB or PB when the number grows large.
+    /// Uses decimal units (1 TB = 1000 GB, 1 PB = 1000 TB) to match how
+    /// drives and `df` report capacity.
+    private func formatGB(_ gb: Double) -> String {
+        if gb >= 1000 * 1000 {
+            return String(format: "%.1f PB", gb / 1_000_000)
+        }
+        if gb >= 1000 {
+            return String(format: "%.1f TB", gb / 1000)
+        }
+        if gb >= 100 { return String(format: "%.0f GB", gb) }
+        return String(format: "%.1f GB", gb)
+    }
+}
 
-                        // Camera summary
-                        if !pf.cameraSummary.isEmpty {
-                            GroupBox("Cameras") {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    ForEach(pf.cameraSummary.sorted(by: { $0.key < $1.key }), id: \.key) { camera, count in
-                                        HStack {
-                                            Label(camera.replacingOccurrences(of: "_", with: " "), systemImage: "camera")
-                                            Spacer()
-                                            Text("\(count) clips")
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
-                                }
-                                .padding(.vertical, 4)
-                            }
-                        }
+// MARK: - Status Banner
 
-                        // Warnings
-                        if !pf.warnings.isEmpty {
-                            GroupBox {
-                                VStack(alignment: .leading, spacing: 8) {
-                                    ForEach(pf.warnings, id: \.self) { warning in
-                                        Label(warning, systemImage: "exclamationmark.triangle.fill")
-                                            .foregroundStyle(.orange)
-                                    }
-                                }
-                                .padding(.vertical, 4)
-                            } label: {
-                                Label("Warnings", systemImage: "exclamationmark.triangle")
-                            }
-                        }
+private struct StatusBanner: View {
+    let pf: PreflightResult
 
-                        // Errors
-                        if !pf.errors.isEmpty {
-                            GroupBox {
-                                VStack(alignment: .leading, spacing: 8) {
-                                    ForEach(pf.errors, id: \.self) { error in
-                                        Label(error, systemImage: "xmark.circle.fill")
-                                            .foregroundStyle(.red)
-                                    }
-                                }
-                                .padding(.vertical, 4)
-                            } label: {
-                                Label("Errors", systemImage: "xmark.circle")
-                            }
-                        }
+    var body: some View {
+        HStack(spacing: Spacing.md) {
+            Image(systemName: pf.passed ? "checkmark.seal.fill" : "xmark.seal.fill")
+                .font(.system(size: 36))
+                .foregroundStyle(pf.passed ? .green : .red)
+                .symbolRenderingMode(.hierarchical)
 
-                        // Skipped cards
-                        if let skipped = pf.skippedCards, !skipped.isEmpty {
-                            GroupBox {
-                                VStack(alignment: .leading, spacing: 8) {
-                                    ForEach(skipped) { card in
-                                        HStack {
-                                            Image(systemName: "checkmark.circle.fill")
-                                                .foregroundStyle(.green)
-                                            VStack(alignment: .leading, spacing: 2) {
-                                                Text("\(card.cameraLabel) \(card.cardId)")
-                                                    .font(.body)
-                                                Text("\(card.clipCount) clips — \(card.reason)")
-                                                    .font(.caption)
-                                                    .foregroundStyle(.secondary)
-                                            }
-                                            Spacer()
-                                        }
-                                    }
-                                }
-                                .padding(.vertical, 4)
-                            } label: {
-                                Label("Skipped Cards", systemImage: "arrow.right.circle")
-                            }
-                        }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(pf.passed ? "Preflight Passed" : "Preflight Failed")
+                    .font(.title2)
+                    .fontWeight(.semibold)
+                Text(subtitle)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
 
-                        // Output routing
-                        GroupBox("Output") {
-                            VStack(alignment: .leading, spacing: 12) {
-                                HStack {
-                                    Image(systemName: "folder")
-                                    Text(pf.outputPath)
-                                        .font(.system(.body, design: .monospaced))
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                    Spacer()
-                                }
+            Spacer()
+        }
+        .cardStyle()
+    }
 
-                                HStack(spacing: 12) {
-                                    Text("Proxy Destination:")
-                                        .font(.subheadline)
-                                    Picker("", selection: Bindable(appState).outputMode) {
-                                        Text("Next to Source").tag("sibling")
-                                        Text("Custom Folder").tag("custom_root")
-                                    }
-                                    .pickerStyle(.segmented)
-                                    .frame(maxWidth: 300)
-                                }
+    private var subtitle: String {
+        if pf.passed {
+            let clipsToRender = (pf.skippedCards ?? []).reduce(pf.totalClips) { $0 - $1.clipCount }
+            if let skipped = pf.skippedCards, !skipped.isEmpty {
+                return "Ready to render \(clipsToRender) clips (\(skipped.count) cards already proxied)"
+            }
+            return "Ready to render \(pf.totalClips) clips from \(pf.totalCards) cards"
+        }
+        if !pf.errors.isEmpty {
+            return "\(pf.errors.count) error\(pf.errors.count == 1 ? "" : "s") must be resolved before rendering"
+        }
+        return "Fix the issues below before rendering"
+    }
+}
 
-                                if appState.outputMode == "custom_root" {
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        HStack {
-                                            Text(appState.customOutputPath ?? "No folder selected")
-                                                .font(.system(.body, design: .monospaced))
-                                                .foregroundStyle(appState.customOutputPath != nil ? .primary : .secondary)
-                                                .lineLimit(1)
-                                                .truncationMode(.middle)
-                                            Spacer()
-                                            Button("Choose...") {
-                                                let panel = NSOpenPanel()
-                                                panel.canChooseFiles = false
-                                                panel.canChooseDirectories = true
-                                                panel.allowsMultipleSelection = false
-                                                panel.prompt = "Select Proxy Output Folder"
-                                                if panel.runModal() == .OK, let url = panel.url {
-                                                    appState.customOutputPath = url.path
-                                                }
-                                            }
-                                            .buttonStyle(.bordered)
-                                        }
+// MARK: - Camera Summary
 
-                                        if let error = appState.customOutputError {
-                                            Label(error, systemImage: "exclamationmark.triangle.fill")
-                                                .font(.caption)
-                                                .foregroundStyle(.red)
-                                        }
-                                    }
-                                    .padding(.leading, 4)
-                                }
-                            }
-                            .padding(.vertical, 4)
-                        }
+private struct CameraSummaryCard: View {
+    let cameraSummary: [String: Int]
+
+    private var sortedCameras: [(key: String, value: Int)] {
+        cameraSummary.sorted { $0.key < $1.key }
+    }
+
+    var body: some View {
+        SectionCard(title: "Cameras", symbol: "camera") {
+            VStack(spacing: 0) {
+                ForEach(Array(sortedCameras.enumerated()), id: \.element.key) { index, camera in
+                    HStack(spacing: Spacing.sm) {
+                        Image(systemName: "camera.fill")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                            .frame(width: 16)
+                        Text(camera.key.replacingOccurrences(of: "_", with: " "))
+                            .font(.body)
+                        Spacer()
+                        Chip(text: "\(camera.value) clips", tone: .neutral, monospacedDigits: true)
                     }
-                    .padding()
-                }
-
-                // Bottom bar
-                Divider()
-                HStack {
-                    Spacer()
-                    Button("Start Render") {
-                        Task {
-                            await appState.startRender()
-                        }
+                    .padding(.vertical, Spacing.xs)
+                    if index < sortedCameras.count - 1 {
+                        Divider()
                     }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!appState.canStartRender)
                 }
-                .padding()
             }
         }
     }
 }
 
-struct StatCard: View {
+// MARK: - Issues (Warnings / Errors)
+
+private struct IssuesCard: View {
     let title: String
-    let value: String
-    let icon: String
+    let symbol: String
+    let tone: Color
+    let items: [String]
 
     var body: some View {
-        VStack(spacing: 6) {
-            Image(systemName: icon)
-                .font(.title2)
-                .foregroundStyle(.secondary)
-            Text(value)
-                .font(.title3)
-                .fontWeight(.semibold)
-            Text(title)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+        SectionCard(title: title, symbol: symbol, tone: tone, trailing: "\(items.count)") {
+            VStack(alignment: .leading, spacing: Spacing.sm) {
+                ForEach(items, id: \.self) { item in
+                    HStack(alignment: .top, spacing: Spacing.sm) {
+                        Image(systemName: "circle.fill")
+                            .font(.system(size: 5))
+                            .foregroundStyle(tone)
+                            .padding(.top, 7)
+                        Text(item)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                    }
+                }
+            }
         }
-        .frame(maxWidth: .infinity)
-        .padding()
-        .background(.quaternary)
-        .cornerRadius(8)
+    }
+}
+
+// MARK: - Skipped Cards
+
+private struct SkippedCardsCard: View {
+    let cards: [SkippedCardInfo]
+
+    var body: some View {
+        SectionCard(
+            title: "Already Proxied",
+            symbol: "checkmark.circle",
+            tone: .green,
+            trailing: "\(cards.count) card\(cards.count == 1 ? "" : "s")"
+        ) {
+            VStack(spacing: 0) {
+                ForEach(Array(cards.enumerated()), id: \.element.id) { index, card in
+                    HStack(spacing: Spacing.sm) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(card.cameraLabel) · \(card.cardId)")
+                                .font(.body)
+                            Text(card.reason)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Chip(text: "\(card.clipCount) clips", tone: .neutral, monospacedDigits: true)
+                    }
+                    .padding(.vertical, Spacing.xs)
+                    if index < cards.count - 1 {
+                        Divider()
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Output
+
+private struct OutputCard: View {
+    @Environment(AppState.self) private var appState
+    let outputPath: String
+
+    var body: some View {
+        SectionCard(title: "Output", symbol: "folder") {
+            VStack(alignment: .leading, spacing: Spacing.md) {
+                Picker("Proxy destination", selection: Bindable(appState).outputMode) {
+                    Text("Next to source").tag("sibling")
+                    Text("Custom folder").tag("custom_root")
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+
+                if appState.outputMode == "custom_root" {
+                    CustomOutputRow()
+                } else {
+                    PathRow(path: outputPath)
+                }
+            }
+        }
+    }
+}
+
+private struct PathRow: View {
+    let path: String
+
+    var body: some View {
+        HStack(spacing: Spacing.sm) {
+            Image(systemName: "folder.fill")
+                .foregroundStyle(.secondary)
+            Text(path)
+                .font(.system(.callout, design: .monospaced))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+            Spacer()
+        }
+        .padding(Spacing.sm)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: Radius.sm))
+    }
+}
+
+private struct CustomOutputRow: View {
+    @Environment(AppState.self) private var appState
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Spacing.sm) {
+            HStack(spacing: Spacing.sm) {
+                Image(systemName: "folder.fill")
+                    .foregroundStyle(appState.customOutputPath != nil ? .secondary : .tertiary)
+                Text(appState.customOutputPath ?? "No folder selected")
+                    .font(.system(.callout, design: .monospaced))
+                    .foregroundStyle(appState.customOutputPath != nil ? .primary : .secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+                Spacer()
+                Button("Choose…") {
+                    let panel = NSOpenPanel()
+                    panel.canChooseFiles = false
+                    panel.canChooseDirectories = true
+                    panel.allowsMultipleSelection = false
+                    panel.prompt = "Select Proxy Output Folder"
+                    if panel.runModal() == .OK, let url = panel.url {
+                        appState.customOutputPath = url.path
+                    }
+                }
+                .buttonStyle(.bordered)
+            }
+            .padding(Spacing.sm)
+            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: Radius.sm))
+
+            if let error = appState.customOutputError {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+        }
     }
 }

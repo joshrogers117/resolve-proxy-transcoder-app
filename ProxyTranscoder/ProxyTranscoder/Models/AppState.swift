@@ -339,12 +339,18 @@ final class AppState {
     var outputMode: String = "sibling" {  // "sibling" or "custom_root"
         didSet {
             if outputMode != "custom_root" { customOutputError = nil }
+            scheduleDestinationPreflightRefresh()
         }
     }
     var customOutputPath: String? {
-        didSet { validateCustomOutput() }
+        didSet {
+            validateCustomOutput()
+            scheduleDestinationPreflightRefresh()
+        }
     }
     var customOutputError: String?
+    var isRefreshingPreflight: Bool = false
+    private var preflightRefreshTask: Task<Void, Never>?
 
     // Resolve connection
     var resolveConnected: Bool = false
@@ -428,6 +434,40 @@ final class AppState {
         } catch {
             errorMessage = error.localizedDescription
             step = .error
+        }
+    }
+
+    /// Re-run preflight in place to refresh disk-space numbers when the user
+    /// changes output destination. Does NOT flip `step`, so the preflight
+    /// screen stays visible; `isRefreshingPreflight` lets the UI show a
+    /// spinner. Coalesces rapid triggers (toggle + path change) via a
+    /// short debounce and cancels any in-flight refresh.
+    func scheduleDestinationPreflightRefresh() {
+        guard step == .preflightResults else { return }
+        if outputMode == "custom_root" && customOutputPath == nil { return }
+        preflightRefreshTask?.cancel()
+        preflightRefreshTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 150_000_000)  // 150ms debounce
+            if Task.isCancelled { return }
+            await self?.refreshPreflightForDestination()
+        }
+    }
+
+    private func refreshPreflightForDestination() async {
+        isRefreshingPreflight = true
+        defer { isRefreshingPreflight = false }
+        do {
+            var params: [String: Any] = [:]
+            if outputMode == "custom_root", let customPath = customOutputPath {
+                params["output_path"] = customPath
+            }
+            let result: PreflightResult = try await bridge.send(method: "preflight", params: params)
+            preflightResult = result
+            cards = result.cards
+        } catch {
+            // Silent refresh failure — preserve existing preflight result
+            // and surface a lightweight error the UI can show inline.
+            errorMessage = error.localizedDescription
         }
     }
 
@@ -645,6 +685,56 @@ final class AppState {
             return customOutputPath != nil && customOutputError == nil
         }
         return true
+    }
+
+    // MARK: - Navigation
+
+    /// True when it's safe to navigate away from the current step (no active operation).
+    var canNavigateBack: Bool {
+        switch step {
+        case .scanning, .preflighting, .rendering, .reorganizing:
+            return false
+        default:
+            return true
+        }
+    }
+
+    /// Jump to any workflow phase whose cached data is still intact.
+    /// During active operations this is a no-op. Going back to `.select` resets state.
+    func navigate(toPhase phase: WorkflowPhase) {
+        guard canNavigateBack else { return }
+        switch phase {
+        case .select:
+            reset()
+        case .scan:
+            guard !cards.isEmpty else { reset(); return }
+            step = .scanResults
+        case .preflight:
+            guard preflightResult != nil else { return }
+            step = .preflightResults
+        case .render:
+            guard renderResult != nil else { return }
+            step = .renderComplete
+        default:
+            break
+        }
+    }
+
+    /// Does this phase have cached data we can return to without re-running it?
+    func isAccessible(_ phase: WorkflowPhase) -> Bool {
+        switch phase {
+        case .select: return true
+        case .scan: return !cards.isEmpty
+        case .preflight: return preflightResult != nil
+        case .render: return renderResult != nil
+        default: return false
+        }
+    }
+
+    /// Convenience: navigate back to the step underlying a phase (used by breadcrumb).
+    func navigate(to step: WorkflowStep) {
+        guard canNavigateBack else { return }
+        self.step = step
     }
 
     func reset() {
