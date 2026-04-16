@@ -131,14 +131,24 @@ class REDDetector(BaseDetector):
     """Detects RED cameras. .r3d extension is definitive."""
 
     # RED camera model keywords → friendly label
-    # Ordered longest-first to prevent substring shadowing
+    # Ordered longest-first to prevent substring shadowing.
+    # Both "KOMODO X" (space, RED's own header convention — KOMODO 6K /
+    # KOMODO S35) and "KOMODO-X" (hyphen, marketing) are listed for safety
+    # since I haven't verified Komodo-X header bytes against a real file.
+    # Same precaution for V-RAPTOR variants.
     MODEL_MAP = {
-        "V-RAPTOR [X]": "V-Raptor X",
+        "V-RAPTOR XL [X]": "V-Raptor XL X",
+        "V-RAPTOR XL X": "V-Raptor XL X",
+        "V-RAPTOR XL-X": "V-Raptor XL X",
         "V-RAPTOR XL": "V-Raptor XL",
+        "V-RAPTOR [X]": "V-Raptor X",
+        "V-RAPTOR X": "V-Raptor X",
+        "V-RAPTOR-X": "V-Raptor X",
         "V-RAPTOR": "V-Raptor",
         "DSMC3": "DSMC3",
         "KOMODO-X": "Komodo-X",
-        "KOMODO": "Komodo",
+        "KOMODO X": "Komodo-X",
+        "KOMODO": "Komodo 6K",
         "MONSTRO": "Monstro",
         "HELIUM": "Helium",
         "GEMINI": "Gemini",
@@ -154,17 +164,119 @@ class REDDetector(BaseDetector):
         "RED ONE": "RED ONE",
     }
 
+    # Serial-number prefix → model. RED encodes the camera body in the first
+    # few characters of the serial, which is a reliable secondary signal when
+    # the marketing string in the header is generic or ambiguous. Checked
+    # AFTER the keyword scan; upgrades the result when more specific within
+    # the same family (e.g. keyword "Komodo" + serial "KXBK..." → Komodo-X).
+    # All entries below are verified against real files unless noted.
+    SERIAL_PREFIX_MAP = {
+        "KMDBK": "Komodo 6K",  # OG Komodo Black — verified (KMDBK022540, KMDBK015014)
+        "KXBK":  "Komodo-X",   # Komodo-X — verified (KXBK1009894)
+        # V-Raptor serial prefixes — not yet verified against real files,
+        # leave out rather than guess wrong (keyword scan covers them)
+    }
+
     def collect_evidence(self, file_path: Path, context: dict) -> List[DetectionEvidence]:
         ext = file_path.suffix.lower()
         if ext != '.r3d':
             return []
-        return [DetectionEvidence(
+        evidence = [DetectionEvidence(
             method="extension",
             source=".r3d",
             confidence="definitive",
             camera_type="RED",
-            camera_label=None,  # Model requires Resolve metadata
+            camera_label=None,
         )]
+
+        # Sniff the R3D header for the camera model (RED embeds the model
+        # name in plain text, e.g. "KOMODO 6K", "V-RAPTOR XL") so cards show
+        # a real model label at scan time rather than just "RED".
+        model = self._read_model_from_header(file_path, context)
+        if model:
+            evidence.append(DetectionEvidence(
+                method="header_bytes",
+                source=f"R3D header model={model}",
+                confidence="definitive",
+                camera_type="RED",
+                camera_label=model,
+            ))
+
+        return evidence
+
+    def _read_model_from_header(self, file_path: Path, context: dict) -> Optional[str]:
+        """Read the first 64 KB of an .R3D file and resolve the camera model.
+
+        Two independent signals are checked in the bytes:
+          1. Marketing string from MODEL_MAP (e.g. "KOMODO 6K", "V-RAPTOR XL")
+          2. Serial-number prefix from SERIAL_PREFIX_MAP (e.g. "KMDBK" → Komodo)
+
+        The serial prefix is a more reliable body identifier than the marketing
+        string (e.g. a Komodo-X file might still contain "KOMODO 6K" as the
+        sensor description). When both signals are present and disagree, the
+        serial wins — but only if its label is in the same family as the
+        keyword match, to avoid hallucinating an entirely different camera
+        from a stray ASCII collision.
+
+        All segments inside one .RDC folder belong to the same clip recorded
+        on the same camera, so we cache by the containing .RDC (or by the
+        file's parent if the offload was stripped of its .RDC wrapper).
+        """
+        cache = context.setdefault('red_model_cache', {})
+
+        # Cache key: prefer the .RDC parent so all segments share one read
+        parent = file_path.parent
+        if parent.suffix.upper() == ".RDC":
+            cache_key = str(parent)
+        else:
+            # Fall back to a per-clip stem so loose offloads still cache
+            m = re.match(r'^(.+)_\d{3}\.r3d$', file_path.name, re.IGNORECASE)
+            cache_key = str(parent / m.group(1)) if m else str(file_path)
+
+        if cache_key in cache:
+            return cache[cache_key]
+
+        keyword_model: Optional[str] = None
+        serial_model: Optional[str] = None
+        try:
+            with open(file_path, 'rb') as f:
+                head = f.read(64 * 1024)
+            head_upper = head.upper()
+
+            # Signal 1: marketing-name keyword (longest-first)
+            for keyword, label in self.MODEL_MAP.items():
+                if keyword.upper().encode('ascii') in head_upper:
+                    keyword_model = label
+                    break
+
+            # Signal 2: serial prefix (KMDBK022540 → "Komodo")
+            for prefix, label in self.SERIAL_PREFIX_MAP.items():
+                # Anchor on prefix followed by digits so we don't match random
+                # bytes that happen to contain the prefix substring
+                pattern = prefix.encode('ascii') + br'\d{4,}'
+                if re.search(pattern, head_upper):
+                    serial_model = label
+                    break
+        except (OSError, IOError):
+            pass
+
+        # Reconcile the two signals. Serial wins when it's MORE specific within
+        # the same family (e.g. keyword="Komodo", serial="Komodo-X" → use
+        # serial). Otherwise prefer keyword (it's verified against more files).
+        result = keyword_model
+        if serial_model:
+            if not keyword_model:
+                result = serial_model
+            elif serial_model.startswith(keyword_model) and serial_model != keyword_model:
+                # serial is a more-specific variant of the keyword family
+                result = serial_model
+            elif keyword_model.startswith(serial_model) and keyword_model != serial_model:
+                # keyword is more specific — keep keyword
+                pass
+            # else: disagree across families — trust keyword
+
+        cache[cache_key] = result
+        return result
 
     def add_resolve_evidence(self, camera_str: str, cam_type: str, result: CameraDetectionResult) -> bool:
         if cam_type != "RED":
@@ -208,7 +320,12 @@ class BlackmagicDetector(BaseDetector):
     """Detects Blackmagic cameras. .braw is definitive; MOV requires header check."""
 
     # Blackmagic camera model keywords → friendly label
+    # Ordered longest-first to prevent substring shadowing
     MODEL_MAP = {
+        "URSA Cine Immersive": "URSA Cine Immersive",
+        "URSA Cine 17K 65": "URSA Cine 17K 65",
+        "URSA Cine 12K LF": "URSA Cine 12K LF",
+        "URSA Cine": "URSA Cine",
         "URSA Mini Pro 12K": "URSA Mini Pro 12K",
         "URSA Mini Pro G2": "URSA Mini Pro G2",
         "URSA Mini Pro": "URSA Mini Pro",
@@ -222,6 +339,10 @@ class BlackmagicDetector(BaseDetector):
         "Pocket Cinema Camera 4K": "BMPCC 4K",
         "BMPCC": "BMPCC",
         "Micro Cinema": "Micro Cinema",
+        "Video Assist 12G HDR": "Video Assist 12G HDR",
+        "Video Assist 7\" 12G HDR": "Video Assist 7\" 12G HDR",
+        "Video Assist 5\" 12G HDR": "Video Assist 5\" 12G HDR",
+        "Video Assist": "Video Assist",
     }
 
     def collect_evidence(self, file_path: Path, context: dict) -> List[DetectionEvidence]:
@@ -236,13 +357,28 @@ class BlackmagicDetector(BaseDetector):
                 camera_type="Blackmagic",
                 camera_label=None,
             ))
+            # Sniff BRAW header for camera model — model lives in the moov
+            # atom near the END of the file (BRAW uses MP4/QuickTime layout
+            # with mdat first). Without this, reorganize would dump every
+            # Blackmagic clip into a generic "Blackmagic" folder rather than
+            # "URSA Cine Immersive" / "BMPCC 6K Pro" / etc.
+            _, model = self._read_blackmagic_metadata(str(file_path), context)
+            if model:
+                evidence.append(DetectionEvidence(
+                    method="header_bytes",
+                    source=f"BRAW metadata model={model}",
+                    confidence="definitive",
+                    camera_type="Blackmagic",
+                    camera_label=model,
+                ))
             return evidence
 
         # Check MOV files for blackmagic-design metadata
         if ext == '.mov':
             # Only check MOVs that don't match cinema clip naming (those are likely ARRI)
             # or that were passed to us explicitly
-            if self._check_blackmagic_mov(str(file_path), context):
+            is_bmd, model = self._read_blackmagic_metadata(str(file_path), context)
+            if is_bmd:
                 evidence.append(DetectionEvidence(
                     method="header_bytes",
                     source="blackmagic-design metadata in MOV",
@@ -250,36 +386,80 @@ class BlackmagicDetector(BaseDetector):
                     camera_type="Blackmagic",
                     camera_label=None,
                 ))
+                if model:
+                    evidence.append(DetectionEvidence(
+                        method="header_bytes",
+                        source=f"BMD MOV metadata model={model}",
+                        confidence="strong",
+                        camera_type="Blackmagic",
+                        camera_label=model,
+                    ))
 
         return evidence
 
     def _check_blackmagic_mov(self, file_path: str, context: dict) -> bool:
-        """Check MOV for blackmagic-design metadata tag. Reads first+last 128KB."""
-        cache = context.get('bmd_mov_cache', {})
+        """Backward-compatible boolean check (kept in case anything calls it)."""
+        is_bmd, _ = self._read_blackmagic_metadata(file_path, context)
+        return is_bmd
+
+    def _read_blackmagic_metadata(self, file_path: str, context: dict) -> Tuple[bool, Optional[str]]:
+        """
+        Read first AND last 128 KB of a Blackmagic file.
+
+        Returns (is_blackmagic, model):
+          - is_blackmagic: True if the 'blackmagic-design' marker is present
+            (always True for .braw since they're definitively Blackmagic;
+            this matters mainly for .mov disambiguation)
+          - model: friendly label from MODEL_MAP if a model keyword is found
+            in the bytes, else None
+
+        Cached by file path in the shared 'bmd_mov_cache' context dict.
+        """
+        cache = context.setdefault('bmd_mov_cache', {})
         if file_path in cache:
             return cache[file_path]
 
+        # BRAW puts model metadata in the moov atom at the END of the file.
+        # For multi-hour clips the moov can be several MB, so read a generous
+        # tail. Head is small — only used for the 'blackmagic-design' marker
+        # in MOVs where it tends to live early in the moov.
         marker = b'blackmagic-design'
-        chunk_size = 128 * 1024
-        result = False
+        head_size = 128 * 1024
+        tail_size = 4 * 1024 * 1024
+        is_blackmagic = False
+        model: Optional[str] = None
+        scanned = b''
 
         try:
             file_size = os.path.getsize(file_path)
             with open(file_path, 'rb') as f:
-                head = f.read(chunk_size)
-                if marker in head:
-                    result = True
-                elif file_size > chunk_size:
-                    f.seek(-chunk_size, 2)
-                    tail = f.read(chunk_size)
-                    if marker in tail:
-                        result = True
+                head = f.read(head_size)
+                scanned = head
+                if file_size > head_size:
+                    f.seek(-min(tail_size, file_size - head_size), 2)
+                    tail = f.read(tail_size)
+                    scanned = head + b'\x00' + tail
         except (OSError, IOError):
-            pass
+            cache[file_path] = (False, None)
+            return (False, None)
 
-        cache[file_path] = result
-        context['bmd_mov_cache'] = cache
-        return result
+        if marker in scanned:
+            is_blackmagic = True
+
+        # .braw is definitively Blackmagic from the extension alone, so still
+        # scan for the model even when the 'blackmagic-design' marker isn't
+        # present (BRAW metadata uses 'mdtacamera_type' atoms, not the marker)
+        if Path(file_path).suffix.lower() == '.braw':
+            is_blackmagic = True
+
+        if is_blackmagic:
+            for keyword, label in self.MODEL_MAP.items():
+                if keyword.encode('ascii', errors='ignore') in scanned:
+                    model = label
+                    break
+
+        cache[file_path] = (is_blackmagic, model)
+        return (is_blackmagic, model)
 
     def add_resolve_evidence(self, camera_str: str, cam_type: str, result: CameraDetectionResult) -> bool:
         if cam_type != "Blackmagic":

@@ -289,8 +289,75 @@ def _find_card_folder(file_path: str, cam_type: str) -> str:
             return str(fp.parent.parent)
         return str(fp.parent)
 
-    # RED, Blackmagic, etc.
+    if cam_type == "RED":
+        # RED layout: {Card}.RDM/{Clip}.RDC/{Clip}_NNN.R3D
+        # The .RDM folder is the card (mag); .RDC is one clip; .R3D files are
+        # 4 GB segments of one clip. Prefer the .RDM ancestor as the card folder
+        # so all clips in the same mag group together. If the offload was
+        # stripped of its .RDM wrapper, fall back to the .RDC's parent.
+        rdc_parent = None
+        for parent in fp.parents:
+            if parent.suffix.upper() == ".RDM":
+                return str(parent)
+            if parent.suffix.upper() == ".RDC" and rdc_parent is None:
+                rdc_parent = str(parent.parent)
+        return rdc_parent or str(fp.parent)
+
+    # Blackmagic, etc.
     return str(fp.parent)
+
+
+_RED_SEGMENT_PATTERN = re.compile(r'^(.+)_(\d{3})\.r3d$', re.IGNORECASE)
+
+
+def _collapse_red_segments(classified_files: List[Tuple[str, "CameraDetectionResult"]]
+                           ) -> List[Tuple[str, "CameraDetectionResult"]]:
+    """
+    Collapse RED multi-segment .R3D files into one entry per logical clip.
+
+    RED splits a single shot into ~4 GB segments named {Clip}_001.R3D,
+    {Clip}_002.R3D, ... All segments live in one .RDC folder and represent
+    one clip. Resolve auto-spans them on import when handed the first segment,
+    so we keep only that segment and drop the rest from the scan.
+
+    Grouping strategy:
+      1. If parent folder is *.RDC, group by the .RDC path (canonical layout)
+      2. Otherwise, group by {parent}/{filename-stem-without-_NNN} so loose
+         offloads (no .RDC wrapper) still collapse correctly
+      3. Files that don't match the segment pattern at all pass through unchanged
+    """
+    groups: Dict[str, List[Tuple[str, "CameraDetectionResult"]]] = defaultdict(list)
+    passthrough: List[Tuple[str, "CameraDetectionResult"]] = []
+
+    for file_path, detection in classified_files:
+        if detection.camera_type != "RED":
+            passthrough.append((file_path, detection))
+            continue
+        fp = Path(file_path)
+        if fp.parent.suffix.upper() == ".RDC":
+            key = str(fp.parent)
+        else:
+            m = _RED_SEGMENT_PATTERN.match(fp.name)
+            if m:
+                key = f"{fp.parent}/{m.group(1)}"
+            else:
+                # Standalone .R3D with no segment suffix — treat as its own clip
+                passthrough.append((file_path, detection))
+                continue
+        groups[key].append((file_path, detection))
+
+    collapsed = list(passthrough)
+    dropped = 0
+    for key, segments in groups.items():
+        # Sort by filename so _001 wins; that's the segment Resolve expects
+        segments.sort(key=lambda s: Path(s[0]).name)
+        collapsed.append(segments[0])
+        dropped += len(segments) - 1
+
+    if dropped:
+        log.info(f"Collapsed {dropped} RED segment file(s) into their parent clips")
+
+    return collapsed
 
 
 def scan_input_folder(input_path: str) -> List[CardInfo]:
@@ -346,6 +413,10 @@ def scan_input_folder(input_path: str) -> List[CardInfo]:
         log.info(f"No recognized camera media found in {input_path}")
         return []
 
+    # Collapse RED .R3D segments — multiple _NNN.R3D files per .RDC clip
+    # become a single MediaClip (Resolve auto-spans them on import)
+    classified_files = _collapse_red_segments(classified_files)
+
     log.info(f"Found {len(classified_files)} media file(s), classifying...")
 
     # Step 2: Build clips with card IDs and camera types from detection
@@ -358,6 +429,16 @@ def scan_input_folder(input_path: str) -> List[CardInfo]:
         # Use the detection result's camera_label as the type for grouping
         # This already incorporates sidecar model refinement from the detector
         cam_type = detection.camera_label
+
+        # For RED, the on-disk file is the first segment ({Clip}_001.R3D)
+        # but Resolve auto-spans all segments and treats them as ONE clip
+        # named after the .RDC folder. Display the clip name (without the
+        # _NNN segment suffix) so the UI and proxy-stem matching see the
+        # same name Resolve will use when rendering.
+        if detection.camera_type == "RED" and fp.suffix.lower() == ".r3d":
+            seg_match = _RED_SEGMENT_PATTERN.match(filename)
+            if seg_match:
+                filename = f"{seg_match.group(1)}{fp.suffix}"
 
         # Extract card ID from filename
         card_id = extract_card_id_from_filename(filename)
