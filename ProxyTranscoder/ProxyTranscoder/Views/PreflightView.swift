@@ -61,6 +61,11 @@ struct PreflightView: View {
                     SkippedCardsCard(cards: skipped)
                 }
 
+                let reviewCards = pf.cards.filter { $0.needsReviewFlag }
+                if !reviewCards.isEmpty {
+                    NeedsReviewNoteCard(cards: reviewCards)
+                }
+
                 OutputCard(outputPath: pf.outputPath)
             }
             .padding(Spacing.xl)
@@ -235,6 +240,47 @@ private struct SkippedCardsCard: View {
                     .padding(.vertical, Spacing.xs)
                     if index < cards.count - 1 {
                         Divider()
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Needs-Review Note (non-blocking for render)
+
+/// Rendering proxies in place is safe regardless of camera model, so render is
+/// NOT gated on needs_review. This card is an informational heads-up that some
+/// cards are uncertain — the user can fix model routing via Reorganize. (Phase 5)
+private struct NeedsReviewNoteCard: View {
+    let cards: [CardInfo]
+
+    var body: some View {
+        SectionCard(
+            title: "Uncertain Cameras",
+            symbol: "questionmark.circle",
+            tone: .orange,
+            trailing: "\(cards.count)"
+        ) {
+            VStack(alignment: .leading, spacing: Spacing.sm) {
+                Text("Proxies will still render correctly. To route proxies into the right model folder, assign a camera in Reorganize before rendering.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                ForEach(cards) { card in
+                    HStack(spacing: Spacing.sm) {
+                        Image(systemName: "questionmark.circle.fill")
+                            .foregroundStyle(.orange)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(card.cardId)
+                                .font(.body)
+                            Text(humanReason(card.reviewReason ?? ""))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+                        Spacer()
+                        Chip(text: "\(card.clipCount) clips", tone: .neutral, monospacedDigits: true)
                     }
                 }
             }

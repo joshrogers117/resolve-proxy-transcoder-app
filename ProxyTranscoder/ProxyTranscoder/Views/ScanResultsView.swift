@@ -39,6 +39,18 @@ struct ScanResultsView: View {
             if selectedCardId == nil {
                 selectedCardId = appState.cards.first?.id
             }
+            // The job name changed at execute time and the rebuilt plan still
+            // needs review — re-present the reorganize sheet for resolution.
+            if appState.reorgNeedsReplan {
+                appState.reorgNeedsReplan = false
+                showReorganize = true
+            }
+        }
+        .onChange(of: appState.reorgNeedsReplan) { _, needsReplan in
+            if needsReplan {
+                appState.reorgNeedsReplan = false
+                showReorganize = true
+            }
         }
     }
 
@@ -78,6 +90,14 @@ struct ScanResultsView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
+            if appState.needsReviewCardCount > 0 {
+                Chip(
+                    text: "\(appState.needsReviewCardCount) need review",
+                    symbol: "questionmark.circle.fill",
+                    tone: .warning
+                )
+                .help("Some cards couldn't be identified. Assign a camera in Reorganize before moving footage.")
+            }
         }
         .padding(.horizontal, Spacing.md)
         .padding(.vertical, Spacing.sm)

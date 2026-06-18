@@ -143,5 +143,110 @@ class DetectionCharacterizationTests(unittest.TestCase):
         self.assertIsNone(res)
 
 
+# ===========================================================================
+# Phase 5C — long-tail model-resolution regressions (detector-level)
+# ===========================================================================
+
+class Phase5CModelResolutionTests(unittest.TestCase):
+    """Lock in the Phase 5C detector model-resolution fixes so they can't
+    silently regress (findings #26 #27 #51 #52 #61)."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="ptx_5c_")
+        self.ctx = {}
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def _classify(self, path):
+        res = classify_media_file(path, self.ctx)
+        self.assertIsNotNone(res, f"expected a detection result for {path}")
+        return res
+
+    # --- #26: RED Komodo-X serial vs Komodo 6K ---
+
+    def test_red_komodox_serial_resolves_komodo_x(self):
+        # KXBK serial → Komodo-X, even though the header keyword is "KOMODO 6K".
+        card = fx.make_red_komodox_card(self.root, reel="A001")
+        res = self._classify(_first_media(card, {".r3d"}))
+        self.assertEqual(res.camera_type, "RED")
+        self.assertEqual(res.camera_label, "Komodo-X")
+
+    def test_red_kmdbk_serial_resolves_komodo_6k(self):
+        # A normal KMDBK serial → Komodo 6K (the non-X body).
+        card = fx.make_red_card(self.root, reel="A002",
+                                model_text=b"KOMODO 6K", serial=b"KMDBK022540")
+        res = self._classify(_first_media(card, {".r3d"}))
+        self.assertEqual(res.camera_type, "RED")
+        self.assertEqual(res.camera_label, "Komodo 6K")
+
+    # --- #27: Canon "EOS R5 C" spelling variants → R5C (not R5) ---
+
+    def test_canon_r5c_double_space_header(self):
+        card = fx.make_canon_mxf_header_card(self.root, header_model="EOS R5  C")
+        res = self._classify(_first_media(card, {".mxf"}))
+        self.assertEqual(res.camera_type, "Canon_MXF")
+        self.assertEqual(res.camera_label, "R5C",
+                         "double-space 'EOS R5  C' must resolve to R5C, not R5")
+
+    def test_canon_r5c_hyphen_header(self):
+        card = fx.make_canon_mxf_header_card(self.root, header_model="EOS R5-C")
+        res = self._classify(_first_media(card, {".mxf"}))
+        self.assertEqual(res.camera_type, "Canon_MXF")
+        self.assertEqual(res.camera_label, "R5C",
+                         "hyphen 'EOS R5-C' must resolve to R5C, not R5")
+
+    def test_canon_plain_r5_header_stays_r5(self):
+        # The fix must NOT over-collapse a genuine R5 onto R5C.
+        card = fx.make_canon_mxf_header_card(self.root, header_model="EOS R5")
+        res = self._classify(_first_media(card, {".mxf"}))
+        self.assertEqual(res.camera_type, "Canon_MXF")
+        self.assertEqual(res.camera_label, "R5")
+
+    # --- #51: BRAW model name stored as UTF-16 ---
+
+    def test_braw_utf16_model_is_resolved(self):
+        card = fx.make_braw_card_utf16_model(self.root, model="URSA Cine 12K LF")
+        res = self._classify(_first_media(card, {".braw"}))
+        self.assertEqual(res.camera_type, "Blackmagic")
+        self.assertEqual(res.camera_label, "URSA Cine 12K LF",
+                         "UTF-16 BRAW model name was not decoded (was generic "
+                         "Blackmagic) — finding #51")
+
+    # --- #52: blackmagic-design marker straddling the 128 KB head/tail seam ---
+
+    def test_blackmagic_mov_marker_straddling_seam_is_detected(self):
+        card = fx.make_blackmagic_mov_seam_card(self.root, model=b"URSA Mini Pro")
+        res = self._classify(_first_media(card, {".mov"}))
+        self.assertEqual(res.camera_type, "Blackmagic",
+                         "a blackmagic-design marker split across the 128 KB "
+                         "head/tail seam was missed — finding #52")
+
+    def test_blackmagic_mov_marker_straddling_seam_resolves_model(self):
+        # The model keyword (just past the marker, in the tail) resolves too.
+        card = fx.make_blackmagic_mov_seam_card(self.root, model=b"URSA Mini Pro")
+        res = self._classify(_first_media(card, {".mov"}))
+        self.assertEqual(res.camera_type, "Blackmagic")
+        self.assertEqual(res.camera_label, "URSA Mini Pro")
+
+    # --- #61: RED DSMC3 platform tag must not shadow a concrete model ---
+
+    def test_red_dsmc3_with_concrete_model_resolves_concrete(self):
+        # DSMC3 (shared body platform tag) + KOMODO → concrete model, not DSMC3.
+        card = fx.make_red_dsmc3_card(self.root, reel="A001", concrete=b"KOMODO")
+        res = self._classify(_first_media(card, {".r3d"}))
+        self.assertEqual(res.camera_type, "RED")
+        self.assertEqual(res.camera_label, "Komodo 6K",
+                         "DSMC3 platform tag shadowed the concrete model "
+                         "(finding #61)")
+
+    def test_red_dsmc3_with_raven_resolves_raven(self):
+        card = fx.make_red_dsmc3_card(self.root, reel="A002", concrete=b"RAVEN")
+        res = self._classify(_first_media(card, {".r3d"}))
+        self.assertEqual(res.camera_type, "RED")
+        self.assertEqual(res.camera_label, "Raven")
+        self.assertNotEqual(res.camera_label, "DSMC3")
+
+
 if __name__ == "__main__":
     unittest.main()

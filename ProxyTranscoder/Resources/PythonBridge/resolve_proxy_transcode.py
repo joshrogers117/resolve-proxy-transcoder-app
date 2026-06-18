@@ -250,6 +250,11 @@ class CardInfo:
     review_reason: str = ""
     suggested_label: str = ""
     candidates: List[Tuple[str, str]] = field(default_factory=list)
+    # User-assignment override (Phase 5). Set True when the user explicitly
+    # confirmed routing a card that was blocked for a NON-identity safety reason
+    # (e.g. unclassified-media). Lets the planner honor an explicit override of
+    # a content-hazard block while still defaulting to fail-safe.
+    assignment_confirmed: bool = False
 
     @property
     def clip_count(self) -> int:
@@ -597,8 +602,15 @@ def scan_input_folder(input_path: str) -> List[CardInfo]:
                     card_id = canon_match.group(1).upper().replace('_', '')
                     break
         if card_id is None:
-            # Last resort: use the immediate parent folder name
-            card_id = fp.parent.name.upper()[:4]
+            # Last resort: derive the card_id from the immediate parent folder
+            # name. Do NOT truncate to 4 chars (finding #76) — distinct parents
+            # like "CARD_ALPHA" / "CARD_BETA" both collapse to "CARD" under a
+            # [:4] cut, conflating two separate cards in the collision logic and
+            # timeline naming. Keep the full alphanumeric folder name (uppercased,
+            # separators stripped) so distinct parents stay distinct; bound the
+            # length only to guard against pathological names.
+            cleaned = re.sub(r'[^A-Za-z0-9]+', '', fp.parent.name).upper()
+            card_id = (cleaned or fp.parent.name.upper())[:32]
 
         # Determine the "card folder" for output routing
         card_folder = _find_card_folder(file_path, detection.camera_type)
@@ -747,6 +759,121 @@ def _evaluate_card_review(card: CardInfo) -> None:
     else:
         card.needs_review = False
         card.review_reason = ""
+
+
+# ============================================================================
+# USER CAMERA ASSIGNMENTS (Phase 5 — finding #51, consumes Phase 0.3 review gate)
+# ============================================================================
+#
+# When the engine refuses to auto-route a card (needs_review) or blocks a card
+# for an identity collision, the UI lets the user pick a camera/model for that
+# card so it can be safely moved. Those choices arrive as "assignments": a list
+# (or map) keyed by the card's SOURCE FOLDER PATH — the same value surfaced in
+# needs_review/blocked items as "source". The source path is used as the key
+# (NOT card_id) because card_id can collide across separate offloads, whereas
+# the on-disk card folder is unique.
+#
+# Assignment shape (per card), both list-of-dicts and dict-keyed-by-source
+# accepted:
+#   {"source": "/abs/path/to/CardFolder",  # stable key (== card.card_folder)
+#    "camera_label": "C400",               # user-chosen model/label (untrusted)
+#    "confirm": false}                     # confirm a blocked/collision card
+#
+# Behavior for an assigned card (apply_card_assignments):
+#   - camera_label/camera_type ← sanitize_label(user_label, fallback=ecosystem).
+#     The raw UI string is NEVER trusted as a path; it always goes through
+#     sanitize_label (findings #6 #7 #16 #60).
+#   - needs_review is cleared for that card (the user has resolved the
+#     uncertainty) UNLESS the card's review reason is a NON-identity safety
+#     block (e.g. unclassified-media) and the user did not pass confirm=True.
+#   - The card is re-evaluated only for the gates an assignment cannot resolve;
+#     a confident user label clears the generic/low-confidence/mixed gates.
+#
+# Idempotent: applying the same assignments twice yields the same result.
+# Collision re-checks (offload-identity, duplicate-destination) are re-run by
+# build_reorganize_plan AFTER assignments are applied, so an assignment that
+# creates a NEW collision still ends up blocked and surfaced.
+
+
+def _normalize_assignments(assignments) -> Dict[str, dict]:
+    """Normalize the assignments param into {source_path: assignment_dict}.
+
+    Accepts either:
+      - a list of dicts, each carrying its own "source" key, or
+      - a dict already keyed by source path → assignment dict.
+
+    Source paths are normalized with os.path.normpath so a trailing slash or
+    "./" cannot cause a key miss against card.card_folder. Returns {} for any
+    falsy / malformed input (assignments are always optional).
+    """
+    out: Dict[str, dict] = {}
+    if not assignments:
+        return out
+    if isinstance(assignments, dict):
+        items = []
+        for src, val in assignments.items():
+            if isinstance(val, dict):
+                entry = dict(val)
+                entry.setdefault("source", src)
+            else:
+                # Bare value → treat as the camera label.
+                entry = {"source": src, "camera_label": val}
+            items.append(entry)
+    else:
+        items = [a for a in assignments if isinstance(a, dict)]
+
+    for a in items:
+        src = a.get("source") or a.get("card_folder") or a.get("path")
+        if not src:
+            continue
+        out[os.path.normpath(str(src))] = a
+    return out
+
+
+def apply_card_assignments(cards: List[CardInfo], assignments) -> None:
+    """Apply user camera assignments to scanned cards, in place and idempotently.
+
+    For each card whose source folder matches an assignment:
+      - sanitize the user label and adopt it as the card's camera_label /
+        camera_type (so it routes to Videos/{sanitized}/...); the raw string is
+        NEVER used directly as a path component (findings #6 #7 #16 #60).
+      - clear needs_review, since the user has explicitly resolved which camera
+        this card is. The card may still be BLOCKED later by build_reorganize_plan
+        if applying the assignment created (or left) a destination/identity
+        collision — that re-check runs after this.
+
+    A card that is blocked for a NON-identity safety reason (unclassified-media /
+    contains-video, surfaced as a blocked item, not a needs_review item) is NOT
+    routed by an assignment alone — those are file-content hazards a label cannot
+    fix. They only proceed when the assignment carries confirm=True (explicit
+    user override). We mark such confirmed cards via `assignment_confirmed` so
+    the planner's safety nets know the user accepted the risk.
+    """
+    norm = _normalize_assignments(assignments)
+    if not norm:
+        return
+
+    for card in cards:
+        key = os.path.normpath(str(card.card_folder))
+        a = norm.get(key)
+        if not a:
+            continue
+
+        raw_label = a.get("camera_label") or a.get("label") or a.get("camera_type")
+        if raw_label:
+            fallback = sanitize_label(card.camera_type, "Unknown")
+            clean = sanitize_label(raw_label, fallback=fallback)
+            card.camera_label = clean
+            card.camera_type = clean
+
+        # The user has chosen this card's camera — clear the review gate so the
+        # planner emits an executable move. Idempotent.
+        card.needs_review = False
+        card.review_reason = ""
+        card.suggested_label = card.camera_label or card.camera_type
+        # Record explicit confirmation of a content-hazard block (so the
+        # unclassified-media / collision nets can honor an override).
+        card.assignment_confirmed = bool(a.get("confirm", False))
 
 
 # A proxy file smaller than this is treated as not-a-real-proxy (zero-byte
@@ -1290,11 +1417,28 @@ def detect_job_name(input_path: str) -> str:
     return cleaned_top or top_name
 
 
-def _count_files_in_tree(path: str) -> int:
-    """Count all files recursively in a directory."""
+def _count_files_in_tree(path: str, cache: Optional[dict] = None) -> int:
+    """Count all files recursively in a directory.
+
+    Accepts an optional per-plan ``cache`` dict (finding #71) so a folder whose
+    file count is needed more than once during a single build_reorganize_plan
+    (e.g. a card subtree that is also reached by the audio/photo finders) is
+    walked only once. Keyed on the resolved path; results are identical to an
+    uncached count. The cache is plan-scoped (created fresh per build) so it
+    never goes stale across reorganize runs that move files between builds.
+    """
+    if cache is not None:
+        try:
+            key = os.path.realpath(path)
+        except OSError:
+            key = path
+        if key in cache:
+            return cache[key]
     count = 0
     for _, _, files in os.walk(path):
         count += len(files)
+    if cache is not None:
+        cache[key] = count
     return count
 
 
@@ -1562,6 +1706,7 @@ def _find_audio_folders(
     input_path: str,
     exclude_paths: Optional[List[str]] = None,
     blocked_out: Optional[List[dict]] = None,
+    count_cache: Optional[dict] = None,
 ) -> List[dict]:
     """
     Scan for audio folders containing WAV/BWF files.
@@ -1721,7 +1866,7 @@ def _find_audio_folders(
             "recorder_model": recorder,
             "reel": reel,
             "date": date,
-            "file_count": _count_files_in_tree(str(card_root)),
+            "file_count": _count_files_in_tree(str(card_root), count_cache),
             "is_mp3_card": False,
         })
 
@@ -1763,6 +1908,7 @@ def _find_photo_folders(
     input_path: str,
     exclude_paths: List[str] = None,
     blocked_out: Optional[List[dict]] = None,
+    count_cache: Optional[dict] = None,
 ) -> List[dict]:
     """
     Find folders containing photos under the input path.
@@ -1896,7 +2042,7 @@ def _find_photo_folders(
                 break
 
         date = _extract_date_from_ancestors(card_root)
-        file_count = _count_files_in_tree(str(card_root))
+        file_count = _count_files_in_tree(str(card_root), count_cache)
 
         results.append({
             "path": str(card_root),
@@ -2004,14 +2150,22 @@ def _get_clean_card_name(
 
     # Folder is named after the camera model (DIT convention): use card_id
     # as the reel identifier so the destination isn't {Model}/{Model}/.
-    # Matches exact ("C300Mk3" == "C300Mk3"), prefix either direction
-    # ("R5" ↔ "R5C", "C500Mk2" ↔ "C500Mk2_Backup").
+    #
+    # Collapse ONLY when the folder is EXACTLY the model, or the model followed
+    # by a DIT-suffix SEPARATOR ("C500Mk2_Backup" → C500Mk2 + "_"). Finding #65:
+    # a bare startswith() with min-length-2 over-collapsed short labels —
+    # "A7C001_..." (a clip-named folder) startswith "A7", and the reverse
+    # cl.startswith(fn) direction let a 2-char folder "A7" swallow label "A7S3".
+    # Distinct day/roll folders for one body ("FX9_Day1", "R5_Selects") must NOT
+    # all be rewritten onto one card_id. The separator boundary keeps genuine
+    # "{Model}{sep}{DIT-suffix}" folders collapsing while leaving "A7C001..."
+    # (model immediately followed by a clip token, no separator) intact.
     if camera_label and len(folder_name) >= 2 and len(camera_label) >= 2:
         fn_upper = folder_name.upper()
         cl_upper = camera_label.upper()
-        if (fn_upper == cl_upper
-                or fn_upper.startswith(cl_upper)
-                or cl_upper.startswith(fn_upper)):
+        if fn_upper == cl_upper or re.match(
+            re.escape(cl_upper) + r'[-_ ]', fn_upper
+        ):
             return card_id
 
     # Check for DIT naming pattern: {Letter}_{Model} or {Letter}_CAM_{Model}
@@ -2153,11 +2307,26 @@ def build_reorganize_plan(
     input_path: str,
     cards: List[CardInfo],
     job_name: Optional[str] = None,
+    assignments=None,
 ) -> ReorgPlan:
     """
     Build a reorganization plan from scan results.
     Does NOT move anything — just computes source → destination mappings.
+
+    `assignments` (Phase 5): optional user camera assignments keyed by card
+    source folder path (see apply_card_assignments). Applied to the cards
+    BEFORE any routing or collision check, so an assigned card becomes a normal
+    executable move — and any NEW collision an assignment introduces is still
+    caught by the offload-identity / duplicate-destination nets below
+    (idempotent, fail-safe).
     """
+    # Apply user camera assignments first. This clears needs_review on assigned
+    # cards and sanitizes their labels, so the gates/collisions below see the
+    # post-assignment state (an assignment can both RESOLVE one card's review
+    # and CREATE a fresh duplicate-destination collision — both handled below).
+    if assignments:
+        apply_card_assignments(cards, assignments)
+
     input_dir = Path(input_path).resolve()
 
     if not job_name:
@@ -2177,6 +2346,11 @@ def build_reorganize_plan(
         root_path=str(root),
         scan_path=str(input_dir),
     )
+
+    # Plan-scoped file-count memo (finding #71): a folder reached by both a card
+    # move and the audio/photo finders is walked once, not repeatedly. Fresh per
+    # build so it never goes stale across reorganize runs.
+    count_cache: Dict[str, int] = {}
 
     # Offload-identity collisions (findings #23 #36 #70): cards that share the
     # same (camera_type, card_id) from different folders are separate offloads
@@ -2208,7 +2382,15 @@ def build_reorganize_plan(
         # SAFETY GATE (findings #23 #36 #70): multiple offloads of the same
         # card identity → block both for disambiguation. Never silently move
         # two distinct offloads of one reel.
-        if _identity_groups.get((card.camera_type, card.card_id), 0) > 1:
+        #
+        # An explicit user assignment with confirm=True overrides this block:
+        # the user has acknowledged the two offloads and accepted routing them.
+        # They still get distinct on-disk destinations via _get_clean_card_name,
+        # and any TRUE destination collision is still caught by the
+        # duplicate-destination net below — so confirming identity here cannot
+        # silently merge two folders onto one path.
+        if (_identity_groups.get((card.camera_type, card.card_id), 0) > 1
+                and not getattr(card, "assignment_confirmed", False)):
             plan.blocked.append({
                 "source": str(card_path),
                 "destination": "",
@@ -2298,7 +2480,34 @@ def build_reorganize_plan(
 
         camera_dir = root / date / "Videos" / camera_model
         dest = camera_dir / folder_name
-        file_count = _count_files_in_tree(str(card_path))
+
+        # SAFETY GATE (finding #67): never plan a move whose destination is
+        # nested inside the source (or vice versa). This happens when the scanned
+        # input IS a single flat card folder and anti-nesting sets root ==
+        # input_dir == card_path, making dest = card_path/date/Videos/... — an
+        # os.rename of a folder into its own subtree fails with EINVAL mid-run
+        # and pollutes the card with empty scaffold dirs. Block it for the user.
+        if _is_self_nested_move(card_path, dest):
+            plan.blocked.append({
+                "source": str(card_path),
+                "destination": str(dest),
+                "media_type": "video",
+                "camera_model": camera_model,
+                "reel": reel,
+                "date": date,
+                "reason": "self-nested move (destination is inside the source "
+                          "folder — scan target appears to be a single card; "
+                          "choose a parent folder as the input instead)",
+            })
+            plan.warnings.append(
+                f"BLOCKED self-nested move: card '{card.card_id}' "
+                f"({card.camera_type}) would be moved into its own subtree "
+                f"('{dest}'). Point the app at the card's PARENT folder to "
+                f"reorganize it."
+            )
+            continue
+
+        file_count = _count_files_in_tree(str(card_path), count_cache)
 
         plan.moves.append(ReorgMove(
             source=str(card_path),
@@ -2325,7 +2534,7 @@ def build_reorganize_plan(
                 camera_model=camera_model,
                 reel=reel,
                 date=date,
-                file_count=_count_files_in_tree(str(reports_folder)),
+                file_count=_count_files_in_tree(str(reports_folder), count_cache),
             ))
 
     # --- Unclassified-media safety net (finding #15) ---
@@ -2333,10 +2542,22 @@ def build_reorganize_plan(
     # kept out of the audio & photo walk-ups (so a stray companion file can't
     # drag the unrecognized video into Audio/ or Photos/) and surfaced as
     # blocked. They are added to the exclude set below alongside the video cards.
+    #
+    # A confirmed assignment (confirm=True) on such a folder is an explicit user
+    # override of this content-hazard block: those folders are dropped from the
+    # net so they are no longer surfaced as blocked. (Routing them as movable
+    # media would require an actual detected card; the override here simply stops
+    # re-flagging a folder the user has explicitly acknowledged.)
+    _confirmed_sources = {
+        os.path.normpath(str(c.card_folder))
+        for c in cards if getattr(c, "assignment_confirmed", False)
+    }
     video_card_paths = [str(Path(c.card_folder)) for c in cards]
-    unclassified = _find_unclassified_media_folders(
-        input_path, video_card_paths
-    )
+    unclassified = [
+        (uf, reason)
+        for uf, reason in _find_unclassified_media_folders(input_path, video_card_paths)
+        if os.path.normpath(uf) not in _confirmed_sources
+    ]
     for uf, reason in unclassified:
         plan.blocked.append({
             "source": uf,
@@ -2359,7 +2580,8 @@ def build_reorganize_plan(
     # (findings #11 #15) — those are appended to plan.blocked, never moved.
     audio_blocked: List[dict] = []
     audio_folders = _find_audio_folders(
-        input_path, exclude_paths=walkup_exclude, blocked_out=audio_blocked
+        input_path, exclude_paths=walkup_exclude, blocked_out=audio_blocked,
+        count_cache=count_cache,
     )
     for ab in audio_blocked:
         plan.blocked.append(ab)
@@ -2479,7 +2701,7 @@ def build_reorganize_plan(
                 camera_model=recorder_model,
                 reel=af["reel"],
                 date=date,
-                file_count=_count_files_in_tree(str(reports_folder)),
+                file_count=_count_files_in_tree(str(reports_folder), count_cache),
             ))
 
     # --- Photo folders ---
@@ -2487,7 +2709,8 @@ def build_reorganize_plan(
     # (findings #12 #14 #15) — appended to plan.blocked, never moved.
     photo_blocked: List[dict] = []
     photo_folders = _find_photo_folders(
-        input_path, exclude_paths=walkup_exclude, blocked_out=photo_blocked
+        input_path, exclude_paths=walkup_exclude, blocked_out=photo_blocked,
+        count_cache=count_cache,
     )
     for pb in photo_blocked:
         plan.blocked.append(pb)
@@ -2595,6 +2818,27 @@ def build_reorganize_plan(
     return plan
 
 
+def _is_self_nested_move(source, destination) -> bool:
+    """True if a move would relocate ``source`` into its own subtree (or place
+    the destination at/over the source) — finding #67.
+
+    os.rename of a directory into a path nested under itself fails with EINVAL
+    after the destination scaffold has already been created, leaving a broken
+    partial reorg. Detect it from the path strings alone (no disk access) so the
+    plan can refuse the move up front. Compares resolved paths so symlinks /
+    '..' / trailing-slash variants don't slip past.
+    """
+    try:
+        src = Path(source).resolve()
+        dst = Path(destination).resolve()
+    except OSError:
+        return False
+    if src == dst:
+        return True
+    # dest inside source, or source inside dest — either way os.rename breaks.
+    return dst.is_relative_to(src) or src.is_relative_to(dst)
+
+
 def _verify_same_filesystem(source: str, destination: str) -> bool:
     """Check that source and destination are on the same filesystem."""
     # Create the destination parent if needed to check the filesystem
@@ -2602,30 +2846,6 @@ def _verify_same_filesystem(source: str, destination: str) -> bool:
     while not dest_check.exists():
         dest_check = dest_check.parent
     return os.stat(source).st_dev == os.stat(str(dest_check)).st_dev
-
-
-def _remove_empty_dirs(root_dir: str, ignore_files: set = frozenset()):
-    """Walk bottom-up and remove directories that contain only ignorable files.
-    Removes the root_dir itself if it ends up empty."""
-    for dirpath, dirnames, filenames in os.walk(root_dir, topdown=False):
-        significant = [f for f in filenames if f not in ignore_files]
-        # Check actual children on disk — dirnames from os.walk may be stale
-        # after we've already removed child dirs in earlier iterations
-        try:
-            actual_children = [
-                d for d in os.listdir(dirpath)
-                if d not in ignore_files and os.path.isdir(os.path.join(dirpath, d))
-            ]
-        except OSError:
-            continue
-        if significant or actual_children:
-            continue
-        try:
-            for f in filenames:
-                os.remove(os.path.join(dirpath, f))
-            os.rmdir(dirpath)
-        except OSError:
-            pass
 
 
 def _write_log_durable(log_path: str, log_data: dict) -> None:
@@ -2668,9 +2888,10 @@ def execute_reorganize(
     """
     Execute a reorganization plan with a crash-safe transactional log.
 
-    Durability/recovery contract (findings #21 #22 #40 #44 #45 #66 #73 #75):
+    Durability/recovery contract (findings #21 #22 #40 #44 #45 #66 #72 #73 #75):
     1. Validate all moves; abort BEFORE any move if validation fails.
-    2. Create the destination parent structure.
+    2. Create each move's destination parent JUST BEFORE its rename (finding #72)
+       — not all up-front — so a failed/cancelled move leaves no orphan dirs.
     3. Write the FULL planned move list (status="in_progress", every move
        "pending") and fsync it BEFORE the first os.rename.
     4. After EACH os.rename: mark that move "done" (or "failed"+error), rewrite
@@ -2691,6 +2912,15 @@ def execute_reorganize(
         if not os.path.isdir(move.source):
             errors.append(f"Source not found: {move.source}")
             continue
+        # Defensive net for finding #67: build_reorganize_plan already blocks
+        # self-nested moves, but never os.rename a folder into its own subtree
+        # even if a plan reaches here some other way (it fails EINVAL mid-run).
+        if _is_self_nested_move(move.source, move.destination):
+            errors.append(
+                f"Self-nested move refused (destination inside source): "
+                f"{move.source} → {move.destination}"
+            )
+            continue
         if os.path.exists(move.destination):
             errors.append(f"Destination already exists: {move.destination}")
             continue
@@ -2710,9 +2940,12 @@ def execute_reorganize(
             "cancelled": False,
         }
 
-    # --- Create destination parent structure ---
-    for move in plan.moves:
-        os.makedirs(os.path.dirname(move.destination), exist_ok=True)
+    # NOTE (finding #72): destination parent directories are NOT all created
+    # up-front. Doing so left empty scaffold dirs for moves that later failed or
+    # were cancelled, which the anti-nesting cleanup then had to tear down. Each
+    # move now creates only its OWN parent chain immediately before its rename
+    # (see the move loop), so a never-attempted/failed move leaves no orphaned
+    # destination dirs.
 
     # --- Build the durable log skeleton (all moves pending) ---
     log_path = os.path.join(plan.root_path, "_reorganize_log.json")
@@ -2787,6 +3020,9 @@ def execute_reorganize(
             log.error(f"Failed to mark move {i} as moving: {e}")
 
         try:
+            # Create this move's parent chain just-in-time (finding #72) so a
+            # never-reached or failing move never leaves an orphaned empty dest.
+            os.makedirs(os.path.dirname(move.destination), exist_ok=True)
             # TOCTOU guard: re-check the destination right before the rename.
             if os.path.exists(move.destination):
                 raise OSError(f"Destination appeared before move: {move.destination}")
@@ -3153,10 +3389,37 @@ def estimate_proxy_size(clips: List[MediaClip], bitrate_kbps: int) -> float:
 
 
 def run_preflight_checks(cards: List[CardInfo], output_path: str,
-                          source_path: str, bitrate: int) -> PreflightResult:
-    """Run pre-flight validation before rendering."""
-    log.info("preflight: output_path=%r source_path=%r", output_path, source_path)
+                          source_path: str, bitrate: int,
+                          output_mode: str = "sibling",
+                          output_base: str = "") -> PreflightResult:
+    """Run pre-flight validation before rendering.
+
+    output_mode/output_base thread the chosen render destination through to
+    proxy-STATUS detection so "complete"/"partial"/"none" is correct for the
+    SAME folder render will write to — not just the scan-time sibling default
+    (finding #49 residual). When output_mode=="custom_root", output_base is the
+    custom destination root. Defaults to "sibling" (proxies next to source).
+    """
+    log.info("preflight: output_path=%r source_path=%r output_mode=%r output_base=%r",
+             output_path, source_path, output_mode, output_base)
     result = PreflightResult()
+
+    # Re-detect existing proxies for the ACTUAL chosen output_mode/output_base so
+    # proxy status reflects the directory render will use. scan_input_folder ran
+    # detection with the sibling default; in custom_root mode the proxies (if any)
+    # live under output_base, so detect against that here (finding #49 residual).
+    # Reset prior status so cards that were "complete"/"partial" under the sibling
+    # default are re-evaluated for the chosen destination.
+    for card in cards:
+        card.proxy_status = "none"
+        card.proxied_count = 0
+        card.already_proxied = False
+        card.proxy_folder = None
+    _assign_proxy_dirs(cards, output_mode, output_base)
+    _detect_existing_proxies(
+        cards, Path(source_path),
+        output_mode=output_mode, output_base=output_base,
+    )
 
     # Surface any subtrees the scan could not read (finding #47) so the user
     # learns the proxy set may be incomplete before rendering.

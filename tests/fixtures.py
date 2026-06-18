@@ -839,3 +839,106 @@ def write_proxy_file(proxy_dir, stem, size_bytes=9 * 1024, ext=".mov"):
         if size_bytes:
             f.write(b"\x00" * size_bytes)
     return path
+
+
+# ---------------------------------------------------------------------------
+# Phase 5C — long-tail detection regressions
+# ---------------------------------------------------------------------------
+
+def make_canon_mxf_header_card(root, header_model="EOS R5 C", reel="A001",
+                               folder_name=None):
+    """A Canon MXF whose product string is written into the MXF header with a
+    CALLER-CHOSEN spelling (finding #27).
+
+    Lets a test write the exact body bytes ("EOS R5  C" double-space,
+    "EOS R5-C" hyphen, plain "EOS R5") so the model-resolution path
+    (longest-first MODEL_MAP + separator normalization) can be checked. Mirrors
+    make_stripped_canon_mxf_card_with_header's header layout: an MXF run-in,
+    then ``Canon <header_model>`` in the header partition. The clip lives under
+    /CONTENTS/CLIPS001/ so the path-structure marker classifies it Canon_MXF.
+
+    ``header_model`` is used verbatim after a leading "Canon " — pass e.g.
+    "EOS R5  C". Returns the card folder path.
+    """
+    card = _mkdir(os.path.join(root, folder_name or f"Canon{reel}"))
+    contents = _mkdir(os.path.join(card, "CONTENTS"))
+    clips = _mkdir(os.path.join(contents, "CLIPS001"))
+    header = (b"\x06\x0e\x2b\x34" + _FILLER
+              + b"Canon " + header_model.encode("ascii") + b"\x00" + _FILLER)
+    _write_bytes(os.path.join(clips, f"{reel}C001_260203_CANON.MXF"), header)
+    return card
+
+
+def make_blackmagic_mov_seam_card(root, reel="A001C001",
+                                  model=b"URSA Mini Pro", folder_name=None,
+                                  prefix_in_head=10):
+    """A Blackmagic .mov whose b'blackmagic-design' marker STRADDLES the 128 KB
+    head/tail seam (finding #52).
+
+    The detector reads the first 128 KB (head) and, when warranted, an
+    overlapping tail. A marker split across the seam must still be found. This
+    builder places the marker so its first ``prefix_in_head`` bytes land at the
+    very end of the head region and the remainder spills past 128 KB — so the
+    marker is in NEITHER region whole unless the tail overlaps the seam.
+    ``prefix_in_head=10`` puts 'blackmagic' in the head and '-design' past it.
+
+    The model keyword is written just after the marker (in the tail) so model
+    resolution is exercised too. Returns the card folder path.
+    """
+    card = _mkdir(os.path.join(root, folder_name or "BMD_seam"))
+    marker = b"blackmagic-design"
+    head_size = 128 * 1024
+    assert 0 < prefix_in_head < len(marker)
+    data = bytearray(b"\x00\x00\x00\x18ftypqt  ")
+    # Pad so the marker STARTS at (head_size - prefix_in_head): its first
+    # prefix_in_head bytes are the last bytes of the head; the rest spills over.
+    marker_start = head_size - prefix_in_head
+    if marker_start < len(data):
+        raise ValueError("prefix_in_head too large for header")
+    data += b"\x00" * (marker_start - len(data))
+    data += marker
+    data += b" " + model + b"\x00"
+    data += _FILLER
+    _write_bytes(os.path.join(card, f"{reel}.mov"), bytes(data))
+    return card
+
+
+def make_red_dsmc3_card(root, reel="A001", concrete=b"KOMODO",
+                        serial=b"", folder_name=None):
+    """A RED .R3D whose header contains BOTH the shared platform tag "DSMC3"
+    and a CONCRETE model keyword (finding #61).
+
+    DSMC3 is a body PLATFORM tag that both Komodo and V-Raptor report; it must
+    NOT win over a concrete model. This writes ``DSMC3 <concrete>`` into the R3D
+    header (with an optional serial) so the keyword scan must resolve the
+    concrete model, not "DSMC3". Use a concrete keyword LONGER than 5 chars
+    (DSMC3 is 5) — e.g. b"KOMODO" (6) — so longest-first matching is decisive.
+
+    Returns the card (.RDM) folder path.
+    """
+    card = _mkdir(os.path.join(root, folder_name or f"{reel}.RDM"))
+    rdc = _mkdir(os.path.join(card, f"{reel}_C001.RDC"))
+    head = b"RED2 DSMC3 " + concrete + b"\x00" + serial + b"\x00" + _FILLER
+    _write_bytes(os.path.join(rdc, f"{reel}_C001_0101AB_001.R3D"), head)
+    return card
+
+
+def make_fallback_id_card(root, folder_name="CARD_ALPHA",
+                          model=b"URSA Cine 12K LF"):
+    """A camera card whose CLIP filename yields NO standard card-id, forcing the
+    parent-folder-name fallback for card_id (finding #76).
+
+    A ``.braw`` is definitive-by-extension, so it classifies as Blackmagic with
+    NO dependence on a structured path. The clip sits DIRECTLY in ``folder_name``
+    and is named ``capture.braw`` — no ``A001C001`` / RED card-id pattern — so
+    extract_card_id_from_filename() returns None and the engine falls back to the
+    clip's immediate parent folder name. Two siblings like
+    "CARD_ALPHA"/"CARD_BETA" must then yield DISTINCT card_ids
+    (CARDALPHA / CARDBETA), not both truncated to "CARD".
+
+    Returns the card folder path (== the clip's parent).
+    """
+    card = _mkdir(os.path.join(root, folder_name))
+    data = b"\x00\x00\x00\x18ftypbraw" + _FILLER + model + b"\x00" + _FILLER
+    _write_bytes(os.path.join(card, "capture.braw"), data)
+    return card

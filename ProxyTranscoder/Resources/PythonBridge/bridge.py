@@ -68,6 +68,7 @@ try:
     build_reorganize_plan = proxy_mod.build_reorganize_plan
     execute_reorganize = proxy_mod.execute_reorganize
     undo_reorganize = proxy_mod.undo_reorganize
+    apply_card_assignments = proxy_mod.apply_card_assignments
     ReorgPlan = proxy_mod.ReorgPlan
     ReorgMove = proxy_mod.ReorgMove
     log.info("Loaded resolve_proxy_transcode module")
@@ -173,11 +174,25 @@ def _friendly_label(label: Optional[str], fallback: Optional[str] = None) -> str
 
 
 def serialize_card(card):
-    """Convert CardInfo to JSON-safe dict."""
+    """Convert CardInfo to JSON-safe dict.
+
+    UI-facing contract (Phase 5): in addition to the long-standing keys, every
+    card carries `source` — the card's source folder path, the STABLE KEY the UI
+    uses when submitting a camera assignment (it equals card_path / the "source"
+    field in plan.needs_review/blocked items). `candidates` mirrors
+    `review_candidates` under the documented contract name. Existing keys are
+    preserved (added, never renamed) so current Swift decoding is unaffected.
+    """
     label = _friendly_label(card.camera_label, card.camera_type)
+    candidates = [
+        {"camera_type": ct, "camera_label": cl}
+        for ct, cl in (getattr(card, "candidates", []) or [])
+    ]
     return {
         "card_id": card.card_id,
         "card_path": str(card.card_folder),
+        # Stable assignment key (== plan needs_review/blocked "source").
+        "source": str(card.card_folder),
         "camera_type": card.camera_type,
         "camera_label": label,
         "clip_count": len(card.clips),
@@ -197,10 +212,9 @@ def serialize_card(card):
         "suggested_label": _friendly_label(
             getattr(card, "suggested_label", "") or card.camera_label, card.camera_type
         ),
-        "review_candidates": [
-            {"camera_type": ct, "camera_label": cl}
-            for ct, cl in (getattr(card, "candidates", []) or [])
-        ],
+        "review_candidates": candidates,
+        # Documented contract alias for review_candidates (Phase 5).
+        "candidates": candidates,
         "clips": [
             {
                 "filename": c.filename,
@@ -283,6 +297,19 @@ def handle_preflight(params):
 
     _state["output_path"] = output_path
 
+    # Output routing for proxy-STATUS detection (finding #49 residual). When the
+    # user has chosen a custom destination at preflight, proxy status must be
+    # checked against THAT folder, not the sibling default. Swift should send
+    # output_mode ("sibling"|"custom_root") and, for custom_root, output_base
+    # (== the custom destination path). Both optional; defaults preserve the
+    # previous sibling behavior.
+    output_mode = params.get("output_mode", "sibling")
+    output_base = params.get("output_base", "")
+    if output_mode == "custom_root" and not output_base:
+        # Swift currently passes the custom path as output_path; accept it as
+        # the base when output_base wasn't sent explicitly.
+        output_base = output_path
+
     # Connect to Resolve
     setup_resolve_env()
     resolve = connect_to_resolve()
@@ -345,7 +372,10 @@ def handle_preflight(params):
     # Run preflight
     source_path = str(Path(cards[0].card_folder).parent)
     bitrate = 8000  # default for estimation
-    pf = run_preflight_checks(cards, output_path, source_path, bitrate)
+    pf = run_preflight_checks(
+        cards, output_path, source_path, bitrate,
+        output_mode=output_mode, output_base=output_base,
+    )
 
     # Build camera summary — always use the friendly model label so generic
     # ecosystem codes ("Canon_MXF", "Sony", "ARRI") never reach the UI.
@@ -387,6 +417,15 @@ def handle_render(params, req_id):
     output_path = params.get("output_path", _state.get("output_path", ""))
     if not output_path:
         raise ValueError("No output path specified")
+
+    # Apply user camera assignments (Phase 5) so render routes proxies into the
+    # user-chosen Videos/{label}/ folder. Idempotent — safe even if already
+    # applied during reorganize. Sanitization happens inside the engine.
+    assignments = params.get("assignments")
+    if assignments is None:
+        assignments = _state.get("reorg_assignments")
+    if assignments:
+        proxy_mod.apply_card_assignments(cards, assignments)
 
     _cancel_render.clear()
     # _streaming_active is set by the main loop before this thread starts
@@ -488,7 +527,15 @@ def handle_reorganize_plan(params):
         _state["cards_raw"] = cards
 
     job_name = params.get("job_name") or None
-    plan = build_reorganize_plan(path, cards, job_name=job_name)
+    # User camera assignments (Phase 5): keyed by card source folder path. Applied
+    # to the cards before routing so assigned needs_review cards become moves and
+    # any new collision is still caught. Persisted so reorganize_execute rebuilds
+    # the SAME plan when it has to (e.g. job_name change at execute time).
+    assignments = params.get("assignments")
+    _state["reorg_assignments"] = assignments
+    plan = build_reorganize_plan(
+        path, cards, job_name=job_name, assignments=assignments
+    )
     _state["reorg_plan"] = plan
     return plan.to_dict()
 
@@ -502,14 +549,41 @@ def handle_reorganize_execute(params, req_id):
     if not plan:
         raise ValueError("No reorganization plan built. Run reorganize_plan first.")
 
-    # Allow overriding job name at execution time
+    # Allow overriding job name at execution time.
     job_name = params.get("job_name")
+    # Assignments may be re-sent at execute; otherwise reuse the ones from the
+    # plan step so the rebuilt plan is identical to what the user reviewed.
+    assignments = params.get("assignments")
+    if assignments is None:
+        assignments = _state.get("reorg_assignments")
     if job_name and job_name != plan.job_name:
-        # Rebuild the plan with the new job name
+        # Rebuild the plan with the new job name. The rebuild can change which
+        # cards are blocked/needs_review (different root → different
+        # destinations → different collisions), so we must NOT silently execute
+        # a plan the user never saw (finding #74). If the rebuilt plan still has
+        # blocked or needs_review items, surface the NEW plan for re-review
+        # instead of executing.
         cards = _state.get("cards_raw", [])
         path = params.get("path", plan.scan_path or str(Path(plan.root_path).parent))
-        plan = build_reorganize_plan(path, cards, job_name=job_name)
+        plan = build_reorganize_plan(
+            path, cards, job_name=job_name, assignments=assignments
+        )
         _state["reorg_plan"] = plan
+        if plan.needs_review or plan.blocked:
+            # Streaming caller expects a final result on this id; return a
+            # non-executing result that carries the rebuilt plan so the UI can
+            # re-present it. _streaming_active is cleared in the finally below.
+            return {
+                "success": False,
+                "executed": False,
+                "moves_completed": 0,
+                "total_moves": len(plan.moves),
+                "errors": [],
+                "log_path": None,
+                "cancelled": False,
+                "replan_required": True,
+                "plan": plan.to_dict(),
+            }
 
     total = len(plan.moves)
     _write_json({

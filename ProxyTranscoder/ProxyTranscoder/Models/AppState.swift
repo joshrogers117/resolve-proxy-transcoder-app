@@ -73,6 +73,8 @@ struct ClipInfo: Codable, Identifiable {
 struct CardInfo: Codable, Identifiable {
     let cardId: String
     let cardPath: String
+    /// Stable assignment key (== card_path). Used to key user camera assignments.
+    let source: String?
     let cameraType: String
     let cameraLabel: String
     let clipCount: Int
@@ -87,8 +89,19 @@ struct CardInfo: Codable, Identifiable {
     // Proxy status (Phase 3): "none", "partial", "complete"
     let proxyStatus: String?
     let proxyFolder: String?
+    // Needs-review safety gate (Phase 5)
+    let needsReview: Bool?
+    let reviewReason: String?
+    let suggestedLabel: String?
+    let candidates: [CameraCandidate]?
 
     var id: String { "\(cameraType)_\(cardId)_\(cardPath)" }
+
+    /// The stable key used when submitting a camera assignment for this card.
+    var assignmentKey: String { source ?? cardPath }
+
+    /// True when the engine flagged this card as needing an explicit camera assignment.
+    var needsReviewFlag: Bool { needsReview ?? false }
 
     /// True if detection confidence is uncertain (inferred, unresolved, or conflicting)
     var hasDetectionWarning: Bool {
@@ -107,16 +120,20 @@ struct CardInfo: Codable, Identifiable {
     enum CodingKeys: String, CodingKey {
         case cardId = "card_id"
         case cardPath = "card_path"
+        case source
         case cameraType = "camera_type"
         case cameraLabel = "camera_label"
         case clipCount = "clip_count"
         case alreadyProxied = "already_proxied"
         case proxiedCount = "proxied_count"
-        case clips, detection
+        case clips, detection, candidates
         case offloadIndex = "offload_index"
         case collisionWarning = "collision_warning"
         case proxyStatus = "proxy_status"
         case proxyFolder = "proxy_folder"
+        case needsReview = "needs_review"
+        case reviewReason = "review_reason"
+        case suggestedLabel = "suggested_label"
     }
 }
 
@@ -252,17 +269,64 @@ struct ReorgConflictInfo: Codable, Identifiable {
     }
 }
 
+/// A card the engine refused to auto-route (uncertain camera). The user must
+/// assign a camera before it can be reorganized. (Phase 5)
+struct ReorgNeedsReviewInfo: Codable, Identifiable {
+    let cardId: String
+    let cameraType: String
+    let source: String
+    let suggestedLabel: String
+    let reviewReason: String
+    let candidates: [CameraCandidate]
+    let clipCount: Int
+
+    var id: String { source }
+
+    enum CodingKeys: String, CodingKey {
+        case source
+        case candidates
+        case cardId = "card_id"
+        case cameraType = "camera_type"
+        case suggestedLabel = "suggested_label"
+        case reviewReason = "review_reason"
+        case clipCount = "clip_count"
+    }
+}
+
+/// A destination collision blocked from execution (e.g. offload collision). The
+/// user can confirm to keep the offloads separate (maps to confirm:true). (Phase 5)
+struct ReorgBlockedInfo: Codable, Identifiable {
+    let source: String
+    let destination: String
+    let mediaType: String
+    let cameraModel: String
+    let reel: String
+    let date: String
+    let reason: String
+
+    var id: String { source }
+
+    enum CodingKeys: String, CodingKey {
+        case source, destination, reel, date, reason
+        case mediaType = "media_type"
+        case cameraModel = "camera_model"
+    }
+}
+
 struct ReorgPlanResult: Codable {
     let jobName: String
     let rootPath: String
     let moves: [ReorgMoveInfo]
     let warnings: [String]
     let conflicts: [ReorgConflictInfo]?
+    let needsReview: [ReorgNeedsReviewInfo]?
+    let blocked: [ReorgBlockedInfo]?
 
     enum CodingKeys: String, CodingKey {
-        case moves, warnings, conflicts
+        case moves, warnings, conflicts, blocked
         case jobName = "job_name"
         case rootPath = "root_path"
+        case needsReview = "needs_review"
     }
 }
 
@@ -296,12 +360,18 @@ struct ReorgExecuteResult: Codable {
     let totalMoves: Int
     let errors: [String]
     let logPath: String?
+    /// When true, the job name changed at execute time and the engine rebuilt a
+    /// plan that still has needs_review/blocked items. The UI must re-present
+    /// `plan` for review instead of treating this as success. (Phase 5)
+    let replanRequired: Bool?
+    let plan: ReorgPlanResult?
 
     enum CodingKeys: String, CodingKey {
-        case success, errors
+        case success, errors, plan
         case movesCompleted = "moves_completed"
         case totalMoves = "total_moves"
         case logPath = "log_path"
+        case replanRequired = "replan_required"
     }
 }
 
@@ -334,6 +404,11 @@ final class AppState {
     var reorgMessage: String = ""
     var reorgResult: ReorgExecuteResult?
     var detectedReorgLog: ReorgLogInfo?
+
+    // Camera assignments (Phase 5): keyed by card source path → chosen model label.
+    var cameraAssignments: [String: String] = [:]
+    // Sources for which the user confirmed a blocked collision (maps to confirm:true).
+    var confirmedSources: Set<String> = []
 
     // Output routing
     var outputMode: String = "sibling" {  // "sibling" or "custom_root"
@@ -423,7 +498,13 @@ final class AppState {
 
         do {
             var params: [String: Any] = [:]
-            if let outputPath {
+            // Output routing — proxy STATUS detection must check the chosen
+            // destination, so flow output_mode / output_base through. (Phase 5)
+            params["output_mode"] = outputMode
+            if outputMode == "custom_root", let customPath = customOutputPath {
+                params["output_path"] = customPath
+                params["output_base"] = customPath
+            } else if let outputPath {
                 params["output_path"] = outputPath
             }
 
@@ -458,8 +539,10 @@ final class AppState {
         defer { isRefreshingPreflight = false }
         do {
             var params: [String: Any] = [:]
+            params["output_mode"] = outputMode
             if outputMode == "custom_root", let customPath = customOutputPath {
                 params["output_path"] = customPath
+                params["output_base"] = customPath
             }
             let result: PreflightResult = try await bridge.send(method: "preflight", params: params)
             preflightResult = result
@@ -482,10 +565,17 @@ final class AppState {
             var params: [String: Any] = [:]
             if outputMode == "custom_root", let customPath = customOutputPath {
                 params["output_path"] = customPath
+                params["output_base"] = customPath
             } else if let outputPath = preflightResult?.outputPath {
                 params["output_path"] = outputPath
             }
             params["output_mode"] = outputMode
+            // Rendering proxies in place is safe regardless of camera model, so
+            // render is NOT gated on needs_review. But DO apply any assignments
+            // the user made so proxies route to the corrected model folder.
+            if let assignments = buildAssignmentsParam() {
+                params["assignments"] = assignments
+            }
 
             let result: RenderResult = try await bridge.sendStreaming(
                 method: "render",
@@ -551,6 +641,9 @@ final class AppState {
             if let jobName, !jobName.isEmpty {
                 params["job_name"] = jobName
             }
+            if let assignments = buildAssignmentsParam() {
+                params["assignments"] = assignments
+            }
 
             let plan: ReorgPlanResult = try await bridge.send(
                 method: "reorganize_plan",
@@ -564,12 +657,17 @@ final class AppState {
         }
     }
 
+    /// Set when execute returns `replan_required` — the workflow re-presents the
+    /// rebuilt plan for review instead of treating the response as success.
+    var reorgNeedsReplan: Bool = false
+
     func executeReorganize() async {
-        guard reorgPlan != nil else { return }
+        guard canExecuteReorganize else { return }
         step = .reorganizing
         reorgProgress = 0
         reorgMessage = "Starting reorganization..."
         reorgResult = nil
+        reorgNeedsReplan = false
         errorMessage = nil
 
         do {
@@ -580,6 +678,9 @@ final class AppState {
             if !reorgJobName.isEmpty {
                 params["job_name"] = reorgJobName
             }
+            if let assignments = buildAssignmentsParam() {
+                params["assignments"] = assignments
+            }
 
             let result: ReorgExecuteResult = try await bridge.sendStreaming(
                 method: "reorganize_execute",
@@ -587,6 +688,18 @@ final class AppState {
             ) { [weak self] update in
                 self?.reorgProgress = update.pct
                 self?.reorgMessage = update.message
+            }
+
+            // The job name changed and the rebuilt plan still has unresolved
+            // items — re-present it for review rather than reporting success.
+            if result.replanRequired == true, let plan = result.plan {
+                reorgPlan = plan
+                reorgJobName = plan.jobName
+                reorgNeedsReplan = true
+                reorgProgress = 0
+                reorgMessage = ""
+                step = .scanResults
+                return
             }
 
             reorgResult = result
@@ -687,6 +800,74 @@ final class AppState {
         return true
     }
 
+    // MARK: - Camera Assignments (Phase 5)
+
+    /// needs_review cards from the current reorg plan that still lack an assignment.
+    var unassignedReviewItems: [ReorgNeedsReviewInfo] {
+        (reorgPlan?.needsReview ?? []).filter { item in
+            (cameraAssignments[item.source]?.trimmingCharacters(in: .whitespaces).isEmpty ?? true)
+        }
+    }
+
+    /// Count of needs_review cards still awaiting a camera assignment.
+    var pendingReviewCount: Int { unassignedReviewItems.count }
+
+    /// True when every needs_review card in the plan has an assignment. Blocked
+    /// (collision) items do NOT block execution — they are auto-suffixed unless
+    /// the user explicitly resolves them, but reorg can still proceed.
+    var canExecuteReorganize: Bool {
+        guard reorgPlan != nil else { return false }
+        return pendingReviewCount == 0
+    }
+
+    /// Cards flagged needs_review at scan time (used for the early badge in scan results).
+    var needsReviewCardCount: Int {
+        cards.filter { $0.needsReviewFlag }.count
+    }
+
+    /// Build the `assignments` JSON-RPC param from current user choices.
+    /// Each entry: {source, camera_label, confirm?}. Returns nil when empty.
+    func buildAssignmentsParam() -> [[String: Any]]? {
+        var entries: [[String: Any]] = []
+        // Union of all sources the user has touched (assigned or confirmed).
+        let sources = Set(cameraAssignments.keys).union(confirmedSources)
+        for source in sources {
+            var entry: [String: Any] = ["source": source]
+            if let label = cameraAssignments[source]?.trimmingCharacters(in: .whitespaces),
+               !label.isEmpty {
+                entry["camera_label"] = label
+            }
+            if confirmedSources.contains(source) {
+                entry["confirm"] = true
+            }
+            // Only include entries that carry an actual instruction.
+            if entry["camera_label"] != nil || entry["confirm"] != nil {
+                entries.append(entry)
+            }
+        }
+        return entries.isEmpty ? nil : entries
+    }
+
+    /// Record a camera assignment for a card source and rebuild the plan so the
+    /// move list, collisions, and remaining needs_review reflect the choice.
+    func assignCamera(source: String, label: String) {
+        let trimmed = label.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty {
+            cameraAssignments.removeValue(forKey: source)
+        } else {
+            cameraAssignments[source] = trimmed
+        }
+    }
+
+    /// Confirm a blocked collision item (keep offloads separate → confirm:true).
+    func toggleConfirm(source: String) {
+        if confirmedSources.contains(source) {
+            confirmedSources.remove(source)
+        } else {
+            confirmedSources.insert(source)
+        }
+    }
+
     // MARK: - Navigation
 
     /// True when it's safe to navigate away from the current step (no active operation).
@@ -747,7 +928,10 @@ final class AppState {
         reorgProgress = 0
         reorgMessage = ""
         reorgResult = nil
+        reorgNeedsReplan = false
         detectedReorgLog = nil
+        cameraAssignments = [:]
+        confirmedSources = []
         renderProgress = 0
         renderMessage = ""
         renderTimelines = []

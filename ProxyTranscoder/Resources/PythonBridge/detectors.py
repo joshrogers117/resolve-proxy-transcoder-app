@@ -108,8 +108,13 @@ class BaseDetector(ABC):
         Returns True if any evidence was attached (improving or not).
         """
         name_upper = camera_str.upper()
+        # Normalize separators so a non-standard spelling ("EOS R5  C",
+        # "EOS R5-C") can't collapse a longer model key (R5C) onto a shorter
+        # substring (R5) — same defect class as the header matcher (finding #27).
+        name_norm = re.sub(r'[\s \-]+', ' ', name_upper)
         for keyword, label in _sorted_model_map(model_map):
-            if keyword.upper() in name_upper:
+            ku = keyword.upper()
+            if ku in name_upper or ku in name_norm:
                 ev = DetectionEvidence(
                     method="resolve_metadata",
                     source=f"Camera Type={camera_str}",
@@ -294,7 +299,6 @@ class REDDetector(BaseDetector):
         "V-RAPTOR X": "V-Raptor X",
         "V-RAPTOR-X": "V-Raptor X",
         "V-RAPTOR": "V-Raptor",
-        "DSMC3": "DSMC3",
         "KOMODO-X": "Komodo-X",
         "KOMODO X": "Komodo-X",
         "KOMODO": "Komodo 6K",
@@ -311,6 +315,14 @@ class REDDetector(BaseDetector):
         "RAVEN": "Raven",
         "RANGER": "Ranger",
         "RED ONE": "RED ONE",
+        # Shared body PLATFORM tag (NOT a model) — Komodo and V-Raptor both
+        # report "DSMC3" in their metadata blobs. It must rank BELOW every
+        # concrete model above so a real model keyword wins; only used as a
+        # last-resort fallback when no concrete model matched (finding #61).
+        # Header/Resolve scans use _sorted_model_map (longest-first), so list
+        # order alone is not enough — _read_model_from_header explicitly skips
+        # the platform tag if a concrete model also matched (see below).
+        "DSMC3": "DSMC3",
     }
 
     # Serial-number prefix → model. RED encodes the camera body in the first
@@ -409,23 +421,46 @@ class REDDetector(BaseDetector):
         except (OSError, IOError):
             pass
 
-        # Reconcile the two signals. Serial wins when it's MORE specific within
-        # the same family (e.g. keyword="Komodo", serial="Komodo-X" → use
-        # serial). Otherwise prefer keyword (it's verified against more files).
+        # Reconcile the two signals. The serial prefix is the authoritative body
+        # identifier (the marketing string in the header is often a generic
+        # sensor/platform label — a Komodo-X file can still contain "KOMODO 6K").
+        # The friendly labels for two bodies in the SAME family don't necessarily
+        # share a string prefix ("Komodo 6K" vs "Komodo-X"), so the old
+        # startswith() family test silently failed (finding #26). Compare on a
+        # normalized family BASE instead: when the serial resolves to a model in
+        # the same family as the keyword match, the serial wins (it is the
+        # reliable body identifier). Only when they disagree ACROSS families do we
+        # keep the keyword, to avoid a stray ASCII serial collision hallucinating
+        # an unrelated camera.
         result = keyword_model
         if serial_model:
             if not keyword_model:
                 result = serial_model
-            elif serial_model.startswith(keyword_model) and serial_model != keyword_model:
-                # serial is a more-specific variant of the keyword family
+            elif self._model_family(serial_model) == self._model_family(keyword_model):
+                # Same family — serial is authoritative for the exact body
+                # (e.g. keyword "Komodo 6K" + serial "Komodo-X" → Komodo-X).
                 result = serial_model
-            elif keyword_model.startswith(serial_model) and keyword_model != serial_model:
-                # keyword is more specific — keep keyword
-                pass
             # else: disagree across families — trust keyword
 
         cache[cache_key] = result
         return result
+
+    @staticmethod
+    def _model_family(label: str) -> str:
+        """Normalize a RED model label to its body-family base for reconciling
+        the keyword vs serial signals (finding #26).
+
+        Two labels in the same family ("Komodo 6K", "Komodo-X") collapse to the
+        same base ("KOMODO") so the serial — the reliable body identifier — can
+        override a generic keyword match within that family. Strips trailing
+        variant tokens (resolution like "6K"/"8K"/"S35", "-X"/" X" suffixes,
+        separators) and uppercases.
+        """
+        base = (label or "").upper()
+        # Drop everything after the first family word boundary: separators,
+        # resolution tags, and X/XL variant suffixes are not family-defining.
+        base = re.split(r'[\s\-]', base, maxsplit=1)[0]
+        return base.strip()
 
     def add_resolve_evidence(self, camera_str: str, cam_type: str, result: CameraDetectionResult) -> bool:
         if cam_type != "RED":
@@ -530,7 +565,7 @@ class BlackmagicDetector(BaseDetector):
 
     def _read_blackmagic_metadata(self, file_path: str, context: dict) -> Tuple[bool, Optional[str]]:
         """
-        Read first AND last 128 KB of a Blackmagic file.
+        Read the head (and, when warranted, the tail) of a Blackmagic file.
 
         Returns (is_blackmagic, model):
           - is_blackmagic: True if the 'blackmagic-design' marker is present
@@ -539,53 +574,106 @@ class BlackmagicDetector(BaseDetector):
           - model: friendly label from MODEL_MAP if a model keyword is found
             in the bytes, else None
 
+        I/O strategy (finding #53): the 4 MB tail read is expensive on slow /
+        networked DIT shuttle drives, and DETECTORS runs this for EVERY .mov
+        before ARRI is consulted — so an ARRI ProRes card would pay it on every
+        clip for nothing. We therefore:
+          - .braw: always read the tail (the moov with the model lives at the
+            END of a BRAW), since the extension already makes it definitively BMD.
+          - .mov: read only the 128 KB head first. Read the tail ONLY when the
+            head shows a plausible Blackmagic signal (a 'blackmagic' fragment).
+            A real ARRI/other ProRes .mov contains no such fragment anywhere, so
+            skipping its tail does not change the result (is_blackmagic stays
+            False) — it just avoids the read. The 'blackmagic-design' marker
+            "tends to live early in the moov" for BMD MOVs, so a genuine BMD .mov
+            is still detected from the head fragment.
+
+        Marker / keyword matching searches the head and tail SEPARATELY rather
+        than joining them with a separator byte (finding #52): the old
+        ``head + b'\\x00' + tail`` join could split a marker or model keyword
+        straddling the 128 KB seam and yield a false negative. Each region is
+        also decoded ascii / utf-16-be / utf-16-le before keyword matching so a
+        model name stored as UTF-16 in the moov is not missed (finding #51).
+
         Cached by file path in the shared 'bmd_mov_cache' context dict.
         """
         cache = context.setdefault('bmd_mov_cache', {})
         if file_path in cache:
             return cache[file_path]
 
-        # BRAW puts model metadata in the moov atom at the END of the file.
-        # For multi-hour clips the moov can be several MB, so read a generous
-        # tail. Head is small — only used for the 'blackmagic-design' marker
-        # in MOVs where it tends to live early in the moov.
         marker = b'blackmagic-design'
         head_size = 128 * 1024
         tail_size = 4 * 1024 * 1024
-        is_blackmagic = False
-        model: Optional[str] = None
-        scanned = b''
+        is_braw = Path(file_path).suffix.lower() == '.braw'
 
+        # Each scanned region is searched independently so a marker/keyword that
+        # straddles the head/tail boundary is never split (finding #52). The tail
+        # also OVERLAPS the head by (len(marker)-1) bytes so a marker landing
+        # exactly on the 128 KB seam is fully present in the tail region.
+        regions: List[bytes] = []
         try:
             file_size = os.path.getsize(file_path)
             with open(file_path, 'rb') as f:
                 head = f.read(head_size)
-                scanned = head
-                if file_size > head_size:
-                    f.seek(-min(tail_size, file_size - head_size), 2)
-                    tail = f.read(tail_size)
-                    scanned = head + b'\x00' + tail
+                regions.append(head)
+                # Decide whether the expensive tail read is worth it (finding
+                # #53). For .braw the model lives in the END moov, so always
+                # read. For .mov, read the tail only when the head shows a
+                # plausible Blackmagic signal: a 'blackmagic' fragment anywhere,
+                # OR a partial prefix of the marker at the very end of the head
+                # (the seam case). A real ARRI/other ProRes .mov has neither, so
+                # its tail is skipped without changing the result.
+                want_tail = is_braw or self._head_has_bmd_signal(head, marker)
+                if want_tail and file_size > head_size:
+                    overlap = len(marker) - 1
+                    seek_back = min(tail_size, file_size - head_size + overlap)
+                    f.seek(-seek_back, 2)
+                    regions.append(f.read())
         except (OSError, IOError):
             cache[file_path] = (False, None)
             return (False, None)
 
-        if marker in scanned:
-            is_blackmagic = True
+        is_blackmagic = is_braw or any(marker in region for region in regions)
 
-        # .braw is definitively Blackmagic from the extension alone, so still
-        # scan for the model even when the 'blackmagic-design' marker isn't
-        # present (BRAW metadata uses 'mdtacamera_type' atoms, not the marker)
-        if Path(file_path).suffix.lower() == '.braw':
-            is_blackmagic = True
-
+        model: Optional[str] = None
         if is_blackmagic:
-            for keyword, label in _sorted_model_map(self.MODEL_MAP):
-                if keyword.encode('ascii', errors='ignore') in scanned:
-                    model = label
-                    break
+            model = self._scan_model_in_regions(regions)
 
         cache[file_path] = (is_blackmagic, model)
         return (is_blackmagic, model)
+
+    @staticmethod
+    def _head_has_bmd_signal(head: bytes, marker: bytes) -> bool:
+        """Cheap gate (finding #53) for whether a .mov's expensive tail read is
+        worthwhile. True when the 128 KB head already contains a 'blackmagic'
+        fragment, OR ends with a partial prefix of the marker (a marker
+        straddling the head/tail seam — finding #52). Real ARRI/other ProRes
+        heads contain neither, so their tail read is skipped."""
+        if b'blackmagic' in head.lower():
+            return True
+        # Marker straddling the seam: the head may end with a prefix of it.
+        tail_slice = head[-(len(marker) - 1):].lower()
+        for cut in range(len(marker) - 1, 3, -1):
+            if tail_slice.endswith(marker[:cut].lower()):
+                return True
+        return False
+
+    def _scan_model_in_regions(self, regions: List[bytes]) -> Optional[str]:
+        """Find a MODEL_MAP keyword in any scanned byte region, decoding each
+        region as ascii / utf-16-be / utf-16-le (finding #51) and matching
+        longest-first so a shorter model can't shadow a longer one."""
+        models_sorted = _sorted_model_map(self.MODEL_MAP)
+        for region in regions:
+            texts = (
+                region.decode('ascii', errors='ignore'),
+                region.decode('utf-16-be', errors='ignore'),
+                region.decode('utf-16-le', errors='ignore'),
+            )
+            for text in texts:
+                for keyword, label in models_sorted:
+                    if keyword in text:
+                        return label
+        return None
 
     def add_resolve_evidence(self, camera_str: str, cam_type: str, result: CameraDetectionResult) -> bool:
         if cam_type != "Blackmagic":
@@ -775,10 +863,15 @@ class CanonDetector(BaseDetector):
             return self.MODEL_MAP[f"EOS {bare}"]
         if bare in self.MODEL_MAP:
             return self.MODEL_MAP[bare]
-        # 2. longest-first substring match against keys (handles trailing words)
+        # 2. longest-first substring match against keys (handles trailing words).
+        # Also test a separator-normalized "EOS <bare>" form so a non-standard
+        # spelling ("R5  C", "R5-C") still resolves to the longer R5C key instead
+        # of collapsing to the bare R5 token in step 3 (finding #27).
         hay = s.upper()
+        hay_norm = re.sub(r'[\s \-]+', ' ', f"EOS {bare}".upper())
         for keyword, label in _sorted_model_map(self.MODEL_MAP):
-            if keyword.upper() in hay:
+            ku = keyword.upper()
+            if ku in hay or ku in hay_norm:
                 return label
         # 3. cleanly-shaped unmapped token — cut at first space (model tokens
         # have no internal spaces except the mapped 'Mark' variants, already
@@ -830,12 +923,15 @@ class CanonDetector(BaseDetector):
         Canon cinema cameras embed the product/model name in the MXF header
         partition as ASCII or UTF-16BE strings (e.g. "Canon EOS C400",
         "Canon EOS C300 Mark III"). Cached per-folder since every clip on a
-        card is shot on the same body.
+        card is shot on the same body. Only a POSITIVE result short-circuits
+        (finding #58): a prior miss does not poison sibling clips that might
+        carry the model string within their first 512 KB.
         """
         folder_key = str(Path(mxf_path).parent)
         mxf_cache = context.setdefault('mxf_header_cache', {})
-        if folder_key in mxf_cache:
-            return mxf_cache[folder_key]
+        cached = mxf_cache.get(folder_key)
+        if cached:
+            return cached
 
         try:
             with open(mxf_path, 'rb') as f:
@@ -857,8 +953,15 @@ class CanonDetector(BaseDetector):
         models_sorted = _sorted_model_map(self.MODEL_MAP)
 
         for text in candidates:
+            # Normalize separators BEFORE matching (finding #27): a header that
+            # encodes "EOS R5 C" with a non-standard separator ("EOS R5  C",
+            # "EOS R5-C", NBSP, tab) must not collapse to the shorter "EOS R5"
+            # key — R5 and R5C are different bodies. Collapse any whitespace /
+            # NBSP / hyphen run between alphanumerics to a single space so the
+            # longest-first "EOS R5 C" key matches before "EOS R5".
+            norm = re.sub(r'[\s \-]+', ' ', text)
             for model_name, label in models_sorted:
-                if model_name in text:
+                if model_name in text or model_name in norm:
                     mxf_cache[folder_key] = label
                     log.info(f"MXF header detection: '{model_name}' → '{label}' from {mxf_path}")
                     return label
@@ -887,12 +990,16 @@ class CanonDetector(BaseDetector):
           - model: friendly label if resolvable, else None.
 
         Cached per parent folder (one body per card). Shares the
-        'canon_probe_cache' context dict.
+        'canon_probe_cache' context dict. Only a COMPLETE positive
+        ((True, <model>)) short-circuits (finding #58): a cached (False, None)
+        or model-less (True, None) does not poison a sibling clip that might
+        still surface the Canon marker / model within its own first 512 KB.
         """
         folder_key = str(Path(mxf_path).parent)
         cache = context.setdefault('canon_probe_cache', {})
-        if folder_key in cache:
-            return cache[folder_key]
+        cached = cache.get(folder_key)
+        if cached and cached[0] and cached[1]:
+            return cached
 
         try:
             with open(mxf_path, 'rb') as f:
@@ -1086,12 +1193,18 @@ class SonyDetector(BaseDetector):
     def _detect_model_from_file_header(self, file_path: str, context: dict) -> Optional[str]:
         """Scan first 512 KB for Sony model identifiers (ILME-, ILCE-, PXW-, etc.).
 
-        Cached per folder since a card contains clips from a single body.
+        Cached per folder since a card contains clips from a single body. Only a
+        POSITIVE result is cached/returned early (finding #58): a prior miss
+        (None) is not allowed to short-circuit a sibling clip — the model string
+        may sit beyond the 512 KB window in the first clip but within it in
+        another, so each clip gets a real chance to resolve before the folder is
+        declared model-less.
         """
         folder_key = str(Path(file_path).parent)
         cache = context.setdefault('sony_header_cache', {})
-        if folder_key in cache:
-            return cache[folder_key]
+        cached = cache.get(folder_key)
+        if cached:
+            return cached
 
         try:
             with open(file_path, 'rb') as f:
@@ -1401,12 +1514,16 @@ class ARRIDetector(BaseDetector):
             trustworthy=False (HOLE 1) so it is downgraded to inferred (routed to
             review) rather than winning as a confident ARRI move.
 
-        Cached per folder — all clips on a card come from the same body.
+        Cached per folder — all clips on a card come from the same body. Only a
+        result that actually resolved a model short-circuits (finding #58): a
+        prior miss ((None, False)) does not poison a sibling clip whose own
+        first 512 KB may carry the ARRI model/maker bytes.
         """
         folder_key = str(Path(file_path).parent)
         cache = context.setdefault('arri_header_cache', {})
-        if folder_key in cache:
-            return cache[folder_key]
+        cached = cache.get(folder_key)
+        if cached and cached[0]:
+            return cached
 
         try:
             with open(file_path, 'rb') as f:
@@ -1787,6 +1904,29 @@ _DETECTOR_MAP: Dict[str, BaseDetector] = {
 }
 
 
+def _best_labeled(evidence_list: List[DetectionEvidence]) -> Optional[str]:
+    """Return the camera_label from the HIGHEST-confidence labeled evidence item,
+    breaking ties by first-seen (stable) order (finding #50).
+
+    The previous label selection used ``conf_rank >= best_rank`` while iterating
+    in evidence-append order, so when two labeled items tied at the top rank the
+    LAST one appended won — making the chosen label depend on detector
+    registration / append order rather than evidence strength. Picking the
+    max-confidence labeled item (stable on ties) is order-independent: a weaker
+    label can never be selected over a stronger one.
+    """
+    best_label: Optional[str] = None
+    best_rank = -1
+    for ev in evidence_list:
+        if not ev.camera_label:
+            continue
+        rank = _CONFIDENCE_RANK.get(ev.confidence, 0)
+        if rank > best_rank:
+            best_rank = rank
+            best_label = ev.camera_label
+    return best_label
+
+
 def classify_media_file(file_path: str, context: dict = None) -> Optional[CameraDetectionResult]:
     """
     Classify a single media file by running all detectors and fusing evidence.
@@ -1820,16 +1960,14 @@ def classify_media_file(file_path: str, context: dict = None) -> Optional[Camera
     if len(by_type) == 1:
         cam_type = next(iter(by_type))
         evidence_list = by_type[cam_type]
-        best_label = cam_type
         best_confidence = "inferred"
-
         for ev in evidence_list:
-            conf_rank = _CONFIDENCE_RANK.get(ev.confidence, 0)
-            best_rank = _CONFIDENCE_RANK.get(best_confidence, 0)
-            if conf_rank > best_rank:
+            if _CONFIDENCE_RANK.get(ev.confidence, 0) > _CONFIDENCE_RANK.get(best_confidence, 0):
                 best_confidence = ev.confidence
-            if ev.camera_label and conf_rank >= best_rank:
-                best_label = ev.camera_label
+        # Label = the HIGHEST-confidence labeled evidence (deterministic by
+        # rank, not by detector/append order — finding #50). Falls back to the
+        # ecosystem type when no evidence carries a label.
+        best_label = _best_labeled(evidence_list) or cam_type
 
         return CameraDetectionResult(
             camera_type=cam_type,
@@ -1855,21 +1993,15 @@ def classify_media_file(file_path: str, context: dict = None) -> Optional[Camera
     ]
 
     if len(conflict_types) > 1:
-        # Genuine conflict
-        best_label = best_type
-        for ev in by_type.get(best_type, []):
-            if ev.camera_label:
-                best_label = ev.camera_label
-                break
+        # Genuine conflict. Labels are picked by highest confidence (finding
+        # #50) so a weaker label can't be chosen over a stronger one just by
+        # append order; the conflict itself is still surfaced for user review.
+        best_label = _best_labeled(by_type.get(best_type, [])) or best_type
 
-        candidates = []
-        for ct in conflict_types:
-            label = ct
-            for ev in by_type[ct]:
-                if ev.camera_label:
-                    label = ev.camera_label
-                    break
-            candidates.append((ct, label))
+        candidates = [
+            (ct, _best_labeled(by_type[ct]) or ct)
+            for ct in conflict_types
+        ]
 
         return CameraDetectionResult(
             camera_type=best_type,
@@ -1883,15 +2015,12 @@ def classify_media_file(file_path: str, context: dict = None) -> Optional[Camera
 
     # Clear winner
     evidence_list = by_type[best_type]
-    best_label = best_type
     best_confidence = "inferred"
     for ev in evidence_list:
-        conf_rank = _CONFIDENCE_RANK.get(ev.confidence, 0)
-        best_rank = _CONFIDENCE_RANK.get(best_confidence, 0)
-        if conf_rank > best_rank:
+        if _CONFIDENCE_RANK.get(ev.confidence, 0) > _CONFIDENCE_RANK.get(best_confidence, 0):
             best_confidence = ev.confidence
-        if ev.camera_label and conf_rank >= best_rank:
-            best_label = ev.camera_label
+    # Label = highest-confidence labeled evidence (deterministic — finding #50).
+    best_label = _best_labeled(evidence_list) or best_type
 
     return CameraDetectionResult(
         camera_type=best_type,

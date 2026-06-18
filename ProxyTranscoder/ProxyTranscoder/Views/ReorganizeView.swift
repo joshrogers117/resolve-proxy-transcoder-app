@@ -18,6 +18,12 @@ struct ReorganizeView: View {
                     VStack(alignment: .leading, spacing: Spacing.md) {
                         JobNameCard()
 
+                        // Needs-review / blocked cards must be resolved before
+                        // reorganizing (Phase 5). Surfaced above the preview.
+                        if hasReviewItems(plan) {
+                            ReviewAssignmentCard(plan: plan)
+                        }
+
                         if let conflicts = plan.conflicts, !conflicts.isEmpty {
                             ConflictsCard(conflicts: conflicts)
                         }
@@ -92,10 +98,20 @@ struct ReorganizeView: View {
     }
 
     private func footer(plan: ReorgPlanResult) -> some View {
-        HStack(spacing: Spacing.sm) {
-            Text("\(plan.moves.count) folders to move")
+        let pending = appState.pendingReviewCount
+        return HStack(spacing: Spacing.sm) {
+            if pending > 0 {
+                Label(
+                    "\(pending) card\(pending == 1 ? "" : "s") need review before reorganizing",
+                    systemImage: "exclamationmark.triangle.fill"
+                )
                 .font(.subheadline)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(.orange)
+            } else {
+                Text("\(plan.moves.count) folders to move")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
 
             Spacer()
 
@@ -115,11 +131,19 @@ struct ReorganizeView: View {
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
             .keyboardShortcut(.defaultAction)
+            .disabled(!appState.canExecuteReorganize)
+            .help(pending > 0
+                  ? "Assign a camera to every card flagged for review first"
+                  : "Move folders into the standard structure")
         }
         .padding(.horizontal, Spacing.lg)
         .padding(.vertical, Spacing.md)
         .background(.thinMaterial)
         .overlay(Divider(), alignment: .top)
+    }
+
+    private func hasReviewItems(_ plan: ReorgPlanResult) -> Bool {
+        !(plan.needsReview ?? []).isEmpty || !(plan.blocked ?? []).isEmpty
     }
 
     private func defaultExpansion(plan: ReorgPlanResult) -> Set<String> {
