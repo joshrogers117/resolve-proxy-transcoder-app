@@ -562,3 +562,211 @@ def make_cinemadng_sequence(root, folder_name="RollX", count=4):
         _write_bytes(os.path.join(card, f"clip_{i:06d}.dng"),
                      b"II*\x00" + _FILLER)
     return card
+
+
+# ---------------------------------------------------------------------------
+# Reorg-safety adversarial builders (greedy audio/photo walk-up over-claim)
+# ---------------------------------------------------------------------------
+
+def make_unknown_video_card(root, folder_name="A001",
+                            clip_name="A001C001.xyz"):
+    """A reel-named folder holding ONLY an UNCLASSIFIED video-like file.
+
+    Writes ``{root}/{folder_name}/{clip_name}`` where ``clip_name`` carries an
+    extension no detector recognizes (default ``.xyz``). It is also NOT an audio
+    or photo extension, so it must never be swept into Audio/ or Photos/ by the
+    reorg walk-ups (findings #11 / #15). Returns the card folder path.
+    """
+    card = _mkdir(os.path.join(root, folder_name))
+    _write_bytes(os.path.join(card, clip_name), b"\x00" + _FILLER)
+    return card
+
+
+def make_reel_with_unknown_video_and_stray_wav(root, folder_name="A001",
+                                               clip_name="A001C001.xyz",
+                                               wav_name="scratch.wav"):
+    """A reel-named folder ("A001") that holds an UNDETECTED video clip PLUS a
+    stray scratch .wav (findings #11 / #15).
+
+    Layout: ``{root}/{folder_name}/{clip_name}`` (unknown video, e.g. ``.xyz``)
+    and ``{root}/{folder_name}/{wav_name}`` (a stray RIFF .wav). The danger:
+    the audio walk-up sees the .wav, claims the whole reel folder, and drags the
+    irreplaceable (un-proxyable) video into Audio/. The reel folder must NOT be
+    an executable audio move source. Returns the reel folder path.
+    """
+    card = _mkdir(os.path.join(root, folder_name))
+    _write_bytes(os.path.join(card, clip_name), b"\x00" + _FILLER)
+    drop_stray_wav(card, name=wav_name)
+    return card
+
+
+def make_photo_card_with_nonphoto_siblings(root, folder_name="B001",
+                                           ext=".cr2",
+                                           siblings=("notes", "deliverables")):
+    """A stills card whose photos live in ``{folder_name}/DCIM/100CANON/`` but
+    which ALSO has sibling subfolders of NON-photo files (findings #12 / #41).
+
+    Layout::
+
+        {folder_name}/DCIM/100CANON/IMG_0001{ext}, IMG_0002{ext}
+        {folder_name}/notes/notes.txt
+        {folder_name}/deliverables/final_cut.mov   (a non-photo file)
+
+    The danger: the photo walk-up resolves the card root to the ``{folder_name}``
+    grandparent and moves the WHOLE tree into Photos/, engulfing notes/ and
+    deliverables/ (which contains a video). The executable photo move source must
+    be the DCIM-bearing subtree, never the ``{folder_name}`` grandparent.
+
+    Returns (card_path, dcim_subtree_path) — ``dcim_subtree_path`` is the
+    ``{folder_name}/DCIM`` folder (the legitimately-photo-bearing root).
+    """
+    card = _mkdir(os.path.join(root, folder_name))
+    dcim = _mkdir(os.path.join(card, "DCIM", "100CANON"))
+    _write_bytes(os.path.join(dcim, "IMG_0001" + ext), b"\xff\xd8\xff" + _FILLER)
+    _write_bytes(os.path.join(dcim, "IMG_0002" + ext), b"\xff\xd8\xff" + _FILLER)
+    notes_dir = _mkdir(os.path.join(card, siblings[0]))
+    _write_text(os.path.join(notes_dir, "notes.txt"), "shoot notes — not media")
+    if len(siblings) > 1:
+        deliv = _mkdir(os.path.join(card, siblings[1]))
+        # A real deliverable VIDEO — must never end up under Photos/.
+        _write_bytes(os.path.join(deliv, "final_cut.mov"),
+                     b"\x00\x00\x00\x18ftypqt  " + _FILLER)
+    return card, os.path.join(card, "DCIM")
+
+
+def make_audio_card_with_proxy_sibling(root, folder_name="A001",
+                                       wav_name="scratch.wav",
+                                       proxy_dir="footage_Proxy",
+                                       proxy_clip="A001C001_proxy.mov"):
+    """An audio card_root (reel folder) holding a stray scratch .wav PLUS a
+    sibling ``*_Proxy/`` folder that contains a real video clip (HOLE 1).
+
+    Layout::
+
+        {folder_name}/{wav_name}                       (stray RIFF .wav)
+        {folder_name}/{proxy_dir}/{proxy_clip}         (a real .mov — the app's
+                                                        own prior proxy output)
+
+    The ``*_Proxy`` subdir is the kind the audio walk-up's purity check used to
+    PRUNE (mirroring the scan's ``*_Proxy`` skip), so the reel folder looked
+    "pure audio" and was adopted — a wholesale os.rename of it would have swept
+    the hidden video into Audio/. The fix descends into ``*_Proxy`` dirs, so the
+    reel folder must be REFUSED (blocked), never an executable Audio/ move
+    source. Returns the reel (card_root) folder path.
+    """
+    card = _mkdir(os.path.join(root, folder_name))
+    drop_stray_wav(card, name=wav_name)
+    pdir = _mkdir(os.path.join(card, proxy_dir))
+    # A real QuickTime video stashed in the proxy sibling.
+    _write_bytes(os.path.join(pdir, proxy_clip),
+                 b"\x00\x00\x00\x18ftypqt  " + _FILLER)
+    return card
+
+
+def make_photo_card_with_hidden_video(root, folder_name="B001", ext=".cr2",
+                                      hidden_dir=".scratch",
+                                      hidden_clip="MOV_001.mov"):
+    """A stills card whose photos live in ``{folder_name}/DCIM/100CANON/`` PLUS a
+    HIDDEN (dot) sibling subdir holding a real video clip (HOLE 1).
+
+    Layout::
+
+        {folder_name}/DCIM/100CANON/IMG_0001{ext}, IMG_0002{ext}
+        {folder_name}/{hidden_dir}/{hidden_clip}   (e.g. .scratch/MOV_001.mov)
+
+    The hidden ``.scratch`` dir is the kind the climb decision used to ignore, so
+    the photo walk-up would climb from DCIM up to the ``{folder_name}``
+    grandparent and os.rename the WHOLE tree — sweeping the hidden video into
+    Photos/. The fix makes the climb EXHAUSTIVE about siblings: ANY non-DCIM,
+    non-.DS_Store sibling (including a hidden dir) blocks the climb, so the move
+    stays scoped to the DCIM subtree and the grandparent is never a move source.
+
+    Returns (card_path, dcim_subtree_path) — ``dcim_subtree_path`` is the
+    ``{folder_name}/DCIM`` folder (the legitimately photo-bearing root).
+    """
+    card = _mkdir(os.path.join(root, folder_name))
+    dcim = _mkdir(os.path.join(card, "DCIM", "100CANON"))
+    _write_bytes(os.path.join(dcim, "IMG_0001" + ext), b"\xff\xd8\xff" + _FILLER)
+    _write_bytes(os.path.join(dcim, "IMG_0002" + ext), b"\xff\xd8\xff" + _FILLER)
+    hdir = _mkdir(os.path.join(card, hidden_dir))
+    # A real QuickTime video hidden in the dot-dir.
+    _write_bytes(os.path.join(hdir, hidden_clip),
+                 b"\x00\x00\x00\x18ftypqt  " + _FILLER)
+    return card, os.path.join(card, "DCIM")
+
+
+def make_unknown_media_only_folder(root, folder_name="MysteryCard",
+                                   clip_name="clip001.xyz"):
+    """A folder containing ONLY an unknown video-like extension (finding #15).
+
+    No detector claims ``.xyz``, and it is neither an audio nor a photo
+    extension. The folder must never become an executable Audio/ or Photos/
+    move source (it must be left/surfaced, never swept). Returns folder path.
+    """
+    card = _mkdir(os.path.join(root, folder_name))
+    _write_bytes(os.path.join(card, clip_name), b"\x00" + _FILLER)
+    return card
+
+
+def make_audio_card_no_recorder_token(root, roll="Sound Roll 005",
+                                      card_name="Card 1", date_folder=None,
+                                      ancestor=None):
+    """An audio card whose OWN folder names carry NO recorder token (#10).
+
+    Layout: ``{root}/[ancestor/][date_folder/]{roll}/{card_name}/*.wav``. The
+    ``ancestor`` (e.g. "ado-833-paypal") and/or a job folder may contain a
+    recorder-like token ("833"), but the card's own ``{roll}``/``{card_name}``
+    folders do NOT. A correct recorder detector must take the token from the
+    card's OWN name only — never from an unrelated ancestor — so the resulting
+    Audio/{recorder}/ segment must be Unknown_Recorder (or a token from the
+    card's own name), NEVER "833" leaked from the ancestor.
+
+    Returns the card folder path (the ``{card_name}`` leaf, where the .wav live).
+    """
+    base = root
+    if ancestor:
+        base = _mkdir(os.path.join(base, ancestor))
+    if date_folder:
+        base = _mkdir(os.path.join(base, date_folder))
+    roll_dir = _mkdir(os.path.join(base, roll))
+    card = _mkdir(os.path.join(roll_dir, card_name))
+    _write_bytes(os.path.join(card, "rec_001.wav"), b"RIFF" + _FILLER)
+    _write_bytes(os.path.join(card, "rec_002.wav"), b"RIFF" + _FILLER)
+    return card
+
+
+def make_mp3_companion_matching(root, date_folder="2026_02_03",
+                                name="MP3_BACKUP",
+                                stems=("MixPre_001", "MixPre_002")):
+    """An all-MP3 companion folder whose MP3 STEMS match a given recorder's WAV
+    stems (findings #13 / #42).
+
+    Writes ``{root}/{date_folder}/{name}/{stem}.mp3`` for each stem. Pair with a
+    recorder card whose WAVs share those stems so a correct attributor can match
+    by stem (not just by date) and route the MP3 folder to the RIGHT recorder.
+    Returns the companion folder path.
+    """
+    base = _mkdir(os.path.join(root, date_folder))
+    card = _mkdir(os.path.join(base, name))
+    for stem in stems:
+        _write_bytes(os.path.join(card, stem + ".mp3"), b"ID3" + _FILLER)
+    return card
+
+
+def make_audio_card_custom_stems(root, recorder="833", roll="Sound Roll 001",
+                                 date_folder=None,
+                                 stems=("MixPre_001", "MixPre_002")):
+    """Like make_audio_card but with caller-chosen WAV stems.
+
+    Layout: ``{root}/[date_folder/]{roll}/{recorder} SD1/{stem}.wav``. Lets the
+    MP3-companion stem-match test (E) build a recorder card whose WAV stems line
+    up with a companion MP3 folder. Returns the roll folder path.
+    """
+    base = root
+    if date_folder:
+        base = _mkdir(os.path.join(root, date_folder))
+    roll_dir = _mkdir(os.path.join(base, roll))
+    card = _mkdir(os.path.join(roll_dir, f"{recorder} SD1"))
+    for stem in stems:
+        _write_bytes(os.path.join(card, stem + ".wav"), b"RIFF" + _FILLER)
+    return roll_dir

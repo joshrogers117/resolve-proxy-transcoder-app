@@ -840,8 +840,10 @@ _SD_RECORDER_PATTERN = re.compile(
 
 # Zaxcom recorder patterns in folder names.
 # "maxx" requires "zaxcom" prefix to avoid false positives in job names.
+# The trailing \s* was dropped (finding #10): it swallowed the trailing space
+# (e.g. "Nova "), and word-boundary matching makes it unnecessary.
 _ZAXCOM_RECORDER_PATTERN = re.compile(
-    r'\b(nova\s*\d*|nomad\s*\d*|deva\s*\d*|zaxcom\s*maxx)\b', re.IGNORECASE
+    r'\b(nova\d*|nomad\d*|deva\d*|zaxcom\s*maxx)\b', re.IGNORECASE
 )
 # Looser pattern for use inside Zaxcom CSV reports (already confirmed Zaxcom)
 _ZAXCOM_CSV_PATTERN = re.compile(
@@ -853,6 +855,108 @@ _TRACKE_PATTERN = re.compile(r'\b(track\s*e)\b', re.IGNORECASE)
 
 # Audio extensions
 AUDIO_EXTENSIONS = {'.wav', '.bwf', '.aif', '.aiff', '.mp3'}
+
+
+# ============================================================================
+# REORG WALK-UP PURITY (Phase 3 — findings #11 #12 #14 #15 #41)
+# ============================================================================
+#
+# Moving original camera media is irreversible-by-mistake, so before the audio
+# or photo passes adopt a folder as a "card root" and os.rename the ENTIRE
+# subtree, we verify the subtree contains ONLY the media kind we think it holds
+# (plus sidecar/metadata). A stray scratch .wav next to an undetected video clip
+# must NEVER drag the video's folder into Audio/, and unrelated sibling folders
+# (notes/, deliverables/) must never ride into Photos/.
+#
+# Sidecar / metadata extensions that are harmless to carry along with either
+# audio OR photo media. These describe the media; they are not media themselves.
+SIDECAR_EXTENSIONS = frozenset({
+    '.txt', '.csv', '.json', '.xml', '.xmp', '.pdf', '.md', '.log',
+    '.mhl', '.ale', '.edl', '.html', '.htm', '.rtf', '.ini', '.plist',
+    '.cfg', '.lut', '.cube', '.srt', '.thm', '.bin', '.cif', '.mif',
+    '.ds_store',
+})
+
+# Extensionless files (READMEs, hidden markers) and these system names are also
+# treated as harmless metadata, not media.
+_SIDECAR_NAMES = frozenset({'.ds_store', 'icon\r', 'sdinfo.json'})
+
+# A subtree's contents fall into one of these buckets for the purity check.
+# "video" and "unknown" are both disqualifying for audio/photo card roots:
+#   - "video": a recognized video extension → would be misrouted out of Videos/
+#   - "unknown": a media-like extension the detectors did not classify
+#                (corrupt clip, new codec) → unclassified-media safety net (#15)
+_PURITY_VIDEO = "video"
+_PURITY_UNKNOWN = "unknown"
+
+
+def _file_purity_class(filename: str, allowed_media: frozenset) -> Optional[str]:
+    """Classify one filename for the subtree purity check.
+
+    Returns:
+      None              → harmless (allowed media OR sidecar/metadata) — OK to move
+      _PURITY_VIDEO     → a recognized VIDEO extension (would be misrouted)
+      _PURITY_UNKNOWN   → a media-bearing extension not in `allowed_media` and
+                          not a known sidecar (unclassified media — finding #15)
+
+    `allowed_media` is the set of extensions that are legitimately part of the
+    card kind being validated (AUDIO_EXTENSIONS for an audio card root,
+    the photo-allowed set for a photo card root).
+    """
+    name = filename.lower()
+    if name.startswith('.'):
+        # Hidden/dotfiles (.DS_Store, ._resourceforks, .hidden markers) are
+        # never media — treat as harmless metadata.
+        return None
+    ext = os.path.splitext(name)[1]
+    if not ext:
+        # Extensionless files (README, MEDIAPRO marker, etc.) are metadata.
+        return None
+    if ext in allowed_media:
+        return None
+    if ext in SIDECAR_EXTENSIONS:
+        return None
+    if ext in VIDEO_EXTENSIONS:
+        return _PURITY_VIDEO
+    # Any other extension that is itself a media kind we recognize but which
+    # does NOT belong in this card root is "foreign media". Audio extensions
+    # inside a photo root (and vice-versa) count as unknown/foreign here.
+    if ext in AUDIO_EXTENSIONS or ext in PHOTO_EXTENSIONS:
+        return _PURITY_UNKNOWN
+    # Everything else (.zip, .dmg, .app payloads, unknown/new codecs the
+    # detectors do not recognize) is treated as unclassified media so it is
+    # surfaced rather than silently swept (finding #15). Pure document/metadata
+    # types are already covered by SIDECAR_EXTENSIONS above.
+    return _PURITY_UNKNOWN
+
+
+def _check_subtree_purity(root: str, allowed_media: frozenset) -> Optional[str]:
+    """Walk `root` and return the first disqualifying purity class found, or
+    None if the WHOLE subtree contains only `allowed_media` + sidecar/metadata.
+
+    Used before adopting a folder as an audio/photo card root so the wholesale
+    os.rename of that subtree cannot engulf video or unclassified media
+    (findings #11 #12 #15 #41).
+
+    The verdict is EXHAUSTIVE: it descends into EVERY subdir — including hidden
+    (dot) and ``*_Proxy`` dirs. A wholesale os.rename moves those subdirs too,
+    so video stashed in a sibling ``footage_Proxy/`` (the app's own prior proxy
+    output) or a hidden working dir (e.g. ``B001/.scratch/MOV_001.mov``) MUST
+    disqualify the move. Pruning them here would judge such a card "pure" and
+    sweep the hidden video into Audio/ or Photos/ (HOLE 1).
+
+    Returns _PURITY_VIDEO or _PURITY_UNKNOWN (video takes precedence so the
+    caller can give the most specific reason).
+    """
+    found_unknown = False
+    for dirpath, dirs, files in os.walk(root):
+        for f in files:
+            cls = _file_purity_class(f, allowed_media)
+            if cls == _PURITY_VIDEO:
+                return _PURITY_VIDEO
+            if cls == _PURITY_UNKNOWN:
+                found_unknown = True
+    return _PURITY_UNKNOWN if found_unknown else None
 
 
 # Log schema version for the durable transactional reorganize log.
@@ -1059,6 +1163,26 @@ def _count_files_in_tree(path: str) -> int:
     return count
 
 
+def _audio_stems_in_tree(path: str, extensions: set) -> set:
+    """Collect lower-cased basename stems (no extension) of audio files with the
+    given extensions anywhere under `path`.
+
+    Used to match an MP3 companion card to a SPECIFIC recorder by stem overlap
+    rather than date alone (findings #13 #42). Sound Devices / Zaxcom write the
+    same scene/take/roll stem for the WAV and its MP3 mirror, so a real
+    companion's stems overlap its recorder's WAV stems.
+    """
+    stems: set = set()
+    for _r, _d, files in os.walk(path):
+        for f in files:
+            if f.startswith('.'):
+                continue
+            base, ext = os.path.splitext(f)
+            if ext.lower() in extensions:
+                stems.add(base.lower())
+    return stems
+
+
 def _parse_valid_date(year: int, month: int, day: int) -> Optional[str]:
     """
     Return "YYYYMMDD" iff (year, month, day) is a real calendar date AND the
@@ -1177,38 +1301,49 @@ def _extract_date_from_clip_filenames(clips: list) -> Optional[str]:
     return _select_date_after_outlier_removal(_collect_valid_clip_dates(clips))
 
 
+def _recorder_from_name(name: str) -> Optional[str]:
+    """Return a recorder model iff `name` contains a recognized recorder token
+    as a BOUNDED word (\\b…\\b). Returns None otherwise.
+
+    Used only against the audio card's OWN name and its immediate CHILD folder
+    names — never ancestors/job/volume (finding #10).
+    """
+    m = _SD_RECORDER_PATTERN.search(name)
+    if m:
+        return m.group(1).replace('-', '').replace(' ', '')
+    m = _ZAXCOM_RECORDER_PATTERN.search(name)
+    if m:
+        return m.group(1).replace(' ', '')
+    m = _TRACKE_PATTERN.search(name)
+    if m:
+        return "TrackE"
+    return None
+
+
 def _detect_recorder_model(audio_folder: Path) -> str:
     """
-    Detect audio recorder model from folder names or metadata.
-    Walks through ancestor and child folder names looking for known recorder patterns.
+    Detect the audio recorder model.
+
+    SCOPE (finding #10): a recognized recorder token is only trusted from the
+    audio card's OWN folder name or its IMMEDIATE CHILD folder names — never
+    arbitrary ancestors, the job name, or the volume name. A bare number/word
+    in a parent (e.g. "/Volumes/ado-833-paypal/", job "Nova Scotia 2026") must
+    NOT decide the recorder. Recorder marker files on the card (MHL/CSV sound
+    reports, SDINFO.JSON) are an independent, authoritative signal. With no real
+    recorder evidence we return the generic "Unknown_Recorder".
     """
-    # Check the folder itself and ancestors
-    search_names = [audio_folder.name] + [p.name for p in audio_folder.parents]
+    # Card's OWN name only (NOT ancestors — finding #10).
+    own = _recorder_from_name(audio_folder.name)
+    if own:
+        return own
 
-    for name in search_names:
-        m = _SD_RECORDER_PATTERN.search(name)
-        if m:
-            return m.group(1).replace('-', '').replace(' ', '')
-        m = _ZAXCOM_RECORDER_PATTERN.search(name)
-        if m:
-            return m.group(1).replace(' ', '')
-        m = _TRACKE_PATTERN.search(name)
-        if m:
-            return "TrackE"
-
-    # Check child folders (recorder card often named like "833 SD1")
+    # Immediate CHILD folder names only (recorder card often named like "833 SD1").
     try:
         for child in audio_folder.iterdir():
             if child.is_dir():
-                m = _SD_RECORDER_PATTERN.search(child.name)
-                if m:
-                    return m.group(1).replace('-', '').replace(' ', '')
-                m = _ZAXCOM_RECORDER_PATTERN.search(child.name)
-                if m:
-                    return m.group(1).replace(' ', '')
-                m = _TRACKE_PATTERN.search(child.name)
-                if m:
-                    return "TrackE"
+                child_model = _recorder_from_name(child.name)
+                if child_model:
+                    return child_model
     except OSError:
         pass
 
@@ -1262,14 +1397,24 @@ def _detect_recorder_model(audio_folder: Path) -> str:
     if has_sd_csv:
         return "SoundDevices"
 
-    # Check for SDINFO.JSON in subdirectories
+    # Check for SDINFO.JSON in subdirectories — an authoritative Sound Devices
+    # marker file ON the card (finding #10: a real recorder signal, not an
+    # ancestor name guess).
     for root, dirs, files in os.walk(str(audio_folder)):
         if "SDINFO.JSON" in files or "SDINFO.json" in files:
-            # Sound Devices recorder — model is often in parent folder name
+            # The model may be in the SDINFO folder's parent name, but ONLY
+            # trust that name when it is WITHIN the card subtree — never reach
+            # up to the card's own parent/ancestor (finding #10).
             sd_folder = Path(root).parent
-            m = _SD_RECORDER_PATTERN.search(sd_folder.name)
-            if m:
-                return m.group(1).replace('-', '').replace(' ', '')
+            try:
+                within = (sd_folder == audio_folder
+                          or sd_folder.is_relative_to(audio_folder))
+            except (ValueError, AttributeError):
+                within = False
+            if within:
+                m = _SD_RECORDER_PATTERN.search(sd_folder.name)
+                if m:
+                    return m.group(1).replace('-', '').replace(' ', '')
             return "SoundDevices"
         # Don't recurse too deep — prune subdirs instead of breaking
         if len(Path(root).relative_to(audio_folder).parts) > 3:
@@ -1281,13 +1426,19 @@ def _detect_recorder_model(audio_folder: Path) -> str:
 def _find_audio_folders(
     input_path: str,
     exclude_paths: Optional[List[str]] = None,
+    blocked_out: Optional[List[dict]] = None,
 ) -> List[dict]:
     """
     Scan for audio folders containing WAV/BWF files.
     exclude_paths: list of absolute paths to skip (e.g., video card folders).
+    blocked_out: if provided, receives {source, reason, ...} dicts for audio
+      folders whose subtree is NOT pure audio (contains video or unclassified
+      media) so the caller can surface them instead of moving them
+      (findings #11 #15). Such folders are NEVER returned as movable results.
     Returns list of dicts with keys: path, recorder_model, reel, date, file_count
     """
     results = []
+    blocked = blocked_out if blocked_out is not None else []
     input_dir = Path(input_path).resolve()
     exclude_resolved = [Path(p).resolve() for p in (exclude_paths or [])]
 
@@ -1324,20 +1475,30 @@ def _find_audio_folders(
         audio_path = Path(audio_dir).resolve()
 
         # Find the "card root" — the roll folder or the highest folder
-        # that's still within the input path and contains audio
+        # that's still within the input path and contains audio.
+        #
+        # PURITY GATE (findings #11 #15): never adopt an ancestor whose subtree
+        # contains VIDEO or unclassified media. A reel-named ancestor like A001/
+        # that also holds an undetected/corrupt video clip must NOT be engulfed
+        # and moved into Audio/. We only walk UP onto a reel/recorder-named
+        # ancestor when that ancestor's whole subtree is pure audio + sidecars;
+        # otherwise we stop and keep the lower, pure level.
         card_root = audio_path
         for parent in audio_path.parents:
             if parent == input_dir or not parent.is_relative_to(input_dir):
                 break
-            # Check if this parent has a sound-roll or reel-like name
-            if (_SOUND_ROLL_PATTERN.match(parent.name)
-                    or _REEL_PATTERN.match(parent.name)):
+            is_reel = bool(_SOUND_ROLL_PATTERN.match(parent.name)
+                           or _REEL_PATTERN.match(parent.name)
+                           or _SD_RECORDER_PATTERN.search(parent.name))
+            if not is_reel:
+                continue
+            # Only adopt this ancestor if its ENTIRE subtree is pure audio.
+            if _check_subtree_purity(str(parent), AUDIO_EXTENSIONS) is None:
                 card_root = parent
                 break
-            # Also check for recorder model in folder name (e.g., "833 SD1")
-            if _SD_RECORDER_PATTERN.search(parent.name):
-                card_root = parent
-                break
+            # Impure ancestor (holds video / unclassified media): do not engulf
+            # it. Stop walking up and keep the deepest pure level we have.
+            break
 
         # Skip if already processed as part of a higher-level folder
         skip = False
@@ -1349,6 +1510,27 @@ def _find_audio_folders(
         if skip:
             continue
         processed_roots.add(str(card_root))
+
+        # FINAL PURITY GATE (findings #11 #15): even after scoping the walk-up,
+        # the chosen card_root subtree must be ONLY audio + sidecars before we
+        # plan a wholesale move of it. If it still holds video or unclassified
+        # media (e.g. the audio sits directly in a reel folder beside an
+        # undetected clip), refuse to move it and surface it as blocked.
+        impurity = _check_subtree_purity(str(card_root), AUDIO_EXTENSIONS)
+        if impurity is not None:
+            reason = ("unclassified-media"
+                      if impurity == _PURITY_UNKNOWN
+                      else "audio folder contains video media")
+            blocked.append({
+                "source": str(card_root),
+                "destination": "",
+                "media_type": "audio",
+                "camera_model": "",
+                "reel": card_root.name,
+                "date": "",
+                "reason": reason,
+            })
+            continue
 
         # Extract metadata
         recorder = _detect_recorder_model(card_root)
@@ -1411,19 +1593,64 @@ def _find_audio_folders(
     return results
 
 
+# Raw stills extensions → likely manufacturer. These count as photos in their
+# normal structures regardless of DCIM (mirrors PhotoDetector._RAW_EXT_MAP).
+_RAW_STILLS_EXT_MAP = {
+    '.cr2': 'Canon', '.cr3': 'Canon', '.arw': 'Sony',
+    '.nef': 'Nikon', '.raf': 'Fujifilm', '.orf': 'Olympus',
+}
+# Bare image extensions that ONLY count as photos inside a DCIM stills
+# structure (mirrors PhotoDetector: a random .jpg/.heic/.dng without structure
+# is not a photo). .dng outside DCIM is a CinemaDNG / drone raw motion frame,
+# NOT a still (finding #14).
+_DCIM_ONLY_PHOTO_EXT = {'.jpg', '.jpeg', '.heif', '.heic', '.dng'}
+# Extensions that may legitimately ride along inside a photo card root.
+_PHOTO_PURE_OK = PHOTO_EXTENSIONS | SIDECAR_EXTENSIONS
+
+
+def _is_photo_file(filename: str, in_dcim: bool) -> bool:
+    """Mirror PhotoDetector.collect_evidence (finding #14):
+      - raw stills (.cr2/.cr3/.arw/.nef/.raf/.orf) → photo anywhere
+      - .jpg/.jpeg/.heif/.heic/.dng → photo ONLY inside a DCIM structure
+    A .dng numbered sequence OUTSIDE DCIM is video-style motion, never a photo.
+    """
+    if filename.startswith('.'):
+        return False
+    ext = os.path.splitext(filename)[1].lower()
+    if ext in _RAW_STILLS_EXT_MAP:
+        return True
+    if ext in _DCIM_ONLY_PHOTO_EXT:
+        return in_dcim
+    return False
+
+
 def _find_photo_folders(
     input_path: str,
     exclude_paths: List[str] = None,
+    blocked_out: Optional[List[dict]] = None,
 ) -> List[dict]:
     """
     Find folders containing photos under the input path.
     Returns list of dicts with path, camera_model, date, file_count.
 
-    Photos are identified by extension (.jpg, .heic, .cr2, .arw, etc.)
-    in known camera structures (DCIM) or as standalone photo folders.
+    Photos mirror PhotoDetector's stance (finding #14): raw stills count
+    anywhere; .jpg/.heic/.dng only inside DCIM. A folder of .dng frames OUTSIDE
+    DCIM (CinemaDNG / drone raw motion) is NOT a photo move and is left for the
+    video pipeline.
+
+    card_root scoping (finding #12): for a photo under {X}/DCIM/100XXX/, the
+    card_root is the DCIM folder itself — or DCIM's immediate parent ONLY when
+    that parent contains nothing but DCIM. Never the grandparent with unrelated
+    siblings (notes/, deliverables/). The chosen card_root subtree is validated
+    to contain only photos + sidecars; otherwise it is scoped down to the
+    photo-bearing folder, or blocked.
+
+    blocked_out: receives {source, reason, ...} dicts for photo card roots that
+    cannot be safely scoped to a pure-photo subtree (findings #12 #15).
     """
     input_dir = Path(input_path).resolve()
     exclude = {str(Path(p).resolve()) for p in (exclude_paths or [])}
+    blocked = blocked_out if blocked_out is not None else []
     results = []
     seen_roots: set = set()
 
@@ -1441,53 +1668,96 @@ def _find_photo_folders(
                                  'PRIVATE')]
 
         root_path = Path(root)
+        in_dcim = root_path.name == "DCIM" or any(
+            p.name == "DCIM" for p in root_path.parents
+        )
 
-        # Check if this folder contains photo files
-        photo_files = [
-            f for f in files
-            if not f.startswith('.')
-            and Path(f).suffix.lower() in PHOTO_EXTENSIONS
-        ]
-
+        # Check if this folder contains real photo files (DCIM-aware — #14).
+        photo_files = [f for f in files if _is_photo_file(f, in_dcim)]
         if not photo_files:
             continue
 
-        # Find the card root for this photo folder
+        # Find the card root for this photo folder (finding #12).
+        # Default: the photo-bearing folder itself.
+        photo_folder = root_path
         card_root = root_path
-        # If in or under DCIM, the card root is the parent of DCIM
+        # Locate the DCIM folder in this path (self or an ancestor).
+        dcim_dir = None
         if root_path.name == "DCIM":
-            card_root = root_path.parent
+            dcim_dir = root_path
         else:
             for parent in root_path.parents:
                 if parent.name == "DCIM":
-                    card_root = parent.parent
+                    dcim_dir = parent
                     break
+        if dcim_dir is not None:
+            # Scope to DCIM itself, NOT its grandparent. Climb to DCIM's
+            # immediate parent ONLY when that parent holds nothing but DCIM
+            # (the card is a pure stills card), so we never drag unrelated
+            # siblings (notes/, deliverables/) into Photos/.
+            #
+            # The climb decision is EXHAUSTIVE about siblings (HOLE 1): we climb
+            # ONLY when the parent holds literally nothing but DCIM. ANY other
+            # sibling entry — including a hidden (dot) or ``*_Proxy`` dir that
+            # could stash media — blocks the climb, because climbing would
+            # os.rename that sibling into Photos/. (.DS_Store is the sole
+            # ignorable entry.)
+            card_root = dcim_dir
+            dcim_parent = dcim_dir.parent
+            try:
+                other_entries = [
+                    e for e in dcim_parent.iterdir()
+                    if e.name != "DCIM" and e.name != ".DS_Store"
+                ]
+                only_dcim = (not other_entries
+                             and dcim_parent.is_relative_to(input_dir))
+            except OSError:
+                only_dcim = False
+            if only_dcim:
+                card_root = dcim_parent
 
-        # Skip if already handled as video card
+        # Skip if already handled as video card / unclassified-media exclusion.
         if str(card_root.resolve()) in exclude:
             continue
         if str(card_root) in seen_roots:
             continue
+
+        # PURITY GATE (findings #12 #15): the card_root we move wholesale must
+        # contain ONLY photos + sidecars. If a wider card_root (the only-DCIM
+        # parent) is impure, scope down to DCIM; if DCIM/photo_folder is still
+        # impure, refuse to move and surface as blocked.
+        if _check_subtree_purity(str(card_root), _PHOTO_PURE_OK) is not None:
+            scoped = dcim_dir if dcim_dir is not None else photo_folder
+            if scoped != card_root and \
+                    _check_subtree_purity(str(scoped), _PHOTO_PURE_OK) is None:
+                card_root = scoped
+            else:
+                impurity = _check_subtree_purity(str(card_root), _PHOTO_PURE_OK)
+                reason = ("unclassified-media"
+                          if impurity == _PURITY_UNKNOWN
+                          else "photo folder contains video media")
+                blocked.append({
+                    "source": str(card_root),
+                    "destination": "",
+                    "media_type": "photo",
+                    "camera_model": "",
+                    "reel": card_root.name,
+                    "date": "",
+                    "reason": reason,
+                })
+                seen_roots.add(str(card_root))
+                continue
+
+        if str(card_root.resolve()) in exclude or str(card_root) in seen_roots:
+            continue
         seen_roots.add(str(card_root))
 
-        # Determine camera model from raw extension
+        # Determine camera model from raw extension.
         camera_model = "Unknown"
         for f in photo_files:
-            ext = Path(f).suffix.lower()
-            if ext in ('.cr2', '.cr3'):
-                camera_model = "Canon"
-                break
-            elif ext == '.arw':
-                camera_model = "Sony"
-                break
-            elif ext == '.nef':
-                camera_model = "Nikon"
-                break
-            elif ext == '.raf':
-                camera_model = "Fujifilm"
-                break
-            elif ext == '.orf':
-                camera_model = "Olympus"
+            mfr = _RAW_STILLS_EXT_MAP.get(os.path.splitext(f)[1].lower())
+            if mfr:
+                camera_model = mfr
                 break
 
         date = _extract_date_from_ancestors(card_root)
@@ -1532,6 +1802,43 @@ _GENERIC_CARD_NAMES = frozenset({
     'nikon', 'sony', 'card', 'memory card', 'sd card',
 })
 
+# A camera-model token shape: letters then digits, with an optional trailing
+# model qualifier (e.g. "C400", "C500Mk2", "R5C", "FX30", "A7S3", "C70").
+# Used to tighten the DIT {Letter}_{Model} mismatch rule so editor/organizational
+# suffixes (Selects, RoughCut, MAIN, BROLL, Day1, 001) are NOT treated as a
+# (wrong) camera model and collapsed to card_id (findings #36 #70).
+_MODEL_TOKEN_PATTERN = re.compile(
+    r'^[A-Za-z]{1,6}\d{1,4}([A-Za-z]{1,3}\d{0,2})?$'
+)
+# Known cinema body names that are pure-alpha (no digit) but ARE real models.
+_PURE_ALPHA_MODELS = frozenset({
+    'alexa', 'amira', 'venice', 'raptor', 'komodo', 'helium',
+    'monstro', 'gemini', 'dragon', 'epic', 'weapon', 'pocket',
+})
+# Common editor/organizational suffixes that look model-shaped but are NOT
+# camera models (e.g. "Day1", "Cam1"). Never collapse these to card_id.
+_NON_MODEL_SUFFIX_WORDS = frozenset({
+    'day1', 'day2', 'day3', 'day4', 'day5', 'cam1', 'cam2', 'cam3',
+    'roll1', 'roll2', 'set1', 'set2', 'take1', 'take2', 'v1', 'v2',
+})
+
+
+def _looks_like_camera_model(token: str) -> bool:
+    """True iff `token` looks like a real camera-model identifier (finding
+    #36/#70). A genuine model has letters+digits (C400, C500Mk2, R5C, FX30) or
+    is a known pure-alpha cinema body (ALEXA, VENICE). Editor labels (Selects,
+    RoughCut, MAIN, BROLL, Day1) are NOT models, so the {Letter}_{Model}
+    DIT-mismatch rename must not fire on them.
+    """
+    t = token.strip().lower()
+    if not t:
+        return False
+    if t in _NON_MODEL_SUFFIX_WORDS:
+        return False
+    if t in _PURE_ALPHA_MODELS:
+        return True
+    return bool(_MODEL_TOKEN_PATTERN.match(t))
+
 
 def _get_clean_card_name(
     card_path: Path, card_id: str, camera_label: str = "",
@@ -1573,15 +1880,21 @@ def _get_clean_card_name(
             return card_id
 
     # Check for DIT naming pattern: {Letter}_{Model} or {Letter}_CAM_{Model}
-    # (e.g., "A_C400", "B_CAM_C500"). If the embedded model doesn't match
-    # the detected camera, the DIT mislabeled it — use card_id instead.
+    # (e.g., "A_C400", "B_CAM_C500"). Only treat this as a DIT model label —
+    # and only rename to card_id on a GENUINE model mismatch — when the embedded
+    # token actually LOOKS like a camera model (findings #36 #70). Editor /
+    # organizational suffixes ("A_Selects", "A_ROLL", "A_BTS", "A_Day1", "A_001")
+    # are NOT models, so they are preserved as distinct folder names rather than
+    # all collapsing onto the same card_id and merging distinct offloads.
     if camera_label:
         dit_model_match = re.match(
             r'^[A-Z]_(?:CAM_)?(.+)$', folder_name, re.IGNORECASE
         )
         if dit_model_match:
             dit_model = dit_model_match.group(1)
-            if dit_model.upper() not in camera_label.upper():
+            if (_looks_like_camera_model(dit_model)
+                    and dit_model.upper() not in camera_label.upper()):
+                # Genuine wrong-model DIT label → use the card_id reel.
                 return card_id
 
     # If the folder name doesn't start with the card ID + separator,
@@ -1624,6 +1937,83 @@ def _make_review_item(card: CardInfo) -> dict:
     }
 
 
+def _find_unclassified_media_folders(
+    input_path: str,
+    card_paths: List[str],
+) -> List[Tuple[str, str]]:
+    """Unclassified-media safety net (finding #15).
+
+    Compute, INDEPENDENTLY of the card scan, the set of folders that directly
+    contain VIDEO or unknown/foreign media but are NOT part of any detected
+    camera card (corrupt clips, new/unsupported codecs, .mov files with no
+    Blackmagic marker or ALE that the detectors returned None for).
+
+    These folders must be kept out of the audio/photo walk-ups (so a stray
+    companion .wav/.jpg cannot drag the unrecognized video into Audio/ or
+    Photos/) and surfaced as blocked so the user sees them instead of having
+    them silently swept or left to cleanup.
+
+    A `.dng` file that is NOT under a /DCIM/ ancestor is treated as foreign
+    motion media (CinemaDNG / drone raw sequence — HOLE 2), so a folder of bare
+    `.dng` frames with no DCIM and no companion is surfaced here instead of
+    silently dropping out of the pipeline. Raw stills and DCIM `.dng` are still
+    legitimate photos and are NOT flagged.
+
+    Pure-audio and pure-photo folders are intentionally NOT flagged here — they
+    are handled (with their own purity gates) by the audio/photo passes.
+
+    Returns a sorted list of (absolute_folder_path, reason) tuples.
+    """
+    input_dir = Path(input_path).resolve()
+    card_resolved = [Path(p).resolve() for p in card_paths]
+    # .dng is a legitimate photo ONLY inside DCIM; treat it as foreign here so
+    # the DCIM check below decides. Everything else photo/audio stays allowed.
+    allowed = (AUDIO_EXTENSIONS | PHOTO_EXTENSIONS) - {'.dng'}
+    flagged: Dict[str, str] = {}
+
+    for root, dirs, files in os.walk(input_path):
+        root_path = Path(root).resolve()
+        # Mirror the finders' pruning of non-media housekeeping dirs.
+        dirs[:] = [d for d in dirs
+                   if not d.startswith('.')
+                   and not d.endswith('_Proxy')
+                   and not d.endswith('_Reports')]
+
+        # Skip anything inside a detected video card tree — that media is
+        # already accounted for and will be moved as a video card.
+        if any(root_path == cp or root_path.is_relative_to(cp)
+               for cp in card_resolved):
+            continue
+
+        in_dcim = root_path.name == "DCIM" or any(
+            p.name == "DCIM" for p in root_path.parents
+        )
+
+        # Does THIS folder directly hold disqualifying media (video or
+        # unknown/foreign)? Audio-only and photo-only folders return None via
+        # their allowed sets, so they are not flagged.
+        reason = None
+        for f in files:
+            ext = os.path.splitext(f)[1].lower()
+            if ext == '.dng':
+                # A .dng OUTSIDE DCIM is a motion frame, not a still (HOLE 2).
+                if not in_dcim and not f.startswith('.'):
+                    reason = "unclassified-media: dng-sequence"
+                    break
+                continue  # DCIM .dng is a real photo — not flagged.
+            cls = _file_purity_class(f, allowed)
+            if cls is not None:  # _PURITY_VIDEO or _PURITY_UNKNOWN
+                reason = "unclassified-media"
+                break
+        if reason is not None:
+            # Prefer the most specific reason if a folder hits both.
+            if (str(root_path) not in flagged
+                    or reason != "unclassified-media"):
+                flagged[str(root_path)] = reason
+
+    return sorted(flagged.items())
+
+
 def build_reorganize_plan(
     input_path: str,
     cards: List[CardInfo],
@@ -1653,6 +2043,18 @@ def build_reorganize_plan(
         scan_path=str(input_dir),
     )
 
+    # Offload-identity collisions (findings #23 #36 #70): cards that share the
+    # same (camera_type, card_id) from different folders are separate offloads
+    # of the SAME logical card. Even when our DIT-name cleaner keeps their
+    # folder names distinct (so no destination collides), routing both
+    # automatically risks merging/confusing two distinct media sets. Per the
+    # fail-safe principle we BLOCK these and surface them for user
+    # disambiguation rather than guess-and-move.
+    _identity_groups: Dict[Tuple[str, str], int] = defaultdict(int)
+    for _c in cards:
+        if not getattr(_c, "needs_review", False):
+            _identity_groups[(_c.camera_type, _c.card_id)] += 1
+
     # --- Video cards ---
     for card in cards:
         card_path = Path(card.card_folder)
@@ -1665,6 +2067,29 @@ def build_reorganize_plan(
             plan.warnings.append(
                 f"Card '{card.card_id}' ({card.camera_type}) needs review "
                 f"before it can be reorganized: {card.review_reason}"
+            )
+            continue
+
+        # SAFETY GATE (findings #23 #36 #70): multiple offloads of the same
+        # card identity → block both for disambiguation. Never silently move
+        # two distinct offloads of one reel.
+        if _identity_groups.get((card.camera_type, card.card_id), 0) > 1:
+            plan.blocked.append({
+                "source": str(card_path),
+                "destination": "",
+                "media_type": "video",
+                "camera_model": card.camera_label or card.camera_type,
+                "reel": card.card_id,
+                "date": "",
+                "reason": "offload-collision (multiple offloads of the same "
+                          "card identity — requires disambiguation)",
+            })
+            plan.warnings.append(
+                f"BLOCKED offload collision: multiple '{card.card_id}' "
+                f"({card.camera_type}) cards from different folders "
+                f"(e.g. '{card_path.name}'). These appear to be separate "
+                f"offloads of the same card and must be disambiguated before "
+                f"reorganizing — none will be moved."
             )
             continue
 
@@ -1768,29 +2193,112 @@ def build_reorganize_plan(
                 file_count=_count_files_in_tree(str(reports_folder)),
             ))
 
-    # --- Audio folders (exclude video card paths to avoid double-targeting) ---
+    # --- Unclassified-media safety net (finding #15) ---
+    # Folders holding video / unknown media that no detected card covers must be
+    # kept out of the audio & photo walk-ups (so a stray companion file can't
+    # drag the unrecognized video into Audio/ or Photos/) and surfaced as
+    # blocked. They are added to the exclude set below alongside the video cards.
     video_card_paths = [str(Path(c.card_folder)) for c in cards]
-    audio_folders = _find_audio_folders(input_path, exclude_paths=video_card_paths)
+    unclassified = _find_unclassified_media_folders(
+        input_path, video_card_paths
+    )
+    for uf, reason in unclassified:
+        plan.blocked.append({
+            "source": uf,
+            "destination": "",
+            "media_type": "unknown",
+            "camera_model": "",
+            "reel": Path(uf).name,
+            "date": "",
+            "reason": reason,
+        })
+        plan.warnings.append(
+            f"Unclassified media in '{Path(uf).name}' was not moved "
+            f"({reason}). Review manually."
+        )
+
+    walkup_exclude = video_card_paths + [uf for uf, _r in unclassified]
+
+    # --- Audio folders (exclude video card + unclassified media paths) ---
+    # blocked_out collects audio folders whose subtree is not pure audio
+    # (findings #11 #15) — those are appended to plan.blocked, never moved.
+    audio_blocked: List[dict] = []
+    audio_folders = _find_audio_folders(
+        input_path, exclude_paths=walkup_exclude, blocked_out=audio_blocked
+    )
+    for ab in audio_blocked:
+        plan.blocked.append(ab)
+        plan.warnings.append(
+            f"Audio folder '{ab['reel']}' was not moved ({ab['reason']}). "
+            f"Review manually."
+        )
 
     # MP3-only folders from a recorder's second SD card won't have recorder
-    # clues in their path. Match them to a known recorder on the same date.
-    # First pass: collect known recorders by date.
-    known_by_date: Dict[str, str] = {}
+    # clues in their path. Match each MP3 companion to a SPECIFIC recorder by
+    # comparing basename stems / reel numbers to that recorder's WAV stems —
+    # NOT by date alone (findings #13 #42). When the date has multiple recorders
+    # and stems don't disambiguate, the companion is left as Unknown_Recorder
+    # with a warning rather than being silently attributed to the first.
+    #
+    # First pass: index known recorders by date with their WAV/BWF stems.
+    #   date → list of (recorder_model, set_of_stems)
+    known_by_date: Dict[str, List[Tuple[str, set]]] = defaultdict(list)
     for af in audio_folders:
         if af["recorder_model"] != "Unknown_Recorder" and af["date"]:
-            known_by_date.setdefault(af["date"], af["recorder_model"])
-
-    # Second pass: fix unknowns and build moves.
-    for af in audio_folders:
-        if af["recorder_model"] == "Unknown_Recorder" and af["date"]:
-            all_mp3 = all(
-                os.path.splitext(f)[1].lower() == '.mp3'
-                for root, _, files in os.walk(af["path"])
-                for f in files if not f.startswith('.')
+            known_by_date[af["date"]].append(
+                (af["recorder_model"], _audio_stems_in_tree(af["path"],
+                                                            {'.wav', '.bwf'}))
             )
-            if all_mp3 and af["date"] in known_by_date:
-                af["recorder_model"] = known_by_date[af["date"]]
-                af["is_mp3_card"] = True
+
+    # Second pass: resolve all-MP3 unknown companion folders.
+    for af in audio_folders:
+        if af["recorder_model"] != "Unknown_Recorder" or not af["date"]:
+            continue
+        if af["date"] not in known_by_date:
+            continue
+        all_mp3 = all(
+            os.path.splitext(f)[1].lower() == '.mp3'
+            for root, _, files in os.walk(af["path"])
+            for f in files if not f.startswith('.')
+        )
+        if not all_mp3:
+            continue
+
+        recorders_today = known_by_date[af["date"]]
+        mp3_stems = _audio_stems_in_tree(af["path"], {'.mp3'})
+
+        # Score each recorder by stem overlap with the MP3 companion.
+        matches = [
+            (model, len(mp3_stems & stems))
+            for (model, stems) in recorders_today
+        ]
+        positive = [(model, n) for (model, n) in matches if n > 0]
+
+        if len(positive) == 1:
+            # Exactly one recorder's WAV stems overlap → confident match.
+            af["recorder_model"] = positive[0][0]
+            af["is_mp3_card"] = True
+        elif not positive and len(recorders_today) == 1:
+            # No stem overlap, but only ONE recorder on this date → the
+            # date alone is unambiguous; safe to attribute.
+            af["recorder_model"] = recorders_today[0][0]
+            af["is_mp3_card"] = True
+        else:
+            # 2+ recorders share the date and stems don't disambiguate (no
+            # overlap, or a tie). Do NOT guess — leave as Unknown_Recorder MP3
+            # and warn for review (findings #13 #42).
+            af["is_mp3_card"] = True
+            log.info(
+                "MP3 companion '%s' on %s could not be matched to a specific "
+                "recorder (%d recorders share the date, stems ambiguous); "
+                "leaving as Unknown_Recorder MP3.",
+                Path(af["path"]).name, af["date"], len(recorders_today),
+            )
+            plan.warnings.append(
+                f"MP3 companion '{Path(af['path']).name}' could not be matched "
+                f"to a specific recorder ({len(recorders_today)} recorders on "
+                f"{af['date']}). Filed under Unknown_Recorder — review manually."
+            )
 
     for af in audio_folders:
         date = af["date"] or "Unknown_Date"
@@ -1840,7 +2348,18 @@ def build_reorganize_plan(
             ))
 
     # --- Photo folders ---
-    photo_folders = _find_photo_folders(input_path, exclude_paths=video_card_paths)
+    # photo_blocked collects photo card roots whose subtree is not pure photo
+    # (findings #12 #14 #15) — appended to plan.blocked, never moved.
+    photo_blocked: List[dict] = []
+    photo_folders = _find_photo_folders(
+        input_path, exclude_paths=walkup_exclude, blocked_out=photo_blocked
+    )
+    for pb in photo_blocked:
+        plan.blocked.append(pb)
+        plan.warnings.append(
+            f"Photo folder '{pb['reel']}' was not moved ({pb['reason']}). "
+            f"Review manually."
+        )
     for pf_info in photo_folders:
         date = pf_info["date"] or "Unknown_Date"
         photo_path = Path(pf_info["path"])
