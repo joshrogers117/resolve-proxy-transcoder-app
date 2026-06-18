@@ -17,6 +17,8 @@ A native macOS SwiftUI app that automates proxy transcoding for DaVinci Resolve 
 ## Project Structure
 
 ```
+tests/                                    # stdlib unittest harness (synthetic fixtures, no real media)
+docs/audit/                               # AUDIT-FINDINGS.md, IMPLEMENTATION-PLAN.md (hardening audit + plan)
 ProxyTranscoder/
 ├── project.yml                          # xcodegen spec — run `xcodegen generate` after changes
 ├── ProxyTranscoder.xcodeproj/           # Generated — do NOT edit directly
@@ -52,6 +54,10 @@ xcodebuild -scheme ProxyTranscoder -configuration Debug build
 Or open `ProxyTranscoder.xcodeproj` in Xcode and Cmd+R.
 
 Requires: Xcode, macOS 14+, Python 3 (for the bridge subprocess), DaVinci Resolve Studio (must be running for preflight/render).
+
+## Fail-Safe Design Principle (governing principle)
+
+**When detection is not certain, the engine STOPS and surfaces the card for user review instead of guessing and moving media.** Refusing to move is recoverable; moving wrong footage is not. This principle governs detection, reorganization, and proxy scoping below — every ambiguity resolves toward "do nothing and ask" rather than "guess and act". Concretely it shows up as: the needs-review confidence gate, blocked (not auto-suffixed) destination collisions, subtree-purity gates on audio/photo walk-ups, validated dates, and label sanitization.
 
 ## Camera Detection Design
 
@@ -91,6 +97,20 @@ classify_media_file(path, context)
 
 **Confidence levels:** `definitive` > `strong` > `inferred` > `unresolved`. Conflicts (multiple camera types at same confidence) produce `conflicting` with candidates list.
 
+### Needs-Review Confidence Gate
+
+The engine no longer blindly trusts `detection.camera_label`. `_evaluate_card_review(card)` (called during scan after grouping) flags a card `needs_review` — **and the planner EXCLUDES needs-review cards from auto-moves** — when ANY of:
+- detection confidence is `conflicting`, or below `strong`/`definitive`;
+- the label is a bare generic ecosystem token (`GENERIC_ECOSYSTEM_LABELS` set: `RED`, `Blackmagic`, `Canon`, `Canon_MXF`/`MP4`/`CRM`, `Sony`, `ARRI`, `Photo`, `Unknown`, `Unknown_Recorder`) — we can't safely name a model folder;
+- the label is single-letter / junk (e.g. a Resolve "Camera A" unit letter — never a real model);
+- its clips disagree on refined model (distinct per-clip `camera_type`).
+
+Each flagged card carries `review_reason`, `suggested_label`, and `candidates` for the UI. Resolution is via user **camera assignments**: `apply_card_assignments(cards, assignments)` keys choices by **card source path** (not `card_id`, which collides across offloads), runs `sanitize_label` on the user's label, clears `needs_review` for assigned cards, and collision re-checks run again after assignment so an assignment that creates a new collision still ends up blocked. Assignments flow Swift → bridge → `build_reorganize_plan` / `execute_reorganize` / render. A card blocked for a NON-identity safety reason (unclassified-media / contains-video) requires explicit `confirm=true`, not just a label.
+
+### Label Sanitization
+
+`sanitize_label(label, fallback)` — any camera/recorder label that becomes a destination path component passes through here first (header/metadata/Resolve-derived labels are untrusted). It strips path separators and `..` traversal, removes ASCII control chars, collapses whitespace to `_`, charset-restricts to `[A-Za-z0-9 _.+-]`, trims, caps to 40 chars, and falls back to the ecosystem token if the result is empty. Labels can never become path traversal or overlong folder names.
+
 **Detector caches** are stored in a shared `context` dict passed through the scan, not module-level globals. This includes ALE file cache, ALE directory cache, MIF cache, and Blackmagic MOV cache.
 
 **Model maps must be ordered longest-first** to prevent substring shadowing (e.g., "ALEXA Mini LF" before "ALEXA Mini", "V-RAPTOR XL" before "V-RAPTOR"). Model maps live inside each detector class as `MODEL_MAP`.
@@ -99,14 +119,18 @@ classify_media_file(path, context)
 
 Cards are grouped by `(camera_label, card_id, card_folder)` — the `card_folder` component prevents merging separate offloads that share a reel ID. Collision detection flags when multiple cards share `(camera_type, card_id)` from different folders, adding `offload_index` and `collision_warning` to the card.
 
-### Proxy Status Detection
+### Proxy Status Detection (per-card scoping)
 
-Proxy detection is **card-scoped** — each card is checked against its specific `_Proxy` folder (derived from `_find_camera_type_folder()`), not a global stem match. Status is one of:
-- `"complete"` — all clips have proxies → skipped at preflight
+Proxy folders are derived through **one shared helper** — `derive_proxy_dir` / `_assign_proxy_dirs` / `_proxy_base_dir` — used identically by detection, cleanup, AND render, for **both** sibling and custom-root output modes, with case-safe disambiguation so two distinct cards never share a proxy dir. Because detection, cleanup, and render all agree on the directory, `cleanup_partial_proxies()` can never delete another card's proxies.
+
+`output_mode` / `output_base` now thread all the way into preflight (not just render), so existing-proxy detection runs against the ACTUAL chosen destination. Status is one of:
+- `"complete"` — every clip has a usable proxy → skipped at preflight. A proxy counts as usable only if a stem-matching file is `>= 8KB` (`_MIN_PROXY_BYTES`) AND its mtime is `>= source` mtime (a zero-byte / truncated / stale same-name file does NOT mark a card complete).
 - `"partial"` — some clips have proxies → existing proxies cleaned, full re-render
 - `"none"` — no proxies found
 
-`cleanup_partial_proxies()` deletes only proxy files whose stems match clips in the card, scoped to that card's proxy folder.
+`cleanup_partial_proxies()` deletes only proxy files whose stems match clips in the card, scoped to that card's own derived `_Proxy` folder.
+
+**`UseUniqueFilenames` is `False`** — per-card proxy directories already prevent cross-card filename collisions, and keeping source stems intact keeps post-render stem verification accurate.
 
 ## Footage Reorganization Design
 
@@ -119,22 +143,26 @@ Proxy detection is **card-scoped** — each card is checked against its specific
 
 **Plan → Execute → Undo workflow:**
 1. `build_reorganize_plan()` computes all source → destination mappings without moving anything
-2. `execute_reorganize()` moves folders via `os.rename` (atomic, same-filesystem only), writes `_reorganize_log.json`
-3. `undo_reorganize()` reads the log and reverses all moves, recreating any cleaned-up directories
+2. `execute_reorganize()` moves folders via `os.rename` (atomic, same-filesystem only), writing a crash-safe transactional `_reorganize_log.json` (see below)
+3. `undo_reorganize()` reads the log and reverses moves, recreating only the directories the reorg created
 
-**Conflict detection** — duplicate destinations are detected and reported as `ReorgConflict` objects with `conflict_type` (duplicate_card, duplicate_report, cross_type). Currently auto-suffixed for safety, but conflicts are surfaced in the Swift UI for user review. The preview tree groups reel nodes by destination folder name (not `move.reel`), so auto-suffixed duplicate offloads appear as separate entries.
+**Crash-safe transactional log** — `_reorganize_log.json` is **VERSION 2** (`REORG_LOG_VERSION = 2`). The FULL planned move list is written (`status="in_progress"`, every move `pending`) and fsync'd BEFORE the first `os.rename`. Each move flips `moving` → `done`/`failed`, and a `created_dirs` list tracks directories the reorg made. Every log write is atomic: temp file in the same dir → `flush()` + `os.fsync()` → `os.replace()` → directory fsync, so on-disk state is always a complete previous-or-next version, never a torn write. `undo_reorganize` runs from a partial/`in_progress` (or `failed`/`complete`/`cancelled`) log, reverses only `done` moves in reverse order, REFUSES to clobber an occupied source, and recreates only `created_dirs`. It also reads VERSION 1 logs (falls back to `cleaned_dirs`).
 
-**Photo folder detection** — `_find_photo_folders()` finds folders containing photo files (`.cr2`, `.arw`, `.heic`, `.jpg`, etc.) in known structures (DCIM) or standalone. Photos are reorganized under `Photos/` but never proxied.
+**Collision handling — BLOCK, don't auto-suffix.** Duplicate destinations are detected with **case-insensitive keys** (`os.path.normcase` + `casefold` so case-only variants collide on APFS/HFS+) and reported as `ReorgConflict` (`conflict_type`: `duplicate_card`, `duplicate_report`, `cross_type`). `duplicate_card` / `cross_type` / offload-identity collisions are **BLOCKED** (added to `plan.blocked`, excluded from executable `plan.moves`) for user disambiguation — they are NO LONGER silently auto-suffixed. Only the harmless `duplicate_report` case auto-suffixes. **Self-nested moves** (destination inside the source) are blocked (`_is_self_nested_move`). An **unclassified-media safety net** blocks folders containing unknown media from being engulfed by the audio/photo walk-ups (surfaced as `plan.blocked` with reason `unclassified-media` / `contains-video`).
+
+**Photo folder detection** — `_find_photo_folders()` finds folders containing photo files (`.cr2`, `.arw`, `.heic`, `.jpg`, etc.) in known structures (DCIM) or standalone. Photos are reorganized under `Photos/` but never proxied. The photo `card_root` is scoped to the DCIM/photo subtree (not an over-broad parent), and a `.dng` only counts as a photo when it sits under a `/DCIM/` ancestor (otherwise it's treated as foreign media, not a photo).
 
 **Report folder detection** — only moves card-level `_Reports` siblings (e.g., `CanonA_0003_Reports`), not DIT wrapper-level reports (e.g., `B001_jobname_date_Reports`). The wrapper reports belong to the offload job, not the camera card.
 
-**MP3 companion card detection** — audio recorders like the Sound Devices 833 write MP3 copies to a second SD card. These folders contain only `.mp3` files and lack recorder clues in their path. They're matched to a known recorder on the same date and labeled as `{recorder} MP3` (e.g., `833 MP3`).
+**Audio/photo subtree-purity safety** — the recorder model is derived ONLY from the card's own name + immediate-child names (+ on-card marker files like MHL/CSV sound reports), NEVER from ancestors / job / volume. Audio and photo walk-ups never adopt a subtree that contains video or unclassified media — `_check_subtree_purity()` descends into `*_Proxy` and hidden dirs so an impure subtree can't sneak past. Impure ancestors/roots are surfaced as `plan.blocked` rather than engulfed.
+
+**MP3 companion card detection** — audio recorders like the Sound Devices 833 write MP3 copies to a second SD card. These folders contain only `.mp3` files and lack recorder clues in their path. They're matched to a known recorder by **clip stem / reel overlap** (the WAV and its MP3 mirror share the same scene/take stem) — NOT by date — and labeled `{recorder} MP3` (e.g., `833 MP3`). Ambiguous/no-overlap companions stay `Unknown_Recorder`.
 
 **Job name inference** — strips common DIT suffixes like "Backup", "Master", "Copy" from volume names. When the input is a subfolder of a volume (e.g., `/Volumes/BACKUP/ado_5982_paypal-webinar`), checks the folder's own name first. Falls back to searching children.
 
 **Anti-nesting** — when the detected job name matches the input folder name, `root_path = input_dir` (no nested job folder). `scan_path` is stored in the plan to decouple cleanup walk from `root_path`. This handles template-structured drives where the scan target IS the job folder.
 
-**Date extraction** — walks up ancestor folders looking for `YYYY_MM_DD` or `YYYYMMDD` patterns. Falls back to YYMMDD embedded in clip filenames (e.g., `A001C001_260203N5_CANON.CRM` → `20260203`), using the earliest date across all clips in a card to handle timezone drift. Last resort: file modification time.
+**Date extraction (validated)** — all date tokens are validated by `_parse_valid_date(y, m, d)`: a real calendar date with year in `[2000, now+1]`. Tokens are matched only at non-digit boundaries so serial numbers, resolutions (`3840`), and phone numbers can't be mistaken for dates; 2-digit years map to `20YY` then validate. Per-card priority: (1) earliest VALID clip-filename date after outlier removal — `_select_date_after_outlier_removal` drops candidates more than 3 days from the median, discarding a single battery-reset / mis-clocked clip; (2) else the nearest VALID ancestor folder-name date; (3) last resort, earliest mtime across ALL clips. A card's `_Reports` move reuses its video move's date.
 
 **Card name mismatch detection** — when a DIT folder name follows the `{Letter}_{Model}` pattern (e.g., `A_C400`) and the embedded model doesn't match the CRM/XML-detected camera, the folder is renamed to the card_id (e.g., `A001`). Correctly labeled folders are kept as-is.
 
@@ -144,7 +172,7 @@ Two modes for proxy output, selectable at preflight:
 - **Sibling** (default): `{CameraFolder}/../{CameraFolder}_Proxy/` — proxies next to source
 - **Custom Root**: `{CustomPath}/{CameraFolder}_Proxy/` — for LucidLink or other destinations
 
-The `output_mode` parameter flows from Swift → bridge.py → `render_proxies()`.
+The `output_mode` / `output_base` parameters flow from Swift → bridge.py → preflight AND `render_proxies()`. Both modes resolve their `_Proxy` directory through the single shared `_proxy_base_dir` / `derive_proxy_dir` helper (see Proxy Status Detection), so detection, cleanup, and render always agree on the destination.
 
 **Custom output validation** — when the user selects a custom folder, `validateCustomOutput()` checks directory existence, writability (via test file create/delete), and available disk space against the preflight estimate. The render button is gated by `canStartRender` which incorporates validation state.
 
@@ -157,6 +185,8 @@ The `output_mode` parameter flows from Swift → bridge.py → `render_proxies()
 - **PythonBridge uses a reader thread** (not async I/O on FileHandle) — continuously reads stdout, dispatches responses by request ID. This allows concurrent requests (e.g., cancel during render).
 - **Python bridge runs render in a thread** — main loop stays free to handle interrupt methods (cancel, check_resolve).
 - **`_streaming_active` is set in the main loop before spawning any streaming thread** (render, reorganize, undo) — prevents TOCTOU double-execution.
+- **Reorg runs on a NON-daemon thread with graceful teardown** — `bridge.py` keeps a `_reorg_thread` reference and installs a SIGTERM handler + `atexit` backstop (`_graceful_teardown`) that sets `_cancel_reorg`, lets the in-flight move finish, flushes the durable log, and joins the thread before exit. `cancel` works mid-reorg: `execute_reorganize` checks `_cancel_reorg` BETWEEN moves (never mid-rename) and flushes the log before honoring it. The transactional log makes an abrupt kill recoverable; this makes a graceful app-quit actually graceful.
+- **Scan surfaces unreadable subtrees** — `os.walk(onerror=...)` records permission/I/O failures into `get_scan_warnings()` (instead of silently dropping that subtree's media) and the warnings are surfaced at preflight, so an incomplete scan is never reported as a clean success.
 - **Card-level labels are refreshed after preflight** — when Resolve metadata refines clip camera types, the card's `camera_type` and `camera_label` are updated to match. Only overwrites if the card still has a generic classification (e.g., "Canon_MXF", not already "C400").
 - **Render FPS uses Resolve's own ETA** — `frames_remaining / (EstimatedTimeRemainingInMs / 1000)`. Resolve 20 does NOT return `TimeTakenToRenderInMs`; only `EstimatedTimeRemainingInMs` and `CompletionPercentage`. Calculating from elapsed time underreports due to startup overhead.
 - **Never `print()` to stdout in the Python engine** — all output to stdout is JSON protocol. Use `log.info()` (goes to stderr) for diagnostics. The `bridge.py` debug log file (`~/Desktop/proxy-transcoder-debug.log`) is non-fatal — if the Desktop is unwritable, file logging is silently skipped.
@@ -166,7 +196,7 @@ The `output_mode` parameter flows from Swift → bridge.py → `render_proxies()
 
 ## Known Design Issues
 
-- **`clip.camera_type` holds a model label** (e.g., "C300Mk3") while **`card.camera_type` holds an ecosystem type** (e.g., "Canon_MXF") until preflight, then also becomes a model label. Same field name, different semantics. Be careful when using `camera_type` — check whether you need the ecosystem type or the display label.
+- **`clip.camera_type` holds a model label** (e.g., "C300Mk3") while **`card.camera_type` holds an ecosystem type** (e.g., "Canon_MXF") until preflight (or until a user assignment), then also becomes a model label. Same field name, different semantics. Be careful when using `camera_type` — check whether you need the ecosystem type or the display label. The `GENERIC_ECOSYSTEM_LABELS` set is what the review gate uses to tell "still a bare ecosystem type" from "a real model".
 - **`CAMERA_STRUCTURES` dict is vestigial** — only used as a guard in the Resolve metadata fallback path. The real detection logic is in `detectors.py`.
 
 ## Related Projects
@@ -190,6 +220,16 @@ echo '{"id":1,"method":"ping","params":{}}' | python3 ProxyTranscoder/Resources/
 
 echo '{"id":1,"method":"scan","params":{"path":"/path/to/cards"}}' | python3 ProxyTranscoder/Resources/PythonBridge/bridge.py
 ```
+
+## Testing (synthetic-fixture harness)
+
+A synthetic-fixture test harness lives in `tests/` (stdlib `unittest`). Tests build temp dirs with tiny stub media via `fixtures.py` — they **never touch real footage**. Run:
+
+```bash
+python3 -m unittest discover -s tests   # currently 148 tests
+```
+
+Suites: `test_detection`, `test_misidentification`, `test_assignments`, `test_dates`, `test_proxy_scan`, `test_reorg_safety`, `test_safety`, `test_longtail`. The audit findings, implementation plan, and coverage map live in `docs/audit/` (`AUDIT-FINDINGS.md`, `IMPLEMENTATION-PLAN.md`).
 
 ## Distribution (Phase 3 — not yet implemented)
 

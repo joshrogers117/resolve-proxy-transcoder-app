@@ -1152,7 +1152,7 @@ class SonyDetector(BaseDetector):
             # C001C001_260203PUM01.XML) contains <Device manufacturer="Sony"
             # modelName="ILME-FX3"/> which definitively identifies the camera.
             ext = file_path.suffix.lower()
-            if ext in ('.mp4', '.mxf'):
+            if ext in ('.mp4', '.mxf', '.mov'):
                 model = self._detect_model_from_clip_xml(file_path)
                 if model:
                     evidence.append(DetectionEvidence(
@@ -1162,6 +1162,30 @@ class SonyDetector(BaseDetector):
                         camera_type="Sony",
                         camera_label=model,
                     ))
+                    return evidence
+
+                # Stripped XDROOT/M4ROOT drive (finding #57): the path markers
+                # are gone, but a Sony MEDIAPRO.XML may still sit at the card
+                # root. Surface the clip as Sony rather than dropping it — STRONG
+                # if a model resolves, otherwise INFERRED ecosystem so the
+                # needs_review gate flags it for user assignment.
+                is_sony_mp, mp_model = self._find_sony_mediapro(file_path, context)
+                if is_sony_mp:
+                    if mp_model:
+                        evidence.append(DetectionEvidence(
+                            method="sidecar",
+                            source=f"MEDIAPRO.XML (no path marker): systemKind → {mp_model}",
+                            confidence="strong",
+                            camera_type="Sony",
+                            camera_label=mp_model,
+                        ))
+                    else:
+                        evidence.append(DetectionEvidence(
+                            method="sidecar",
+                            source="MEDIAPRO.XML (no path marker, model unresolved)",
+                            confidence="inferred",
+                            camera_type="Sony",
+                        ))
                     return evidence
             return []
 
@@ -1301,22 +1325,106 @@ class SonyDetector(BaseDetector):
             mediapro = clip_dir.parent.parent / "M4ROOT" / "MEDIAPRO.XML"
         if not mediapro.exists():
             return None
+        is_sony, model = self._parse_sony_mediapro(mediapro)
+        return model if is_sony else None
 
+    def _find_sony_mediapro(self, file_path: Path, context: dict) -> Tuple[bool, Optional[str]]:
+        """Find a Sony MEDIAPRO.XML near a clip and confirm it parses as a Sony
+        media profile (finding #57).
+
+        Searches the clip's own folder and a small bound of ancestors for a
+        MEDIAPRO.XML (case-insensitive). DITs that strip the /M4ROOT//XDROOT/
+        path markers commonly leave MEDIAPRO.XML at the card root, so without
+        this an XDROOT-origin clip would surface NO Sony evidence and be
+        silently dropped from the scan.
+
+        Returns (is_sony_mediapro, model):
+          - is_sony_mediapro: True only when the XML positively parses as a Sony
+            media profile (Sony mediaprofile schema / <System> element) — same
+            discipline as the clip-XML hijack guard, so a non-Sony MXF that
+            happens to sit near an unrelated XML is NOT claimed as Sony.
+          - model: friendly label if systemKind resolves, else None.
+
+        Cached per folder via the shared 'sony_mediapro_cache' context dict.
+        """
+        folder_key = str(file_path.parent)
+        cache = context.setdefault('sony_mediapro_cache', {})
+        if folder_key in cache:
+            return cache[folder_key]
+
+        result = (False, None)
+        search_dir = file_path.parent
+        # Clip folder + up to 3 ancestors (covers stripped XDROOT/M4ROOT layouts
+        # where MEDIAPRO.XML lives at the card root, without scanning the whole
+        # volume).
+        for _ in range(4):
+            if search_dir is None:
+                break
+            mediapro = None
+            try:
+                for f in search_dir.iterdir():
+                    if f.is_file() and f.name.lower() == 'mediapro.xml':
+                        mediapro = f
+                        break
+            except OSError:
+                pass
+            if mediapro is not None:
+                is_sony, model = self._parse_sony_mediapro(mediapro)
+                if is_sony:
+                    result = (True, model)
+                    break
+            parent = search_dir.parent
+            if parent == search_dir:
+                break
+            search_dir = parent
+
+        cache[folder_key] = result
+        return result
+
+    def _parse_sony_mediapro(self, mediapro: Path) -> Tuple[bool, Optional[str]]:
+        """Parse a MEDIAPRO.XML and confirm it is a Sony media profile.
+
+        Returns (is_sony_mediapro, model). The document is accepted as Sony only
+        when its root is a Sony <mediaprofile> (namespace contains sony /
+        mediaprofile) OR it contains a <System systemKind=...> element — the
+        positive Sony signal — to avoid claiming Sony for an unrelated XML.
+        """
         try:
             import xml.etree.ElementTree as ET
             tree = ET.parse(str(mediapro))
             root = tree.getroot()
-            ns = {'sony': 'http://xmlns.sony.net/pro/metadata/mediaprofile'}
-            sys_el = root.find('.//sony:System', ns)
-            if sys_el is None:
-                sys_el = root.find('.//System')
+
+            root_tag = root.tag
+            root_local = root_tag.rsplit('}', 1)[-1] if '}' in root_tag else root_tag
+            root_ns = ''
+            if root_tag.startswith('{'):
+                root_ns = root_tag[1:root_tag.index('}')]
+            root_is_mediaprofile = (
+                root_local.lower() == 'mediaprofile'
+                or 'mediaprofile' in root_ns.lower()
+                or 'xmlns.sony.net' in root_ns.lower()
+            )
+
+            # Find the <System> element (namespace-agnostic).
+            sys_el = None
+            for el in root.iter():
+                t = el.tag
+                local = t.rsplit('}', 1)[-1] if '}' in t else t
+                if local == 'System':
+                    sys_el = el
+                    break
+
+            if not root_is_mediaprofile and sys_el is None:
+                return (False, None)
+
+            model = None
             if sys_el is not None:
                 kind = sys_el.get('systemKind', '')
                 if kind:
-                    return self.MODEL_MAP.get(kind, kind)
+                    model = self.MODEL_MAP.get(kind, kind)
+            return (True, model)
         except Exception:
-            pass
-        return None
+            return (False, None)
 
     def add_resolve_evidence(self, camera_str: str, cam_type: str, result: CameraDetectionResult) -> bool:
         if cam_type != "Sony" and cam_type not in self.MODEL_MAP.values():

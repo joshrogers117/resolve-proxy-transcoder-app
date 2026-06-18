@@ -452,6 +452,82 @@ def make_sony_unmodeled_card(root, reel="C001", folder_name=None):
     return card
 
 
+def make_stripped_sony_mediapro_card(root, reel="C001", model="ILME-FX6",
+                                     folder_name=None, ext=".mxf",
+                                     mediapro_in_ancestor=False):
+    """A STRIPPED Sony layout (finding #57): a video clip plus a Sony
+    MEDIAPRO.XML, but NO /M4ROOT/ or /XDROOT/ path marker.
+
+    A DIT re-organized an XDROOT/M4ROOT offload, removing the path markers but
+    leaving MEDIAPRO.XML beside (or a near-ancestor of) the clip. Without #57
+    such a clip surfaces NO Sony evidence and is silently dropped from the scan.
+
+    Layout (``mediapro_in_ancestor=False`` — default):
+        {folder_name}/{reel}C001_260203PU{ext}
+        {folder_name}/MEDIAPRO.XML            (Sony <mediaprofile>, systemKind)
+
+    Layout (``mediapro_in_ancestor=True`` — markers stripped, clips nested):
+        {folder_name}/MEDIAPRO.XML
+        {folder_name}/clips/{reel}C001_260203PU{ext}
+
+    ``model`` is the systemKind written into MEDIAPRO.XML (an ILME-/PXW-/MPC-…
+    key the detector maps to a friendly label). Pass ``model=None`` to write a
+    Sony <mediaprofile> with NO systemKind — the clip must still be claimed Sony,
+    but only as the inferred ecosystem (no resolvable model).
+
+    Returns the card folder path (``{folder_name}``).
+    """
+    card = _mkdir(os.path.join(root, folder_name or f"{reel}_offload"))
+    clip_dir = _mkdir(os.path.join(card, "clips")) if mediapro_in_ancestor else card
+    header = (b"\x06\x0e\x2b\x34" + _FILLER if ext == ".mxf"
+              else b"\x00\x00\x00\x18ftypmp42" + _FILLER)
+    _write_bytes(os.path.join(clip_dir, f"{reel}C001_260203PU{ext}"), header)
+
+    if model is None:
+        # Genuine Sony media profile, but no body/systemKind to resolve.
+        xml = (
+            '<?xml version="1.0"?>\n'
+            '<mediaprofile xmlns="http://xmlns.sony.net/pro/metadata/mediaprofile">\n'
+            '  <Contents/>\n'
+            '</mediaprofile>\n'
+        )
+    else:
+        xml = (
+            '<?xml version="1.0"?>\n'
+            '<mediaprofile xmlns="http://xmlns.sony.net/pro/metadata/mediaprofile">\n'
+            f'  <System systemKind="{model}"/>\n'
+            '</mediaprofile>\n'
+        )
+    _write_text(os.path.join(card, "MEDIAPRO.XML"), xml)
+    return card
+
+
+def make_clip_with_foreign_mediapro(root, reel="A001", folder_name=None,
+                                    ext=".mxf"):
+    """A NON-Sony clip sitting next to a file literally NAMED ``MEDIAPRO.XML``
+    that is NOT a Sony media profile (finding #57 hijack guard).
+
+    The XML has a non-Sony root and no <System systemKind=...> element, so the
+    stripped-Sony fallback must NOT claim the clip as Sony. Cinema-named .mxf so
+    ARRI may emit an inferred guess; the contract here is purely: NOT Sony.
+
+    Returns the card folder path.
+    """
+    card = _mkdir(os.path.join(root, folder_name or reel))
+    header = (b"\x06\x0e\x2b\x34" + _FILLER if ext == ".mxf"
+              else b"\x00\x00\x00\x18ftypmp42" + _FILLER)
+    _write_bytes(os.path.join(card, f"{reel}C001_240612_R1XY{ext}"), header)
+    # Same FILENAME as a Sony media profile, but unrelated content.
+    xml = (
+        '<?xml version="1.0"?>\n'
+        '<playlist xmlns="http://example.com/arbitrary">\n'
+        '  <item ref="something.mp4"/>\n'
+        '</playlist>\n'
+    )
+    _write_text(os.path.join(card, "MEDIAPRO.XML"), xml)
+    return card
+
+
 def make_mxf_with_foreign_m01_xml(root, reel="A001", folder_name=None):
     """An .mxf with a coincidental {stem}M01.XML that is NOT a Sony NRT XML
     (finding #28 hijack guard).

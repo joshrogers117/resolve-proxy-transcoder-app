@@ -447,5 +447,128 @@ class UnitLetterRejectionGuardTests(unittest.TestCase):
             BlackmagicDetector(), "Blackmagic", "Blackmagic")
 
 
+# ===========================================================================
+# (#57) Stripped Sony layout — MEDIAPRO.XML with no /M4ROOT//XDROOT/ marker
+# ===========================================================================
+
+class StrippedSonyMediaproTests(unittest.TestCase):
+    """Finding #57 — a clip with a Sony MEDIAPRO.XML in its own folder (or a
+    near ancestor) but NO /M4ROOT/ or /XDROOT/ path marker must be classified
+    Sony (strong if systemKind resolves a model, else inferred ecosystem) rather
+    than returning None and being silently dropped.
+
+    Counterpart hijack guard (same discipline as the #28 clip-XML guard): a
+    NON-Sony clip with no Sony markers — including one sitting next to a foreign
+    XML that merely happens to be named MEDIAPRO.XML — must NOT be claimed Sony.
+    """
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="ptx_sony57_")
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def _assert_no_path_marker(self, card):
+        # Guard the premise of #57: the fixture really has NO M4ROOT/XDROOT.
+        for _r, dirs, _files in os.walk(card):
+            for d in dirs:
+                self.assertNotIn(d.upper(), ("M4ROOT", "XDROOT"),
+                                 "fixture unexpectedly contains a Sony path "
+                                 "marker — the #57 premise is broken")
+
+    # --- (1) positive: stripped Sony is detected, not dropped ---
+
+    def test_stripped_sony_mediapro_with_model_is_strong_sony(self):
+        # systemKind="ILME-FX6" resolves to a model → Sony / FX6 / strong.
+        card = fx.make_stripped_sony_mediapro_card(
+            self.root, model="ILME-FX6", ext=".mxf", folder_name="C001_offload")
+        self._assert_no_path_marker(card)
+        res = classify_media_file(_first_media(card, {".mxf"}), {})
+        self.assertIsNotNone(res, "stripped Sony clip must not be dropped (#57)")
+        self.assertEqual(res.camera_type, "Sony")
+        self.assertEqual(res.camera_label, "FX6")
+        self.assertEqual(res.confidence, "strong")
+
+    def test_stripped_sony_mediapro_mp4_is_sony(self):
+        card = fx.make_stripped_sony_mediapro_card(
+            self.root, model="ILME-FX3", ext=".mp4", folder_name="C002_offload")
+        res = classify_media_file(_first_media(card, {".mp4"}), {})
+        self.assertIsNotNone(res)
+        self.assertEqual(res.camera_type, "Sony")
+        self.assertEqual(res.camera_label, "FX3")
+
+    def test_stripped_sony_mediapro_in_ancestor_is_sony(self):
+        # MEDIAPRO.XML at the card root, clip nested one level down.
+        card = fx.make_stripped_sony_mediapro_card(
+            self.root, model="ILME-FX6", ext=".mov",
+            folder_name="C003_offload", mediapro_in_ancestor=True)
+        self._assert_no_path_marker(card)
+        res = classify_media_file(_first_media(card, {".mov"}), {})
+        self.assertIsNotNone(res, "ancestor MEDIAPRO must still classify (#57)")
+        self.assertEqual(res.camera_type, "Sony")
+        self.assertEqual(res.camera_label, "FX6")
+
+    def test_stripped_sony_mediapro_without_model_is_inferred_sony(self):
+        # A genuine Sony <mediaprofile> but NO systemKind: the clip must still be
+        # surfaced as Sony — as the inferred ecosystem so the needs_review gate
+        # flags it — never dropped.
+        card = fx.make_stripped_sony_mediapro_card(
+            self.root, model=None, ext=".mp4", folder_name="C004_offload")
+        res = classify_media_file(_first_media(card, {".mp4"}), {})
+        self.assertIsNotNone(res, "unresolved-model stripped Sony must not drop")
+        self.assertEqual(res.camera_type, "Sony")
+        # No body resolved → bare ecosystem label, inferred confidence.
+        self.assertEqual(res.camera_label, "Sony")
+        self.assertEqual(res.confidence, "inferred")
+
+    # --- (2) hijack guards: no over-claim ---
+
+    def test_cinema_mxf_without_mediapro_is_not_sony(self):
+        # A cinema-named .mxf with no Sony markers must NOT be claimed Sony.
+        card = fx._mkdir(os.path.join(self.root, "A001"))
+        fx._write_bytes(
+            os.path.join(card, "A001C001_240612_R1XY.mxf"),
+            b"\x06\x0e\x2b\x34" + b"\x00" * 4096)
+        res = classify_media_file(_first_media(card, {".mxf"}), {})
+        if res is not None:
+            self.assertNotEqual(
+                res.camera_type, "Sony",
+                "a cinema .mxf with no MEDIAPRO was over-claimed as Sony (#57)")
+
+    def test_plain_clip_no_markers_is_not_sony(self):
+        # A plain non-cinema clip with no markers and no MEDIAPRO must not be
+        # claimed Sony (here it is dropped entirely — None — which is fine).
+        card = fx._mkdir(os.path.join(self.root, "exports"))
+        fx._write_bytes(os.path.join(card, "render_final.mp4"),
+                        b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 4096)
+        res = classify_media_file(_first_media(card, {".mp4"}), {})
+        if res is not None:
+            self.assertNotEqual(res.camera_type, "Sony")
+
+    def test_foreign_xml_named_mediapro_does_not_hijack(self):
+        # A non-Sony XML that merely happens to be NAMED MEDIAPRO.XML must NOT
+        # make a nearby non-Sony clip classify as Sony.
+        card = fx.make_clip_with_foreign_mediapro(
+            self.root, reel="A001", folder_name="A001", ext=".mxf")
+        res = classify_media_file(_first_media(card, {".mxf"}), {})
+        if res is not None:
+            self.assertNotEqual(
+                res.camera_type, "Sony",
+                "a foreign MEDIAPRO.XML hijacked a non-Sony clip into Sony (#57)")
+
+    def test_plain_clip_near_foreign_mediapro_is_not_sony(self):
+        # Plain (non-cinema) clip + foreign MEDIAPRO.XML → not Sony (and in fact
+        # not claimed at all).
+        card = fx._mkdir(os.path.join(self.root, "misc"))
+        fx._write_bytes(os.path.join(card, "export.mp4"),
+                        b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 4096)
+        fx._write_text(
+            os.path.join(card, "MEDIAPRO.XML"),
+            '<?xml version="1.0"?>\n<playlist xmlns="http://x/y"><i/></playlist>\n')
+        res = classify_media_file(_first_media(card, {".mp4"}), {})
+        if res is not None:
+            self.assertNotEqual(res.camera_type, "Sony")
+
+
 if __name__ == "__main__":
     unittest.main()
