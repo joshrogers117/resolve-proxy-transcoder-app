@@ -815,10 +815,15 @@ _REEL_PATTERN = re.compile(r'^([A-Z]\d{3,4})', re.IGNORECASE)
 # Sound roll pattern: "Sound Roll 001" etc.
 _SOUND_ROLL_PATTERN = re.compile(r'^Sound Roll\s+(\d+)', re.IGNORECASE)
 
-# Date patterns found in folder names
-_DATE_UNDERSCORE = re.compile(r'(\d{4})_(\d{2})_(\d{2})')  # 2026_03_31
-_DATE_COMPACT = re.compile(r'(20\d{6})')                     # 20260331
-_DATE_DASHED = re.compile(r'(\d{4})-(\d{2})-(\d{2})')       # 2025-12-04
+# Date patterns found in folder names.
+#
+# All three are anchored to NON-DIGIT boundaries via (?<!\d) ... (?!\d) so an
+# 8-digit (or longer) run buried inside a larger digit string is NEVER read as
+# a date (findings #18 #43). e.g. "phone_2025551234" (10-digit run) and
+# "x12025060199" (11-digit run) yield no match.
+_DATE_UNDERSCORE = re.compile(r'(?<!\d)(\d{4})_(\d{2})_(\d{2})(?!\d)')  # 2026_03_31
+_DATE_COMPACT = re.compile(r'(?<!\d)(\d{4})(\d{2})(\d{2})(?!\d)')        # 20260331
+_DATE_DASHED = re.compile(r'(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)')       # 2025-12-04
 
 # YYMMDD date embedded in cinema camera clip filenames after card+clip ID:
 #   A001C001_260203N5_CANON.CRM        → 260203
@@ -1054,51 +1059,122 @@ def _count_files_in_tree(path: str) -> int:
     return count
 
 
+def _parse_valid_date(year: int, month: int, day: int) -> Optional[str]:
+    """
+    Return "YYYYMMDD" iff (year, month, day) is a real calendar date AND the
+    year is within a plausible shoot window (2000 .. current year + 1).
+    Otherwise return None.
+
+    This is the single validity gate for EVERY parsed date candidate — both
+    ancestor folder names and clip filenames route through it (findings #18 #19
+    #32 #33 #34 #43 #63 #64). It rejects:
+      - impossible calendar dates (month 55, day 80, Feb 30, Feb 29 non-leap)
+      - out-of-window years (2099, 1998)
+    """
+    max_year = datetime.now().year + 1
+    if year < 2000 or year > max_year:
+        return None
+    try:
+        datetime(year, month, day)
+    except ValueError:
+        return None
+    return f"{year:04d}{month:02d}{day:02d}"
+
+
 def _extract_date_from_ancestors(path: Path) -> Optional[str]:
     """
-    Walk up from a path looking for a date in folder names.
-    Returns YYYYMMDD format or None.
+    Walk up from a path looking for a VALID date in folder names.
+    Returns YYYYMMDD format or None. The nearest (most-specific) ancestor
+    with a valid date wins — the walk starts at `path` itself and moves up.
+
+    Every candidate is validated via _parse_valid_date (real calendar date +
+    plausible year window), so bogus tokens like 'Order_20255512' (month 55),
+    'serial_20999999' (year 2099) or resolution strings are rejected and the
+    walk continues (findings #18 #32 #43).
     """
     for parent in itertools.chain([path], path.parents):
         name = parent.name
-        # Try YYYY_MM_DD format
+        # Try YYYY_MM_DD format first (most explicit).
         m = _DATE_UNDERSCORE.search(name)
         if m:
-            return f"{m.group(1)}{m.group(2)}{m.group(3)}"
-        # Try YYYYMMDD format
+            d = _parse_valid_date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            if d:
+                return d
+        # Try compact YYYYMMDD format.
         m = _DATE_COMPACT.search(name)
         if m:
-            return m.group(1)
+            d = _parse_valid_date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            if d:
+                return d
     return None
 
+
+def _collect_valid_clip_dates(clips: list) -> List[str]:
+    """
+    Return the list of VALID "YYYYMMDD" dates parsed from clip filenames.
+
+    Cinema cameras embed YYMMDD in clip names after the card+clip ID:
+        A001C001_260203N5_CANON.CRM  →  260203  →  20260203
+
+    The 2-digit year is mapped to 20YY then validated via _parse_valid_date —
+    no 20XXXXXX value is hard-accepted blindly. '991231' → 2099 is rejected;
+    a YY beyond now+1 (e.g. '301231' → 2030 when now is 2026) is rejected
+    (findings #19 #63). Values may repeat (one per matching clip) so the
+    caller can compute a median for outlier removal.
+    """
+    dates: List[str] = []
+    for clip in clips:
+        m = _CLIP_DATE_PATTERN.search(clip.filename)
+        if not m:
+            continue
+        yymmdd = m.group(1)
+        year = 2000 + int(yymmdd[0:2])
+        month = int(yymmdd[2:4])
+        day = int(yymmdd[4:6])
+        d = _parse_valid_date(year, month, day)
+        if d:
+            dates.append(d)
+    return dates
+
+
+def _select_date_after_outlier_removal(dates: List[str]) -> Optional[str]:
+    """
+    From a list of valid "YYYYMMDD" dates, drop outliers then return the
+    EARLIEST survivor.
+
+    Algorithm (findings #19 #64):
+      1. If 0 dates → None; if 1 → that date.
+      2. Compute the MEDIAN date.
+      3. DROP any candidate more than 3 days from the median. This discards a
+         single battery-reset / mis-clocked clip (e.g. one 20000101 among many
+         20260203) while still tolerating timezone drift across midnight.
+      4. Return MIN (earliest) of the survivors.
+    """
+    if not dates:
+        return None
+    if len(dates) == 1:
+        return dates[0]
+
+    parsed = sorted(datetime.strptime(d, "%Y%m%d") for d in dates)
+    n = len(parsed)
+    median = parsed[n // 2] if n % 2 == 1 else parsed[(n // 2) - 1]
+
+    survivors = [
+        dt for dt in parsed
+        if abs((dt - median).days) <= 3
+    ]
+    if not survivors:  # defensive — median is always within 3 days of itself
+        survivors = parsed
+    return min(survivors).strftime("%Y%m%d")
 
 
 def _extract_date_from_clip_filenames(clips: list) -> Optional[str]:
     """
-    Extract the earliest recording date from clip filenames.
-
-    Cinema cameras embed YYMMDD in clip names after the card+clip ID:
-        A001C001_260203N5_CANON.CRM  →  260203  →  20260203
-        C001C001_260203PU.MP4        →  260203  →  20260203
-
-    Uses the earliest date across all clips, since timezone drift only
-    pushes dates forward — a camera set to UTC+1 in a US timezone will
-    show the next day for late-afternoon clips, but the first clips of
-    the shooting day are always correct.
+    Extract the shoot date from clip filenames: earliest VALID clip date after
+    outlier removal. See _collect_valid_clip_dates and
+    _select_date_after_outlier_removal (findings #18 #19 #63 #64).
     """
-    dates = set()
-    for clip in clips:
-        m = _CLIP_DATE_PATTERN.search(clip.filename)
-        if m:
-            yymmdd = m.group(1)
-            month = int(yymmdd[2:4])
-            day = int(yymmdd[4:6])
-            if 1 <= month <= 12 and 1 <= day <= 31:
-                dates.add(f"20{yymmdd}")
-
-    if dates:
-        return min(dates)
-    return None
+    return _select_date_after_outlier_removal(_collect_valid_clip_dates(clips))
 
 
 def _detect_recorder_model(audio_folder: Path) -> str:
@@ -1279,31 +1355,42 @@ def _find_audio_folders(
         date = _extract_date_from_ancestors(card_root)
 
         # Fallback: check MHL files for offload date (written by the
-        # Mac's clock, so reliable even if recorder clock was wrong)
+        # Mac's clock, so reliable even if recorder clock was wrong).
+        # The dashed date is validated as a real calendar date in a plausible
+        # year window before being accepted (findings #32 #43).
         if not date:
             try:
                 for _f in card_root.iterdir():
                     if _f.suffix.lower() == '.mhl':
                         m = _DATE_DASHED.search(_f.stem)
                         if m:
-                            date = f"{m.group(1)}{m.group(2)}{m.group(3)}"
-                            break
+                            d = _parse_valid_date(
+                                int(m.group(1)), int(m.group(2)), int(m.group(3))
+                            )
+                            if d:
+                                date = d
+                                break
             except OSError:
                 pass
 
-        # Last resort: use modification time of first audio file
+        # Last resort: EARLIEST modification time across ALL audio files on the
+        # card (not the first one by walk order — finding #34).
         if not date:
+            mtimes = []
             try:
                 for _r, _, _fs in os.walk(str(card_root)):
                     for _f in _fs:
                         if os.path.splitext(_f)[1].lower() in AUDIO_EXTENSIONS:
-                            mtime = os.path.getmtime(os.path.join(_r, _f))
-                            date = datetime.fromtimestamp(mtime).strftime('%Y%m%d')
-                            break
-                    if date:
-                        break
+                            try:
+                                mtimes.append(
+                                    os.path.getmtime(os.path.join(_r, _f))
+                                )
+                            except OSError:
+                                pass
             except OSError:
                 pass
+            if mtimes:
+                date = datetime.fromtimestamp(min(mtimes)).strftime('%Y%m%d')
 
         reel_match = _SOUND_ROLL_PATTERN.match(card_root.name)
         if reel_match:
@@ -1581,28 +1668,51 @@ def build_reorganize_plan(
             )
             continue
 
-        date = _extract_date_from_ancestors(card_path)
-
         # Reel: always use the card ID from the camera's own metadata.
         # DIT folder names (e.g., "B001_...") can contradict the camera's
         # actual unit designation (e.g., CanonA_0003 → card A, not B).
         # The card ID is authoritative because it comes from the camera itself.
         reel = card.card_id
 
-        if not date:
-            # Extract from clip filenames — cinema cameras embed YYMMDD
-            # in clip names (e.g., A001C001_260203N5_CANON.CRM → 20260203).
-            # Uses earliest date to handle timezone drift across midnight.
-            date = _extract_date_from_clip_filenames(card.clips)
+        # DATE SELECTION PRIORITY (findings #18 #19 #32 #33 #34 #39 #43 #63 #64).
+        # Compute the card's date ONCE here; it is reused for BOTH the video
+        # move and the card's report move below so they never split across
+        # different /YYYYMMDD/ folders (finding #39).
+        #
+        # Clips are the authoritative signal (many corroborating data points),
+        # so they win over ancestor folder names:
+        #   (a) earliest VALID clip-filename date after outlier removal
+        #   (b) else a VALID ancestor folder-name date (nearest wins)
+        #   (c) else the EARLIEST file mtime across ALL clips on the card
+        clip_date = _extract_date_from_clip_filenames(card.clips)
+        ancestor_date = _extract_date_from_ancestors(card_path)
+
+        if clip_date:
+            date = clip_date
+            # Surface (but do not act on) a clip/ancestor disagreement — the
+            # clip date is preferred because it is camera-authoritative.
+            if ancestor_date and ancestor_date != clip_date:
+                log.info(
+                    "Date disagreement for card %s: clip=%s ancestor=%s "
+                    "(using clip date)",
+                    card.card_id, clip_date, ancestor_date,
+                )
+        elif ancestor_date:
+            date = ancestor_date
+        else:
+            date = None
 
         if not date:
-            # Last resort: file modification time (unreliable after copying)
-            if card.clips:
+            # Last resort: earliest file modification time across ALL clips
+            # (not clips[0], which is traversal-order-dependent — finding #34).
+            mtimes = []
+            for _clip in card.clips:
                 try:
-                    mtime = os.path.getmtime(card.clips[0].path)
-                    date = datetime.fromtimestamp(mtime).strftime('%Y%m%d')
+                    mtimes.append(os.path.getmtime(_clip.path))
                 except OSError:
                     pass
+            if mtimes:
+                date = datetime.fromtimestamp(min(mtimes)).strftime('%Y%m%d')
 
         if not date:
             date = "Unknown_Date"

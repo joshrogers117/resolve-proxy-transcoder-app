@@ -281,6 +281,38 @@ def make_canon_crm_card(root, reel="A001", model="C400", folder_name=None,
     return card
 
 
+def make_canon_crm_multiclip_card(root, reel="A001", model="C400",
+                                  folder_name=None, clips=None):
+    """Canon CRM card with MULTIPLE clips for shoot-date inference tests.
+
+    ``clips`` is a list of (clip_suffix, embed_date_or_None) tuples, e.g.::
+
+        [("C001", "260203"), ("C002", "260203"), ("C003", "000101")]
+
+    Each clip is named ``{reel}{clip_suffix}_{embed_date}N5_CANON.CRM`` when an
+    embed_date is given (matching _CLIP_DATE_PATTERN), or
+    ``{reel}{clip_suffix}_CANON.CRM`` (NO embeddable date) when embed_date is
+    None. All clips share the same card_id (``reel``) so they group into one
+    card. Returns (card_path, [clip_file_paths]) so callers can os.utime the
+    individual files for mtime-fallback tests.
+    """
+    if clips is None:
+        clips = [("C001", "260203")]
+    card = _mkdir(os.path.join(root, folder_name or f"Canon{reel}"))
+    contents = _mkdir(os.path.join(card, "CONTENTS"))
+    clipdir = _mkdir(os.path.join(contents, "CLIPS001"))
+    header = b"RAW\x00Canon EOS " + model.encode("ascii") + b"\x00" + _FILLER
+    paths = []
+    for suffix, embed_date in clips:
+        if embed_date is None:
+            name = f"{reel}{suffix}_CANON.CRM"
+        else:
+            name = f"{reel}{suffix}_{embed_date}N5_CANON.CRM"
+        p = _write_bytes(os.path.join(clipdir, name), header)
+        paths.append(p)
+    return card, paths
+
+
 def make_canon_crm_card_long_header(root, reel="A001", folder_name=None):
     """Canon CRM whose header model string runs on without a NUL terminator
     (finding #6): 'EOS C400 SN12345 FW1.0.3.1 PROFILE-XYZ...'. The current
