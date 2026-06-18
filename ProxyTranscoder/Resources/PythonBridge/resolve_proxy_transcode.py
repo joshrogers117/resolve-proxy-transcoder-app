@@ -118,6 +118,21 @@ GENERIC_ECOSYSTEM_LABELS = frozenset({
     "Unknown_Recorder",
 })
 
+# Scan-time subtree-drop warnings (finding #47). os.walk swallows directory
+# listing errors (permission denied, I/O error on a flaky drive) and silently
+# skips that subtree — a data-COMPLETENESS hazard for irreplaceable footage.
+# We collect those failures here during scan and surface them at preflight so
+# the user learns the scan may be incomplete instead of seeing a false success.
+# Reset at the start of every scan; read (and serialized into warnings) by
+# run_preflight_checks.
+_LAST_SCAN_WARNINGS: List[str] = []
+
+
+def get_scan_warnings() -> List[str]:
+    """Return the subtree-drop warnings recorded by the most recent scan."""
+    return list(_LAST_SCAN_WARNINGS)
+
+
 # Characters allowed in a sanitized path-component label.
 _SANITIZE_ALLOWED = re.compile(r'[^A-Za-z0-9 _.+\-]')
 _SANITIZE_WS_RUN = re.compile(r'\s+')
@@ -221,6 +236,13 @@ class CardInfo:
     # Proxy status (Phase 3): "none", "partial", "complete"
     proxy_status: str = "none"
     proxy_folder: Optional[str] = None
+    # Per-card proxy disambiguation (Phase 4 — findings #24 #46 #49).
+    # When two distinct cards would otherwise resolve to the SAME camera-type
+    # "_Proxy" folder, each is assigned a unique subfolder name here so their
+    # proxies cannot overwrite each other and a partial cleanup of one cannot
+    # delete another card's proxies. None = the base "_Proxy" folder is already
+    # unique to this card (the common case) and no subfolder is used.
+    proxy_subfolder: Optional[str] = None
     # Needs-review gate (Phase 0 — findings #1 #15 #16 #17 #23 #31)
     # When True the engine refuses to auto-route this card during reorganize;
     # it is surfaced for user assignment instead of moving irreplaceable media.
@@ -246,6 +268,16 @@ class TimelineSpec:
     clips: List[MediaClip] = field(default_factory=list)
     is_mixed: bool = False  # True if card had multiple specs
     camera_folder: str = ""  # Path to the camera type folder for output routing
+    # Card identity carried through so render derives the SAME card-scoped proxy
+    # dir as detection/cleanup (findings #24 #46 #49).
+    card_folder: str = ""    # the card/offload folder this spec came from
+    offload_index: Optional[int] = None  # set when this card_id collided
+    # Pre-assigned proxy-disambiguation subfolder (mirrors CardInfo.proxy_subfolder).
+    proxy_subfolder: Optional[str] = None
+    # Final resolved proxy directory for the chosen output_mode/output_base,
+    # set by _finalize_spec_proxy_dirs() at render time so render uses exactly
+    # the directory detection/cleanup target.
+    proxy_dir: str = ""
 
     @property
     def timeline_name(self) -> str:
@@ -484,10 +516,26 @@ def scan_input_folder(input_path: str) -> List[CardInfo]:
     # Shared context for detector caches (ALE, MIF, Blackmagic MOV, etc.)
     detection_context: dict = {}
 
+    # finding #47: os.walk(onerror=None) silently drops a whole subtree when a
+    # directory can't be listed (permission denied, I/O error on a flaky
+    # external drive). For an irreplaceable-footage workflow that means media
+    # can go un-proxied while the scan reports success. Record every failure so
+    # it is SURFACED (as a preflight warning) instead of vanishing — but do NOT
+    # abort the whole scan over one bad subtree.
+    global _LAST_SCAN_WARNINGS
+    _LAST_SCAN_WARNINGS = []
+
+    def _on_walk_error(err: OSError):
+        failed_path = getattr(err, "filename", None) or str(err)
+        msg = (f"Could not read folder during scan: {failed_path} ({err}). "
+               f"Media under it may be MISSING from the proxy set.")
+        log.warning(msg)
+        _LAST_SCAN_WARNINGS.append(msg)
+
     # Step 1: Recursively find and classify all media files
     classified_files = []  # list of (file_path, CameraDetectionResult)
 
-    for root, dirs, files in os.walk(input_dir):
+    for root, dirs, files in os.walk(input_dir, onerror=_on_walk_error):
         # Skip hidden dirs, proxy dirs, report dirs
         dirs[:] = [d for d in dirs if not d.startswith('.')
                    and not d.endswith('_Proxy')
@@ -593,6 +641,10 @@ def scan_input_folder(input_path: str) -> List[CardInfo]:
     for card in cards:
         _evaluate_card_review(card)
 
+    # Assign card/offload-scoped proxy folders BEFORE detecting existing
+    # proxies, so two distinct cards never share one _Proxy folder (#24 #46 #49).
+    _assign_proxy_dirs(cards)
+
     # Check for already-proxied clips by scanning _Proxy folders
     _detect_existing_proxies(cards, input_dir)
 
@@ -697,83 +749,146 @@ def _evaluate_card_review(card: CardInfo) -> None:
         card.review_reason = ""
 
 
-def _detect_existing_proxies(cards: List[CardInfo], scan_dir: Path):
-    """
-    Card-scoped proxy detection.
+# A proxy file smaller than this is treated as not-a-real-proxy (zero-byte
+# stub, truncated/aborted render, placeholder). A real H.264 proxy of even a
+# few frames is comfortably larger than 8 KB. Used by the status sanity check
+# (findings #48 #77) so a coincidental or corrupt file never marks a card
+# "complete" and silently skips its footage.
+_MIN_PROXY_BYTES = 8 * 1024
 
-    For each card, finds the corresponding _Proxy folder (based on the camera type
-    folder) and checks how many clips already have proxy files. Sets proxy_status:
-    - "complete": all clips have proxies → skip this card
+
+def _acceptable_proxy_stems(clip: MediaClip) -> set:
+    """Return the set of proxy filename stems that legitimately satisfy this
+    clip.
+
+    Normally that is just the clip's display-name stem. For RED, scan strips the
+    `_NNN` segment suffix from `clip.filename` (canonical .RDC layout names the
+    spanned clip after the .RDC folder), but a LOOSE RED offload with no .RDC
+    wrapper makes Resolve name the proxy after the on-disk first segment
+    (`..._001.mov`). So also accept the original first-segment stem from
+    `clip.path` (finding #77) — otherwise good RED proxies are never detected
+    and the card is needlessly re-rendered every run.
+    """
+    stems = {Path(clip.filename).stem}
+    try:
+        stems.add(Path(clip.path).stem)
+    except Exception:
+        pass
+    return stems
+
+
+def _clip_mtime(clip: MediaClip) -> Optional[float]:
+    """Modification time of the clip's source file, or None if unavailable."""
+    try:
+        return os.path.getmtime(clip.path)
+    except OSError:
+        return None
+
+
+def _detect_existing_proxies(cards: List[CardInfo], scan_dir: Path,
+                             output_mode: str = "sibling",
+                             output_base: str = ""):
+    """
+    Card-scoped proxy detection, for the ACTUAL chosen output_mode/output_base.
+
+    For each card, finds the corresponding _Proxy folder and checks how many
+    clips already have a *usable* proxy file. Sets proxy_status:
+    - "complete": every clip has a usable proxy → skip this card
     - "partial": some clips have proxies → will clean & re-render all
     - "none": no proxies found
+
+    The proxy folder is derived from `derive_proxy_dir(card, output_mode,
+    output_base)` — the SAME helper render and cleanup use, with the SAME mode
+    inputs — so detection, cleanup, and render can never disagree on the
+    directory (findings #49, HOLE 4). The folder is card/offload scoped so two
+    distinct cards never share one proxy folder (#24 #46).
+
+    "complete" is decided by more than a filename-stem coincidence (#48 #77 +
+    HOLE 5): a candidate proxy must (a) exist, (b) be non-trivially sized, AND
+    (c) be at least as new as its source clip (a real proxy is rendered AFTER
+    the source exists). A stale/aborted/hand-placed same-name file therefore
+    cannot silently mark a card complete and skip its footage.
 
     Also maintains backward-compatible already_proxied/proxied_count fields.
     """
     for card in cards:
-        # Find the camera type folder for this card
-        cam_folder = _find_camera_type_folder(card)
-        if not cam_folder:
-            continue
-
-        cam_folder_path = Path(cam_folder)
-        proxy_folder = cam_folder_path.parent / f"{cam_folder_path.name}_Proxy"
-
-        # Also check scan_dir level as fallback
-        if not proxy_folder.exists():
-            proxy_folder = scan_dir / f"{cam_folder_path.name}_Proxy"
-        if not proxy_folder.exists():
-            # Try with camera_label as the folder name
-            proxy_folder = scan_dir / f"{card.camera_label}_Proxy"
+        # Canonical, card-scoped proxy folder for the chosen mode. This is the
+        # exact location render writes to and the only folder cleanup is ever
+        # allowed to touch — never a shared label-only folder.
+        proxy_folder = Path(derive_proxy_dir(card, output_mode, output_base))
         if not proxy_folder.exists():
             continue
 
-        # Collect proxy stems from this specific folder
-        proxy_stems = set()
+        # Collect proxy files (stem -> (size, mtime)) from this card's folder.
+        proxy_files: Dict[str, Tuple[int, float]] = {}
         try:
             for f in proxy_folder.iterdir():
                 if f.is_file() and f.suffix.lower() in ('.mov', '.mp4'):
-                    proxy_stems.add(f.stem)
+                    try:
+                        st = f.stat()
+                        proxy_files[f.stem] = (st.st_size, st.st_mtime)
+                    except OSError:
+                        proxy_files[f.stem] = (0, 0.0)
         except OSError:
             continue
 
-        if not proxy_stems:
+        if not proxy_files:
             continue
 
-        # Match card clips against proxies in this folder only
+        # Count clips that have a usable proxy: a stem match AND a real proxy —
+        # non-trivially-sized AND not older than the source clip. A coincidental,
+        # zero-byte, or stale same-name file does not count toward "complete"
+        # (#48 #77 + HOLE 5).
         matched = 0
+        usable = 0
         for clip in card.clips:
-            clip_stem = Path(clip.filename).stem
-            if clip_stem in proxy_stems:
+            stems = _acceptable_proxy_stems(clip)
+            hit = stems & proxy_files.keys()
+            if hit:
                 matched += 1
+                src_mtime = _clip_mtime(clip)
+                for s in hit:
+                    size, p_mtime = proxy_files[s]
+                    if size < _MIN_PROXY_BYTES:
+                        continue
+                    # Provenance: a real proxy is rendered after the source
+                    # exists, so its mtime must be >= the source's. If we cannot
+                    # read the source mtime, fall back to the size gate alone.
+                    if src_mtime is not None and p_mtime < src_mtime:
+                        continue
+                    usable += 1
+                    break
 
-        card.proxied_count = matched
+        card.proxied_count = usable
         card.proxy_folder = str(proxy_folder)
 
-        if matched >= card.clip_count and card.clip_count > 0:
+        if usable >= card.clip_count and card.clip_count > 0:
             card.proxy_status = "complete"
             card.already_proxied = True
             log.debug(f"Card {card.card_id} ({card.camera_label}): fully proxied "
-                      f"({matched}/{card.clip_count} in {proxy_folder.name})")
+                      f"({usable}/{card.clip_count} in {proxy_folder.name})")
         elif matched > 0:
+            # Some clips have a proxy present (even if a few are too small to be
+            # trusted) — clean & re-render the whole card to be safe.
             card.proxy_status = "partial"
             card.already_proxied = False
             log.debug(f"Card {card.card_id} ({card.camera_label}): partially proxied "
-                      f"({matched}/{card.clip_count} in {proxy_folder.name})")
+                      f"({usable} usable / {matched} present / {card.clip_count} "
+                      f"in {proxy_folder.name})")
 
 
-def cleanup_partial_proxies(card: CardInfo):
-    """
-    Delete all proxy files for a partially-proxied card before re-rendering.
-    Only deletes files whose stems match clips in this card.
-    """
-    if not card.proxy_folder or card.proxy_status != "partial":
-        return 0
+def _cleanup_proxy_dir(proxy_dir: Path, clips: List[MediaClip]) -> int:
+    """Delete only the proxy files in `proxy_dir` whose stem matches one of
+    `clips` (display-name or RED first-segment stem). Returns count deleted.
 
-    proxy_dir = Path(card.proxy_folder)
+    This is the shared, strictly clip-scoped deletion primitive used by both
+    preflight cleanup and render-time partial cleanup, so neither can ever
+    delete a file that does not belong to these clips (finding #24)."""
     if not proxy_dir.exists():
         return 0
-
-    clip_stems = {Path(c.filename).stem for c in card.clips}
+    clip_stems: set = set()
+    for c in clips:
+        clip_stems |= _acceptable_proxy_stems(c)
     deleted = 0
     for f in proxy_dir.iterdir():
         if f.is_file() and f.stem in clip_stems and f.suffix.lower() in ('.mov', '.mp4'):
@@ -782,6 +897,26 @@ def cleanup_partial_proxies(card: CardInfo):
                 deleted += 1
             except OSError as e:
                 log.warning(f"Failed to delete partial proxy {f}: {e}")
+    return deleted
+
+
+def cleanup_partial_proxies(card: CardInfo):
+    """
+    Delete partial proxy files for a partially-proxied card before re-rendering.
+
+    Card-scoped on two axes so it can NEVER delete another card's proxies
+    (finding #24):
+      1. it only ever looks inside `card.proxy_folder`, which is set by
+         `_detect_existing_proxies` to this card's own card/offload-scoped
+         `_Proxy` folder (`derive_proxy_dir`) — distinct cards have distinct
+         folders, so cleanup of card B cannot reach card A's directory; and
+      2. within that folder it only unlinks files whose stem matches one of
+         THIS card's clips (display-name or RED first-segment stem).
+    """
+    if not card.proxy_folder or card.proxy_status != "partial":
+        return 0
+
+    deleted = _cleanup_proxy_dir(Path(card.proxy_folder), card.clips)
 
     if deleted:
         log.info(f"Cleaned {deleted} partial proxies for {card.card_id} ({card.camera_label})")
@@ -3023,6 +3158,11 @@ def run_preflight_checks(cards: List[CardInfo], output_path: str,
     log.info("preflight: output_path=%r source_path=%r", output_path, source_path)
     result = PreflightResult()
 
+    # Surface any subtrees the scan could not read (finding #47) so the user
+    # learns the proxy set may be incomplete before rendering.
+    for w in get_scan_warnings():
+        result.add_warning(w)
+
     # Check output directory is writable (test on parent, don't create the dir itself)
     output_dir = Path(output_path)
     test_dir = output_dir.parent if not output_dir.exists() else output_dir
@@ -3316,8 +3456,12 @@ def _find_camera_type_folder(card: CardInfo) -> str:
             siblings = [d.name for d in parent.iterdir() if d.is_dir()]
         except OSError:
             break
-        has_proxy_siblings = any(s.endswith('_Proxy') for s in siblings)
-        if has_proxy_siblings:
+        # finding #46: only treat a "_Proxy" sibling as the boundary when it is
+        # THIS folder's own proxy sibling ("{current.name}_Proxy"). A stray,
+        # unrelated *_Proxy folder (e.g. a leftover top-level "OldCard_Proxy")
+        # must NOT make the walk stop at a shared parent — that would collapse
+        # every distinct card into one camera-type folder and one _Proxy folder.
+        if f"{current.name}_Proxy" in siblings:
             return str(current)
         # Check if parent name is a common project folder name
         if parent.name.lower() in ('videos', 'source', 'footage', 'media', 'raw'):
@@ -3327,12 +3471,203 @@ def _find_camera_type_folder(card: CardInfo) -> str:
     return str(card_folder)
 
 
-def build_timeline_specs(cards: List[CardInfo]) -> List[TimelineSpec]:
+def _proxy_base_dir(camera_folder: str, output_mode: str,
+                    output_base: str) -> Optional[Path]:
+    """The camera-type-level `_Proxy` folder for a card, BEFORE any per-card
+    disambiguation subfolder.
+
+      sibling  (default): {cameraFolder}/../{cameraFolder.name}_Proxy
+      custom_root:        {output_base}/{cameraFolder.name}_Proxy
+    """
+    if not camera_folder:
+        return None
+    cam_path = Path(camera_folder)
+    proxy_base_name = f"{cam_path.name}_Proxy"
+    if output_mode == "custom_root" and output_base:
+        return Path(output_base) / proxy_base_name
+    return cam_path.parent / proxy_base_name
+
+
+def _casefold_key(name: str) -> str:
+    """Case-insensitive dedupe key. os.path.normcase is a no-op on macOS/Linux
+    (finding HOLE 2), so use str.casefold() to guarantee two names differing
+    only in case are treated as colliding on case-insensitive filesystems
+    (APFS, exFAT, SMB)."""
+    return name.casefold()
+
+
+def _assign_proxy_dirs(cards: List[CardInfo], output_mode: str = "sibling",
+                       output_base: str = "") -> None:
+    """Assign each card a disambiguation subfolder iff it would otherwise share
+    one camera-type `_Proxy` folder with another distinct card (findings #24
+    #46 #49), for the ACTUAL chosen output_mode/output_base (HOLE 1).
+
+    Runs once over the WHOLE card set so it can see real collisions. The
+    collision key is the card's REAL base `_Proxy` folder under the chosen mode:
+    in custom_root mode that base is `{output_base}/{cam_leaf}_Proxy`, keyed
+    only on the camera-folder leaf name, so every card sharing a leaf (e.g.
+    "FX6") across the drive collides and MUST be disambiguated — sibling-only
+    keying missed this (HOLE 1).
+
+    Cards whose base `_Proxy` folder is already unique keep
+    `proxy_subfolder = None` (the common single-card-per-model-folder layout,
+    output layout unchanged). Colliding cards each get their own subfolder —
+    the card folder's leaf name, ALWAYS suffixed with the offload index or an
+    ordinal so every subfolder is numerically unique regardless of filesystem
+    case-sensitivity (HOLE 2).
+    """
+    groups: Dict[str, List[CardInfo]] = defaultdict(list)
+    for card in cards:
+        card.proxy_subfolder = None
+        base = _proxy_base_dir(_find_camera_type_folder(card), output_mode, output_base)
+        if base is None:
+            continue
+        # casefold so case-insensitive filesystems don't hide a collision
+        groups[_casefold_key(str(base))].append(card)
+
+    for base_key, group in groups.items():
+        if len(group) <= 1:
+            continue  # base folder is already unique to this card
+        used: set = set()
+        for i, card in enumerate(group):
+            leaf = Path(card.card_folder).name or "offload"
+            # ALWAYS append a numeric discriminator (offload index, else an
+            # ordinal). This guarantees uniqueness even when two card-folder
+            # leaves differ only in case (Day1/DAY1) on a case-insensitive FS,
+            # where the leaf strings alone would collide on disk (HOLE 2).
+            ordinal = card.offload_index if card.offload_index is not None else (i + 1)
+            candidate = f"{leaf}_{ordinal}"
+            extra = 2
+            unique = candidate
+            while _casefold_key(unique) in used:
+                unique = f"{candidate}_{extra}"
+                extra += 1
+            used.add(_casefold_key(unique))
+            card.proxy_subfolder = unique
+
+
+def _spec_proxy_dir(spec: "TimelineSpec", output_mode: str,
+                    output_base: str) -> str:
+    """Render-side twin of `derive_proxy_dir`, computed from the carried spec
+    fields. Uses the SAME `_proxy_base_dir` formula + the spec's finalized
+    `proxy_subfolder`, so render and detection/cleanup can never disagree."""
+    base = _proxy_base_dir(spec.camera_folder, output_mode, output_base)
+    if base is None:
+        return output_base
+    if spec.proxy_subfolder:
+        base = base / spec.proxy_subfolder
+    return str(base)
+
+
+def _finalize_spec_proxy_dirs(specs: List["TimelineSpec"], output_mode: str,
+                              output_base: str) -> None:
+    """Authoritatively (re)assign each spec's `proxy_subfolder` for the ACTUAL
+    output_mode/output_base, then store the resolved directory on the spec.
+
+    `build_timeline_specs` runs without knowing the chosen mode (the bridge
+    calls it before render), so its sibling-default assignment can be wrong for
+    custom_root (HOLE 1). This runs at render time, when the mode IS known, and
+    recomputes collisions against the real base dirs so every distinct card gets
+    a DISTINCT proxy directory in whichever mode is actually used.
+
+    All specs from one card (mixed-spec timelines) share that card's identity
+    `(card_folder, camera_folder, offload_index)`, so they get the SAME
+    subfolder; collisions are detected across DISTINCT cards only.
+    """
+    # Group specs by card identity so multiple specs of one card stay together.
+    by_card: Dict[Tuple[str, str, Optional[int]], List["TimelineSpec"]] = defaultdict(list)
+    order: List[Tuple[str, str, Optional[int]]] = []
+    for s in specs:
+        key = (s.card_folder, s.camera_folder, s.offload_index)
+        if key not in by_card:
+            order.append(key)
+        by_card[key].append(s)
+
+    # Group distinct cards by their real base _Proxy dir under the chosen mode.
+    base_groups: Dict[str, List[Tuple[str, str, Optional[int]]]] = defaultdict(list)
+    for key in order:
+        card_folder, camera_folder, _oi = key
+        base = _proxy_base_dir(camera_folder, output_mode, output_base)
+        if base is None:
+            for s in by_card[key]:
+                s.proxy_subfolder = None
+            continue
+        base_groups[_casefold_key(str(base))].append(key)
+
+    for base_key, keys in base_groups.items():
+        unique_dir = len(keys) <= 1
+        used: set = set()
+        for i, key in enumerate(keys):
+            card_folder, camera_folder, offload_index = key
+            if unique_dir:
+                sub = None
+            else:
+                leaf = Path(card_folder).name or "offload"
+                ordinal = offload_index if offload_index is not None else (i + 1)
+                candidate = f"{leaf}_{ordinal}"
+                extra = 2
+                sub = candidate
+                while _casefold_key(sub) in used:
+                    sub = f"{candidate}_{extra}"
+                    extra += 1
+                used.add(_casefold_key(sub))
+            for s in by_card[key]:
+                s.proxy_subfolder = sub
+
+    # Stash the resolved directory string on each spec for render to use.
+    for s in specs:
+        s.proxy_dir = _spec_proxy_dir(s, output_mode, output_base)
+
+
+def derive_proxy_dir(card: CardInfo, output_mode: str = "sibling",
+                     output_base: str = "") -> str:
+    """Single source of truth for a card's proxy output directory.
+
+    Both proxy *detection* (`_detect_existing_proxies`, which sets
+    `card.proxy_folder` used by cleanup) and proxy *render*
+    (`render_proxies`/`build_timeline_specs`) derive the proxy folder from THIS
+    function (or, for render, the identical formula on the carried spec fields),
+    so detection-time cleanup and render-time output can never target different
+    directories (finding #49).
+
+    The result is CARD/OFFLOAD-scoped (findings #24, #46): a per-card
+    disambiguation subfolder (`card.proxy_subfolder`, assigned by
+    `_assign_proxy_dirs`) is appended whenever this card would otherwise share a
+    camera-type `_Proxy` folder with another distinct card, so proxies cannot
+    overwrite each other and a partial cleanup of one card cannot delete
+    another's proxies.
+
+      sibling  (default): {cameraFolder}/../{cameraFolder.name}_Proxy[/{sub}]
+      custom_root:        {output_base}/{cameraFolder.name}_Proxy[/{sub}]
+
+    Falls back to output_base (or the card folder) only when no camera-type
+    folder can be determined — never to a shared label-only folder (#24).
+    """
+    base = _proxy_base_dir(_find_camera_type_folder(card), output_mode, output_base)
+    if base is None:
+        return output_base or card.card_folder
+    if card.proxy_subfolder:
+        base = base / card.proxy_subfolder
+    return str(base)
+
+
+def build_timeline_specs(cards: List[CardInfo], output_mode: str = "sibling",
+                         output_base: str = "") -> List[TimelineSpec]:
     """
     Group clips into timeline specs.
     Each card becomes one timeline, unless a card has mixed specs.
+
+    output_mode/output_base are best-effort here (the bridge calls this before
+    the mode is finalized); render_proxies re-finalizes per-spec proxy dirs for
+    the actual mode via _finalize_spec_proxy_dirs, so the authoritative
+    assignment always matches what render writes (HOLE 1).
     """
     specs = []
+
+    # Ensure every card has its card/offload-scoped proxy subfolder assigned, so
+    # render derives the SAME directory detection/cleanup used (#24 #46 #49).
+    # Idempotent — recomputes from the full card set regardless of entry path.
+    _assign_proxy_dirs(cards, output_mode, output_base)
 
     for card in cards:
         active_clips = [c for c in card.clips ]
@@ -3374,6 +3709,9 @@ def build_timeline_specs(cards: List[CardInfo]) -> List[TimelineSpec]:
                 clips=group_clips,
                 is_mixed=is_mixed,
                 camera_folder=camera_folder,
+                card_folder=card.card_folder,
+                offload_index=card.offload_index,
+                proxy_subfolder=card.proxy_subfolder,
             )
             specs.append(spec)
 
@@ -3414,6 +3752,12 @@ def render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
     results = []
     # Track total frames per timeline for render FPS calculation
     timeline_frames: Dict[str, int] = {}
+
+    # Authoritatively (re)assign per-card proxy directories for the ACTUAL
+    # output_mode/output_base now that the mode is known (HOLE 1). This makes
+    # render write to the same card-scoped dirs detection/cleanup target, and
+    # guarantees distinct cards get distinct dirs in custom_root too.
+    _finalize_spec_proxy_dirs(specs, output_mode, output_base)
 
     for spec in specs:
         log.info(
@@ -3485,21 +3829,13 @@ def render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
         except Exception as e:
             log.warning(f"  Could not get frame count for '{tl_name}': {e}")
 
-        # Determine output directory based on output_mode
-        if output_mode == "custom_root":
-            # Custom root mode: {output_base}/{CameraFolder}_Proxy/
-            if spec.camera_folder:
-                cam_name = Path(spec.camera_folder).name
-                proxy_dir = str(Path(output_base) / f"{cam_name}_Proxy")
-            else:
-                proxy_dir = output_base
-        else:
-            # Sibling mode (default): {CameraFolder}/../{CameraFolder}_Proxy/
-            if spec.camera_folder:
-                cam_folder = Path(spec.camera_folder)
-                proxy_dir = str(cam_folder.parent / f"{cam_folder.name}_Proxy")
-            else:
-                proxy_dir = output_base
+        # Output directory: the finalized, card-scoped proxy dir for the actual
+        # output_mode (set by _finalize_spec_proxy_dirs above). This MUST match
+        # the detection/cleanup derivation so cleanup can never target a
+        # different folder than render writes to (finding #49, HOLE 4), and so
+        # distinct cards sharing one camera-type folder each get their OWN
+        # proxy dir instead of overwriting each other (#24 #46, HOLE 1).
+        proxy_dir = spec.proxy_dir or output_base
         os.makedirs(proxy_dir, exist_ok=True)
         result.output_dir = proxy_dir
 
@@ -3527,6 +3863,15 @@ def render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
             "FrameRate": spec.fps,
             "AudioCodec": "aac",
             "NetworkOptimization": True,
+            # MUST stay False (HOLE 3). The per-card proxy directories
+            # (_assign_proxy_dirs / derive_proxy_dir) are what prevent
+            # cross-card overwrite — every distinct card renders into its OWN
+            # _Proxy folder for the chosen mode, so same-basename proxies from
+            # two offloads (reels restarting at A001C001) never share a dir.
+            # UseUniqueFilenames:True would make Resolve append a suffix to the
+            # output stem, breaking _post_render_cleanup's exact-stem
+            # verification (it counts only outputs whose stem is in
+            # _expected_stems) and producing false render-failure reports.
             "UseUniqueFilenames": False,
         })
 

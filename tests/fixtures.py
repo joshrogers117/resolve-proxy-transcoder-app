@@ -770,3 +770,72 @@ def make_audio_card_custom_stems(root, recorder="833", roll="Sound Roll 001",
     for stem in stems:
         _write_bytes(os.path.join(card, stem + ".wav"), b"RIFF" + _FILLER)
     return roll_dir
+
+
+# ---------------------------------------------------------------------------
+# Phase 4 — proxy-folder scoping + scan robustness
+# ---------------------------------------------------------------------------
+
+def make_sony_offload(root, reel="A001", model="ILME-FX6",
+                      folder_name="A001_day1", clip_suffixes=("C001",)):
+    """One Sony offload under {root}/{folder_name}/M4ROOT/CLIP/*.MP4.
+
+    Sony classifies on the ``/M4ROOT/CLIP/`` path marker, so two of these placed
+    under a shared camera-type folder (e.g. ``Videos/FX6``) with the SAME reel
+    are two DISTINCT offloads that previously collapsed to ONE camera-type
+    ``_Proxy`` folder (findings #24 #46 #49). MEDIAPRO.XML gives the model so the
+    label (and thus the camera-type folder name) is the same for both offloads.
+
+    ``clip_suffixes`` controls how many clips the offload has (each
+    ``{reel}{suffix}_260203PU.MP4``). Returns the offload folder path (the dir
+    that contains M4ROOT).
+    """
+    card = _mkdir(os.path.join(root, folder_name))
+    m4root = _mkdir(os.path.join(card, "M4ROOT"))
+    clip = _mkdir(os.path.join(m4root, "CLIP"))
+    for suffix in clip_suffixes:
+        _write_bytes(os.path.join(clip, f"{reel}{suffix}_260203PU.MP4"),
+                     b"\x00\x00\x00\x18ftypmp42" + _FILLER)
+    xml = (
+        '<?xml version="1.0"?>\n'
+        '<mediaprofile xmlns="http://xmlns.sony.net/pro/metadata/mediaprofile">\n'
+        f'  <System systemKind="{model}"/>\n'
+        '</mediaprofile>\n'
+    )
+    _write_text(os.path.join(m4root, "MEDIAPRO.XML"), xml)
+    return card
+
+
+def make_loose_red_card(root, reel="A001", folder_name="A001",
+                        model_text=b"KOMODO 6K", serial=b"KMDBK022540"):
+    """A RED offload WITHOUT a .RDM/.RDC wrapper (finding #77).
+
+    Layout: ``{root}/{folder_name}/{reel}_C001_0101AB_001.R3D`` — a single
+    first-segment .R3D dropped directly in a plain folder (the DIT stripped the
+    mag/clip wrappers). Scan strips the ``_NNN`` segment suffix from the display
+    name, but on a loose offload Resolve names the proxy after the on-disk
+    first-segment stem (``..._001.mov``). The proxy detector must accept that
+    stem so a good RED proxy is recognized as complete, not needlessly partial.
+
+    Returns the offload folder path (the dir holding the .R3D).
+    """
+    card = _mkdir(os.path.join(root, folder_name))
+    head = b"RED2" + model_text + b"\x00" + serial + b"\x00" + _FILLER
+    _write_bytes(os.path.join(card, f"{reel}_C001_0101AB_001.R3D"), head)
+    return card
+
+
+def write_proxy_file(proxy_dir, stem, size_bytes=9 * 1024, ext=".mov"):
+    """Write a fake proxy file ``{proxy_dir}/{stem}{ext}`` of ``size_bytes``.
+
+    Used by the Phase-4 proxy-status / cleanup tests. ``size_bytes`` of 0 writes
+    a zero-byte file (below the engine's _MIN_PROXY_BYTES threshold), so the
+    card cannot be wrongly marked complete (finding #48). Creates ``proxy_dir``
+    if needed. Returns the proxy file path.
+    """
+    _mkdir(proxy_dir)
+    path = os.path.join(proxy_dir, stem + ext)
+    with open(path, "wb") as f:
+        if size_bytes:
+            f.write(b"\x00" * size_bytes)
+    return path
