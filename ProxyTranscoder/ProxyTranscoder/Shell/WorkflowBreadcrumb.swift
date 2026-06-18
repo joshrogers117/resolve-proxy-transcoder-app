@@ -7,17 +7,19 @@ struct WorkflowPhase: Identifiable, Hashable {
 
     static let select = WorkflowPhase(id: "select", label: "Select", symbol: "folder")
     static let scan = WorkflowPhase(id: "scan", label: "Scan", symbol: "magnifyingglass")
+    static let organize = WorkflowPhase(id: "organize", label: "Organize", symbol: "folder.badge.gearshape")
     static let preflight = WorkflowPhase(id: "preflight", label: "Preflight", symbol: "checklist")
     static let render = WorkflowPhase(id: "render", label: "Render", symbol: "film.stack")
 
-    static let all: [WorkflowPhase] = [.select, .scan, .preflight, .render]
+    static let all: [WorkflowPhase] = [.select, .scan, .organize, .preflight, .render]
 }
 
 extension WorkflowStep {
     var phase: WorkflowPhase {
         switch self {
         case .folderSelection, .error: return .select
-        case .scanning, .scanResults, .reorganizing, .reorganizeComplete: return .scan
+        case .scanning, .scanResults: return .scan
+        case .reorganizing, .reorganizeComplete: return .organize
         case .preflighting, .preflightResults: return .preflight
         case .rendering, .renderComplete: return .render
         }
@@ -50,7 +52,11 @@ struct WorkflowBreadcrumb: View {
 
     private func state(for phase: WorkflowPhase, index: Int) -> PhaseChip.PhaseState {
         if index == currentPhaseIndex { return .current }
-        if appState.isAccessible(phase) { return .completed }
+        // "Completed" reflects work actually done, not merely reachability —
+        // so the optional Organize step isn't shown as done just because the
+        // user has scanned. Reachable-but-not-done phases stay .upcoming but
+        // remain clickable (see PhaseChip.isClickable).
+        if appState.isCompleted(phase) { return .completed }
         return .upcoming
     }
 }
@@ -65,7 +71,12 @@ private struct PhaseChip: View {
     @Environment(AppState.self) private var appState
 
     private var isClickable: Bool {
-        state == .completed && appState.canNavigateBack && appState.isAccessible(phase)
+        state != .current && appState.canNavigateBack && appState.isAccessible(phase)
+    }
+
+    private var helpText: String {
+        guard isClickable else { return "" }
+        return state == .completed ? "Go back to \(phase.label)" : "Go to \(phase.label)"
     }
 
     private var foreground: Color {
@@ -100,6 +111,6 @@ private struct PhaseChip: View {
         }
         .buttonStyle(.plain)
         .disabled(!isClickable)
-        .help(isClickable ? "Go back to \(phase.label)" : "")
+        .help(helpText)
     }
 }

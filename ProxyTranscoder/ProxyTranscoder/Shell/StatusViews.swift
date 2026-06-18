@@ -42,9 +42,10 @@ struct ErrorView: View {
 
     var body: some View {
         VStack(spacing: Spacing.xl) {
-            Image(systemName: "exclamationmark.triangle")
+            Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 48))
-                .foregroundStyle(.yellow)
+                .foregroundStyle(.red)
+                .symbolRenderingMode(.hierarchical)
 
             Text("Something went wrong")
                 .font(.title2)

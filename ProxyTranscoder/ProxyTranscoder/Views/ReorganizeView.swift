@@ -71,15 +71,6 @@ struct ReorganizeView: View {
 
     private var header: some View {
         HStack {
-            Button {
-                dismiss()
-            } label: {
-                Label("Back", systemImage: "chevron.left")
-            }
-            .buttonStyle(.borderless)
-
-            Spacer()
-
             Text("Reorganize Footage")
                 .font(.headline)
 
@@ -92,13 +83,15 @@ struct ReorganizeView: View {
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.borderless)
-            .help("Close")
+            .help("Close without reorganizing")
         }
         .padding(Spacing.md)
     }
 
     private func footer(plan: ReorgPlanResult) -> some View {
         let pending = appState.pendingReviewCount
+        let moveCount = plan.moves.count
+        let nothingToMove = moveCount == 0 && pending == 0
         return HStack(spacing: Spacing.sm) {
             if pending > 0 {
                 Label(
@@ -107,34 +100,40 @@ struct ReorganizeView: View {
                 )
                 .font(.subheadline)
                 .foregroundStyle(.orange)
+            } else if nothingToMove {
+                Label("Already organized — nothing to move", systemImage: "checkmark.circle")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
             } else {
-                Text("\(plan.moves.count) folders to move")
+                Text("\(moveCount) folder\(moveCount == 1 ? "" : "s") to move")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
 
             Spacer()
 
-            Button("Skip") {
+            Button(nothingToMove ? "Close" : "Skip") {
                 dismiss()
             }
             .buttonStyle(.bordered)
             .controlSize(.large)
 
-            Button {
-                dismiss()
-                Task { await appState.executeReorganize() }
-            } label: {
-                Label("Reorganize", systemImage: "folder.badge.gearshape")
-                    .frame(minWidth: 120)
+            if !nothingToMove {
+                Button {
+                    dismiss()
+                    Task { await appState.executeReorganize() }
+                } label: {
+                    Label("Reorganize", systemImage: "folder.badge.gearshape")
+                        .frame(minWidth: 120)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .keyboardShortcut(.defaultAction)
+                .disabled(!appState.canExecuteReorganize)
+                .help(pending > 0
+                      ? "Assign a camera to every card flagged for review first"
+                      : "Move folders into the standard structure")
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-            .keyboardShortcut(.defaultAction)
-            .disabled(!appState.canExecuteReorganize)
-            .help(pending > 0
-                  ? "Assign a camera to every card flagged for review first"
-                  : "Move folders into the standard structure")
         }
         .padding(.horizontal, Spacing.lg)
         .padding(.vertical, Spacing.md)
@@ -171,6 +170,9 @@ private struct JobNameCard: View {
             HStack(spacing: Spacing.sm) {
                 TextField("Job name", text: $state.reorgJobName)
                     .textFieldStyle(.roundedBorder)
+                    .onSubmit {
+                        Task { await appState.buildReorgPlan(jobName: appState.reorgJobName) }
+                    }
 
                 Button("Update Preview") {
                     Task { await appState.buildReorgPlan(jobName: appState.reorgJobName) }
@@ -188,29 +190,36 @@ private struct ConflictsCard: View {
 
     var body: some View {
         SectionCard(
-            title: "Destination Conflicts",
-            symbol: "arrow.triangle.merge",
-            tone: .red,
+            title: "Auto-Renamed Duplicates",
+            symbol: "arrow.triangle.branch",
+            tone: .orange,
             trailing: "\(conflicts.count)"
         ) {
-            VStack(spacing: 0) {
-                ForEach(Array(conflicts.enumerated()), id: \.element.id) { index, conflict in
-                    HStack(spacing: Spacing.sm) {
-                        Image(systemName: "arrow.triangle.merge")
-                            .foregroundStyle(.red)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(URL(fileURLWithPath: conflict.destination).lastPathComponent)
-                                .font(.body)
-                                .fontWeight(.medium)
-                            Text(conflict.conflictType.replacingOccurrences(of: "_", with: " ").capitalized)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: Spacing.sm) {
+                Text("These destination names already existed, so a numbered suffix was added to keep each offload separate. Nothing is overwritten.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                VStack(spacing: 0) {
+                    ForEach(Array(conflicts.enumerated()), id: \.element.id) { index, conflict in
+                        HStack(spacing: Spacing.sm) {
+                            Image(systemName: "arrow.triangle.branch")
+                                .foregroundStyle(.orange)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(URL(fileURLWithPath: conflict.destination).lastPathComponent)
+                                    .font(.body)
+                                    .fontWeight(.medium)
+                                Text(conflict.conflictType.replacingOccurrences(of: "_", with: " ").capitalized)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
                         }
-                        Spacer()
-                    }
-                    .padding(.vertical, Spacing.xs)
-                    if index < conflicts.count - 1 {
-                        Divider()
+                        .padding(.vertical, Spacing.xs)
+                        if index < conflicts.count - 1 {
+                            Divider()
+                        }
                     }
                 }
             }
@@ -706,7 +715,7 @@ struct ReorganizeCompleteView: View {
                     Task { await appState.scan(folder: folder) }
                 }
             } label: {
-                Label("Continue to Scan", systemImage: "arrow.right.circle.fill")
+                Label("Re-scan Organized Footage", systemImage: "arrow.right.circle.fill")
                     .frame(minWidth: 140)
             }
             .buttonStyle(.borderedProminent)

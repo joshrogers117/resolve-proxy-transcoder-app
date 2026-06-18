@@ -137,11 +137,16 @@ private struct StatusBanner: View {
 
     private var subtitle: String {
         if pf.passed {
-            let clipsToRender = (pf.skippedCards ?? []).reduce(pf.totalClips) { $0 - $1.clipCount }
-            if let skipped = pf.skippedCards, !skipped.isEmpty {
-                return "Ready to render \(clipsToRender) clips (\(skipped.count) cards already proxied)"
+            let skipped = pf.skippedCards ?? []
+            let clipsToRender = skipped.reduce(pf.totalClips) { $0 - $1.clipCount }
+            if clipsToRender <= 0 && !skipped.isEmpty {
+                return "Every card is already proxied — nothing to render"
             }
-            return "Ready to render \(pf.totalClips) clips from \(pf.totalCards) cards"
+            let clipWord = clipsToRender == 1 ? "clip" : "clips"
+            if !skipped.isEmpty {
+                return "Ready to render \(clipsToRender) \(clipWord) (\(skipped.count) card\(skipped.count == 1 ? "" : "s") already proxied)"
+            }
+            return "Ready to render \(pf.totalClips) \(pf.totalClips == 1 ? "clip" : "clips") from \(pf.totalCards) card\(pf.totalCards == 1 ? "" : "s")"
         }
         if !pf.errors.isEmpty {
             return "\(pf.errors.count) error\(pf.errors.count == 1 ? "" : "s") must be resolved before rendering"

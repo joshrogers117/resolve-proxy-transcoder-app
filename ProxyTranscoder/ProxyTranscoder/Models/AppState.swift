@@ -661,6 +661,10 @@ final class AppState {
     /// rebuilt plan for review instead of treating the response as success.
     var reorgNeedsReplan: Bool = false
 
+    /// Set when the user jumps to the Organize phase from the breadcrumb before
+    /// having organized — ScanResultsView observes this to open the reorg sheet.
+    var requestReorganize: Bool = false
+
     func executeReorganize() async {
         guard canExecuteReorganize else { return }
         step = .reorganizing
@@ -890,6 +894,16 @@ final class AppState {
         case .scan:
             guard !cards.isEmpty else { reset(); return }
             step = .scanResults
+        case .organize:
+            guard !cards.isEmpty else { return }
+            if reorgResult != nil {
+                step = .reorganizeComplete
+            } else {
+                // Not yet organized — return to scan results and ask it to open
+                // the reorganize sheet (which builds the plan first).
+                step = .scanResults
+                requestReorganize = true
+            }
         case .preflight:
             guard preflightResult != nil else { return }
             step = .preflightResults
@@ -901,11 +915,28 @@ final class AppState {
         }
     }
 
-    /// Does this phase have cached data we can return to without re-running it?
+    /// Can the user reach this phase right now (its prerequisites exist)?
+    /// Drives breadcrumb clickability. Organize is reachable once cards exist,
+    /// even before it has been run, since it is optional.
     func isAccessible(_ phase: WorkflowPhase) -> Bool {
         switch phase {
         case .select: return true
         case .scan: return !cards.isEmpty
+        case .organize: return !cards.isEmpty
+        case .preflight: return preflightResult != nil
+        case .render: return renderResult != nil
+        default: return false
+        }
+    }
+
+    /// Has this phase's work actually been completed? Distinct from
+    /// `isAccessible`: the optional Organize phase is reachable after a scan but
+    /// only "completed" once a reorganization has run.
+    func isCompleted(_ phase: WorkflowPhase) -> Bool {
+        switch phase {
+        case .select: return selectedFolder != nil || !cards.isEmpty
+        case .scan: return !cards.isEmpty
+        case .organize: return reorgResult != nil
         case .preflight: return preflightResult != nil
         case .render: return renderResult != nil
         default: return false
@@ -929,6 +960,7 @@ final class AppState {
         reorgMessage = ""
         reorgResult = nil
         reorgNeedsReplan = false
+        requestReorganize = false
         detectedReorgLog = nil
         cameraAssignments = [:]
         confirmedSources = []

@@ -26,14 +26,12 @@ struct ScanResultsView: View {
     }
 
     var body: some View {
-        NavigationSplitView {
-            sidebar
-                .navigationSplitViewColumnWidth(min: 280, ideal: 340)
-        } detail: {
-            detail
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            actionBar
+        Group {
+            if appState.cards.isEmpty {
+                emptyState
+            } else {
+                splitView
+            }
         }
         .onAppear {
             if selectedCardId == nil {
@@ -45,12 +43,60 @@ struct ScanResultsView: View {
                 appState.reorgNeedsReplan = false
                 showReorganize = true
             }
+            if appState.requestReorganize {
+                appState.requestReorganize = false
+                openReorganize()
+            }
         }
         .onChange(of: appState.reorgNeedsReplan) { _, needsReplan in
             if needsReplan {
                 appState.reorgNeedsReplan = false
                 showReorganize = true
             }
+        }
+        .onChange(of: appState.requestReorganize) { _, requested in
+            if requested {
+                appState.requestReorganize = false
+                openReorganize()
+            }
+        }
+    }
+
+    private var splitView: some View {
+        NavigationSplitView {
+            sidebar
+                .navigationSplitViewColumnWidth(min: 280, ideal: 340)
+        } detail: {
+            detail
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            actionBar
+        }
+    }
+
+    /// Shown when a scan completes but no camera media was recognized. A scan
+    /// that finds nothing should guide the user, not strand them on an empty
+    /// sidebar.
+    private var emptyState: some View {
+        ContentUnavailableView {
+            Label("No camera cards found", systemImage: "questionmark.folder")
+        } description: {
+            Text("Nothing in this folder looked like camera media. Make sure you picked the card or offload folder, then try another.")
+        } actions: {
+            Button {
+                appState.reset()
+            } label: {
+                Label("Choose Another Folder", systemImage: "folder")
+            }
+            .buttonStyle(.borderedProminent)
+        }
+    }
+
+    private func openReorganize() {
+        Task {
+            await appState.detectJobName()
+            await appState.buildReorgPlan()
+            showReorganize = true
         }
     }
 
@@ -124,14 +170,8 @@ struct ScanResultsView: View {
 
     private var actionBar: some View {
         HStack(spacing: Spacing.sm) {
-            Button("Reorganize Footage") {
-                Task {
-                    await appState.detectJobName()
-                    await appState.buildReorgPlan()
-                    showReorganize = true
-                }
-            }
-            .buttonStyle(.bordered)
+            Button("Reorganize Footage") { openReorganize() }
+                .buttonStyle(.bordered)
 
             if let log = appState.detectedReorgLog {
                 Button("Undo Reorganization") {
