@@ -87,6 +87,63 @@ class BaseDetector(ABC):
         """
         return False
 
+    def _apply_resolve_model_evidence(
+        self,
+        camera_str: str,
+        result: CameraDetectionResult,
+        ecosystem: str,
+        model_map: dict,
+        generic_labels: tuple,
+    ) -> bool:
+        """Shared Resolve second-pass logic for all detectors.
+
+        - Iterates ``model_map`` LONGEST-FIRST (finding #9) so a shorter
+          keyword can't shadow a longer model (e.g. 'ILME-FX3' vs 'ILME-FX30').
+        - On a model-map hit, only OVERWRITES the existing label when the
+          existing label is a generic ecosystem token OR the new label is at
+          least as specific — never downgrades a specific scan-time model
+          (finding #0).
+        - Falls back to the raw Resolve string only when it is NOT junk / a unit
+          designation (finding #16) and the existing label is still generic.
+        Returns True if any evidence was attached (improving or not).
+        """
+        name_upper = camera_str.upper()
+        for keyword, label in _sorted_model_map(model_map):
+            if keyword.upper() in name_upper:
+                ev = DetectionEvidence(
+                    method="resolve_metadata",
+                    source=f"Camera Type={camera_str}",
+                    confidence="strong",
+                    camera_type=ecosystem,
+                    camera_label=label,
+                )
+                result.add_evidence(ev)
+                existing = result.camera_label
+                if (not existing) or (existing in generic_labels) or \
+                        _label_is_at_least_as_specific(label, existing):
+                    result.camera_label = label
+                    if result.confidence != "definitive":
+                        result.confidence = "strong"
+                return True
+
+        # Raw-string fallback: only when it looks like a real model AND we are
+        # still holding a generic ecosystem label (never overwrite a specific
+        # scan-time model with a raw Resolve string).
+        raw = camera_str.strip()
+        if raw and not _is_junk_camera_string(raw) and \
+                (not result.camera_label or result.camera_label in generic_labels):
+            ev = DetectionEvidence(
+                method="resolve_metadata",
+                source=f"Camera Type={camera_str}",
+                confidence="inferred",
+                camera_type=ecosystem,
+                camera_label=raw,
+            )
+            result.add_evidence(ev)
+            result.camera_label = raw
+            return True
+        return False
+
 
 # ============================================================================
 # SHARED PATTERNS
@@ -121,6 +178,98 @@ _CONFIDENCE_RANK = {
     "inferred": 1,
     "unresolved": 0,
 }
+
+# Unit/reel designations and junk that Resolve sometimes returns in the
+# "Camera Type"/"Camera #" field (e.g. "A", "B", "A1", "C2"). These are NOT
+# camera models and must never overwrite a label or become a folder name
+# (finding #16). A real model token is at least 3 chars and carries
+# alphanumeric content.
+_UNIT_DESIGNATION_RE = re.compile(r'^[A-Za-z]\d{0,2}$')
+
+
+def _is_junk_camera_string(s: str) -> bool:
+    """True if a Resolve camera string is a unit designation / junk and must
+    NOT be accepted as a model label (finding #16).
+
+    Rejects: unit/reel letters ('A', 'B', 'A1', 'C2'), anything shorter than
+    3 chars, and strings with no alphanumeric content.
+    """
+    s = (s or "").strip()
+    if len(s) < 3:
+        return True
+    if _UNIT_DESIGNATION_RE.match(s):
+        return True
+    if not any(ch.isalnum() for ch in s):
+        return True
+    return False
+
+
+def _label_is_at_least_as_specific(new: str, existing: str) -> bool:
+    """Return True if ``new`` is at least as specific as ``existing`` and may
+    therefore overwrite it (finding #0).
+
+    A new label may replace an existing one only when it does not DOWNGRADE
+    specificity:
+      - new == existing (idempotent), or
+      - new is a more-specific variant of the existing family
+        (new.startswith(existing), e.g. 'V-Raptor' -> 'V-Raptor XL X'), or
+      - new and existing share a prefix family and new is no shorter
+        (len(new) >= len(existing) with existing a prefix-family root).
+
+    Crucially, a SHORTER label that is merely a prefix of the existing one
+    (e.g. existing 'V-Raptor XL X', new 'V-Raptor') is a downgrade and is
+    rejected.
+    """
+    new = (new or "").strip()
+    existing = (existing or "").strip()
+    if not new:
+        return False
+    if not existing:
+        return True
+    if new == existing:
+        return True
+    # New extends the existing family (more specific) — allow.
+    if new.startswith(existing):
+        return True
+    # Existing extends the new family (new is less specific) — downgrade, reject.
+    if existing.startswith(new):
+        return False
+    # Unrelated families: only allow if new is at least as long (avoid trading a
+    # specific label for an equally-or-less-specific unrelated one).
+    return len(new) >= len(existing)
+
+
+def _sorted_model_map(model_map: dict):
+    """Return MODEL_MAP items ordered longest-key-first so substring matching
+    never lets a shorter keyword shadow a longer one (e.g. 'ILME-FX3' must not
+    win over 'ILME-FX30') — finding #9."""
+    return sorted(model_map.items(), key=lambda kv: -len(kv[0]))
+
+
+# Shape a well-formed (but unmapped) camera model token must have to be trusted
+# as a folder-name component. Anything else falls back to the generic ecosystem
+# label so the safety gate can route it to review (findings #6, #55, #62).
+_CLEAN_MODEL_TOKEN_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9 .\-]{0,19}$')
+
+
+def _clean_model_token(raw: str) -> Optional[str]:
+    """Normalize and validate a raw model token captured from a header/sidecar.
+
+    Strips surrounding whitespace, truncates at the first control/NUL byte
+    region (callers pass already-decoded text), collapses internal whitespace,
+    and validates against a conservative model-shape regex. Returns the cleaned
+    token, or None if it doesn't look like a real short model name (findings
+    #6, #55, #62)."""
+    if not raw:
+        return None
+    s = raw.strip()
+    # Collapse internal whitespace runs to single spaces.
+    s = re.sub(r'\s+', ' ', s).strip()
+    if not s:
+        return None
+    if not _CLEAN_MODEL_TOKEN_RE.match(s):
+        return None
+    return s
 
 
 # ============================================================================
@@ -244,7 +393,7 @@ class REDDetector(BaseDetector):
             head_upper = head.upper()
 
             # Signal 1: marketing-name keyword (longest-first)
-            for keyword, label in self.MODEL_MAP.items():
+            for keyword, label in _sorted_model_map(self.MODEL_MAP):
                 if keyword.upper().encode('ascii') in head_upper:
                     keyword_model = label
                     break
@@ -281,35 +430,12 @@ class REDDetector(BaseDetector):
     def add_resolve_evidence(self, camera_str: str, cam_type: str, result: CameraDetectionResult) -> bool:
         if cam_type != "RED":
             return False
-        name_upper = camera_str.upper()
-        for keyword, label in self.MODEL_MAP.items():
-            if keyword.upper() in name_upper:
-                ev = DetectionEvidence(
-                    method="resolve_metadata",
-                    source=f"Camera Type={camera_str}",
-                    confidence="strong",
-                    camera_type="RED",
-                    camera_label=label,
-                )
-                result.add_evidence(ev)
-                result.camera_label = label
-                if result.confidence != "definitive":
-                    result.confidence = "strong"
-                return True
-        # Use raw string if no model matched
-        if camera_str.strip():
-            ev = DetectionEvidence(
-                method="resolve_metadata",
-                source=f"Camera Type={camera_str}",
-                confidence="inferred",
-                camera_type="RED",
-                camera_label=camera_str.strip(),
-            )
-            result.add_evidence(ev)
-            if not result.camera_label or result.camera_label == "RED":
-                result.camera_label = camera_str.strip()
-            return True
-        return False
+        return self._apply_resolve_model_evidence(
+            camera_str, result,
+            ecosystem="RED",
+            model_map=self.MODEL_MAP,
+            generic_labels=("RED",),
+        )
 
 
 # ============================================================================
@@ -453,7 +579,7 @@ class BlackmagicDetector(BaseDetector):
             is_blackmagic = True
 
         if is_blackmagic:
-            for keyword, label in self.MODEL_MAP.items():
+            for keyword, label in _sorted_model_map(self.MODEL_MAP):
                 if keyword.encode('ascii', errors='ignore') in scanned:
                     model = label
                     break
@@ -464,34 +590,12 @@ class BlackmagicDetector(BaseDetector):
     def add_resolve_evidence(self, camera_str: str, cam_type: str, result: CameraDetectionResult) -> bool:
         if cam_type != "Blackmagic":
             return False
-        name_upper = camera_str.upper()
-        for keyword, label in self.MODEL_MAP.items():
-            if keyword.upper() in name_upper:
-                ev = DetectionEvidence(
-                    method="resolve_metadata",
-                    source=f"Camera Type={camera_str}",
-                    confidence="strong",
-                    camera_type="Blackmagic",
-                    camera_label=label,
-                )
-                result.add_evidence(ev)
-                result.camera_label = label
-                if result.confidence != "definitive":
-                    result.confidence = "strong"
-                return True
-        if camera_str.strip():
-            ev = DetectionEvidence(
-                method="resolve_metadata",
-                source=f"Camera Type={camera_str}",
-                confidence="inferred",
-                camera_type="Blackmagic",
-                camera_label=camera_str.strip(),
-            )
-            result.add_evidence(ev)
-            if not result.camera_label or result.camera_label == "Blackmagic":
-                result.camera_label = camera_str.strip()
-            return True
-        return False
+        return self._apply_resolve_model_evidence(
+            camera_str, result,
+            ecosystem="Blackmagic",
+            model_map=self.MODEL_MAP,
+            generic_labels=("Blackmagic",),
+        )
 
 
 # ============================================================================
@@ -573,6 +677,35 @@ class CanonDetector(BaseDetector):
                     ))
                 return evidence
 
+            # --- Stripped/flattened Canon MXF (finding #8) ---
+            # No /CONTENTS/CLIPS, no /CLIPSxxx/, no _CANON. On stripped DIT
+            # drives a Canon XF-AVC card can lose all of these markers while
+            # keeping cinema clip names (A003C012...) that ARRI's shared-naming
+            # path would otherwise claim. Probe the MXF header for a 'Canon EOS'
+            # string; if present, emit STRONG Canon_MXF evidence so flattened
+            # Canon beats ARRI's weak (inferred) cinema-naming guess.
+            if CLIP_CARD_PATTERN.match(file_path.stem):
+                has_canon_hdr, model = self._probe_canon_mxf_header(str(file_path), context)
+                if has_canon_hdr:
+                    evidence.append(DetectionEvidence(
+                        method="header_bytes",
+                        source="MXF header: Canon EOS marker (flattened)",
+                        confidence="strong",
+                        camera_type="Canon_MXF",
+                    ))
+                    if model:
+                        evidence.append(DetectionEvidence(
+                            method="header_bytes",
+                            source=f"MXF header: Canon EOS {model}",
+                            confidence="strong",
+                            camera_type="Canon_MXF",
+                            camera_label=model,
+                        ))
+                    return evidence
+                # No Canon header marker → no Canon evidence; the clip remains
+                # ambiguous (ARRI emits only inferred), so the safety gate routes
+                # it to review rather than confidently claiming either brand.
+
         # --- MP4 in DCIM structure ---
         if ext == '.mp4' and '/DCIM/' in path_str:
             evidence.append(DetectionEvidence(
@@ -595,16 +728,66 @@ class CanonDetector(BaseDetector):
         return evidence
 
     def _detect_model_from_crm(self, crm_path: str) -> Optional[str]:
-        """Read Canon model from CRM file header (first 512 bytes)."""
+        """Read Canon model from CRM file header (first 512 bytes).
+
+        The captured 'Canon EOS ...' string is bounded and stops at the first
+        NUL/control byte so we never grab hundreds of trailing serial/firmware
+        bytes (finding #6). The token is then validated and normalized through
+        the same longest-first MODEL_MAP matching as the MXF-header path; an
+        unmapped-but-clean short token is kept, garbage falls back to the
+        generic Canon ecosystem label so the safety gate can review it.
+        """
         try:
             with open(crm_path, 'rb') as f:
                 data = f.read(512)
-            strings = re.findall(b'Canon EOS [\\x20-\\x7e]+', data)
-            if strings:
-                model_name = strings[0].decode().replace('Canon ', '')
-                return self.MODEL_MAP.get(model_name, model_name)
+            # Non-greedy, length-bounded, and stop at the first non-printable
+            # byte (NUL/control) — printable ASCII excluding space is [\x21-\x7e]
+            # for the trailing run, but allow internal spaces explicitly via a
+            # bounded capture that ends at a control byte.
+            m = re.search(rb'Canon EOS ([\x20-\x7e]{1,40}?)(?:[\x00-\x1f]|$)', data)
+            if not m:
+                return None
+            raw = m.group(1).decode('ascii', errors='ignore')
+            return self._normalize_canon_model(raw)
         except Exception:
             pass
+        return None
+
+    def _normalize_canon_model(self, raw: str) -> Optional[str]:
+        """Normalize a raw Canon model token (header/XML/MIF) into a friendly
+        label using longest-first MODEL_MAP matching (findings #6, #55, #62).
+
+        Order of attempts:
+          1. Exact 'EOS <raw>' / '<raw>' MODEL_MAP key.
+          2. Longest-first substring match against MODEL_MAP keys.
+          3. A cleanly-shaped short token kept verbatim (e.g. future bodies).
+          4. None → caller falls back to the generic Canon ecosystem label.
+        """
+        if not raw:
+            return None
+        s = re.sub(r'\s+', ' ', raw.strip()).strip()
+        if not s:
+            return None
+        # Drop a leading "EOS " so both "EOS C400" and "C400" normalize alike.
+        bare = s[4:].strip() if s.upper().startswith("EOS ") else s
+        # 1. exact key lookups
+        if f"EOS {bare}" in self.MODEL_MAP:
+            return self.MODEL_MAP[f"EOS {bare}"]
+        if bare in self.MODEL_MAP:
+            return self.MODEL_MAP[bare]
+        # 2. longest-first substring match against keys (handles trailing words)
+        hay = s.upper()
+        for keyword, label in _sorted_model_map(self.MODEL_MAP):
+            if keyword.upper() in hay:
+                return label
+        # 3. cleanly-shaped unmapped token — cut at first space (model tokens
+        # have no internal spaces except the mapped 'Mark' variants, already
+        # handled above) and validate shape.
+        candidate = bare.split(' ')[0].strip()
+        token = _clean_model_token(candidate)
+        if token:
+            return token
+        # 4. garbage → generic ecosystem (gate will review)
         return None
 
     def _detect_model_from_xml(self, mxf_path: str, context: dict) -> Optional[str]:
@@ -619,13 +802,23 @@ class CanonDetector(BaseDetector):
             import xml.etree.ElementTree as ET
             tree = ET.parse(str(xml_path))
             root = tree.getroot()
-            ns = {'canon': 'http://www.canon.com/ns/VideoClip'}
-            model_el = root.find('.//canon:ModelName', ns)
-            if model_el is None:
-                model_el = root.find('.//ModelName')
-            if model_el is not None and model_el.text:
-                model_name = model_el.text.strip()
-                return self.MODEL_MAP.get(model_name, model_name)
+            # Namespace-agnostic search: Canon sidecars are always namespaced,
+            # and the URI is versioned/varies across firmware, so a fixed-URI
+            # lookup or a plain './/ModelName' both fail (finding #56). Match on
+            # the local tag name instead.
+            model_text = None
+            for el in root.iter():
+                tag = el.tag
+                local = tag.rsplit('}', 1)[-1] if '}' in tag else tag
+                if local == 'ModelName' and el.text and el.text.strip():
+                    model_text = el.text.strip()
+                    break
+            if model_text:
+                # Normalize through longest-first matching so unmapped-but-clean
+                # models produce consistent labels (finding #62).
+                label = self._normalize_canon_model(model_text)
+                if label:
+                    return label
         except Exception:
             pass
 
@@ -661,7 +854,7 @@ class CanonDetector(BaseDetector):
 
         # Longest model names first to avoid substring shadowing
         # ("C300 Mark III" before "C300 Mark II").
-        models_sorted = sorted(self.MODEL_MAP.items(), key=lambda kv: -len(kv[0]))
+        models_sorted = _sorted_model_map(self.MODEL_MAP)
 
         for text in candidates:
             for model_name, label in models_sorted:
@@ -670,19 +863,62 @@ class CanonDetector(BaseDetector):
                     log.info(f"MXF header detection: '{model_name}' → '{label}' from {mxf_path}")
                     return label
 
-            # Unknown-but-recognizable Canon EOS model: capture the raw name.
+            # Unknown-but-recognizable Canon EOS model: capture the raw name,
+            # then normalize/validate (finding #55) so trailing firmware/lens
+            # words don't survive into the folder label.
             m = re.search(r'Canon EOS ([A-Z0-9][A-Za-z0-9 ]{1,30})', text)
             if m:
-                raw = m.group(1).strip()
-                raw = re.split(r'[^A-Za-z0-9 ]', raw)[0].strip()
-                if raw:
-                    label = self.MODEL_MAP.get(f"EOS {raw}", raw)
+                label = self._normalize_canon_model(m.group(1))
+                if label:
                     mxf_cache[folder_key] = label
-                    log.info(f"MXF header detection (unmapped): 'EOS {raw}' → '{label}' from {mxf_path}")
+                    log.info(f"MXF header detection (unmapped): '{m.group(1).strip()}' → '{label}' from {mxf_path}")
                     return label
 
         mxf_cache[folder_key] = None
         return None
+
+    def _probe_canon_mxf_header(self, mxf_path: str, context: dict) -> Tuple[bool, Optional[str]]:
+        """Probe an MXF header for a positive Canon signal (finding #8).
+
+        Returns (is_canon, model):
+          - is_canon: True only when a literal 'Canon EOS' / 'Canon ' marker is
+            present in the header bytes (a model-map substring alone is NOT
+            enough — it could collide with unrelated bytes).
+          - model: friendly label if resolvable, else None.
+
+        Cached per parent folder (one body per card). Shares the
+        'canon_probe_cache' context dict.
+        """
+        folder_key = str(Path(mxf_path).parent)
+        cache = context.setdefault('canon_probe_cache', {})
+        if folder_key in cache:
+            return cache[folder_key]
+
+        try:
+            with open(mxf_path, 'rb') as f:
+                data = f.read(524288)
+        except Exception:
+            cache[folder_key] = (False, None)
+            return (False, None)
+
+        texts = [
+            data.decode('utf-16-be', errors='ignore'),
+            data.decode('ascii', errors='ignore'),
+            data.decode('utf-16-le', errors='ignore'),
+        ]
+        is_canon = False
+        model: Optional[str] = None
+        for text in texts:
+            if 'Canon EOS' in text or 'Canon Cinema' in text:
+                is_canon = True
+                m = re.search(r'Canon EOS ([A-Z0-9][A-Za-z0-9 ]{1,30})', text)
+                if m:
+                    model = self._normalize_canon_model(m.group(1))
+                if model:
+                    break
+        result = (is_canon, model)
+        cache[folder_key] = result
+        return result
 
     def _detect_model_from_mif(self, mxf_path: str, context: dict) -> Optional[str]:
         """Read Canon model from INDEX.MIF binary in CLIPS folder."""
@@ -714,8 +950,11 @@ class CanonDetector(BaseDetector):
                 end = idx + 30
             model_str = data[idx:end].decode('ascii', errors='ignore').strip()
 
-            if model_str and model_str in self.MODEL_MAP:
-                result = self.MODEL_MAP[model_str]
+            # Normalize via longest-first matching so 'EOS <model>' and unmapped
+            # short tokens resolve consistently with the header/XML paths
+            # (finding #62) instead of requiring an exact MODEL_MAP key.
+            result = self._normalize_canon_model(model_str)
+            if result:
                 mif_cache[cache_key] = result
                 context['mif_cache'] = mif_cache
                 log.info(f"MIF detection: '{model_str}' → '{result}' from {mif_path}")
@@ -727,38 +966,21 @@ class CanonDetector(BaseDetector):
         context['mif_cache'] = mif_cache
         return self._detect_model_from_mxf_header(mxf_path, context)
 
+    _CANON_GENERIC_LABELS = ("Canon_MXF", "Canon_CRM", "Canon_MP4", "Canon")
+
     def add_resolve_evidence(self, camera_str: str, cam_type: str, result: CameraDetectionResult) -> bool:
         if not cam_type.startswith("Canon") and cam_type not in self.MODEL_MAP.values():
             return False
-        name_upper = camera_str.upper()
-        for keyword, label in self.MODEL_MAP.items():
-            if keyword.upper() in name_upper:
-                ev = DetectionEvidence(
-                    method="resolve_metadata",
-                    source=f"Camera Type={camera_str}",
-                    confidence="strong",
-                    camera_type=cam_type,
-                    camera_label=label,
-                )
-                result.add_evidence(ev)
-                # Only overwrite if current label is still generic
-                if result.camera_label in ("Canon_MXF", "Canon_CRM", "Canon_MP4", "Canon"):
-                    result.camera_label = label
-                    result.confidence = "strong"
-                return True
-        # Raw string fallback for unknown Canon models
-        if camera_str.strip() and result.camera_label in ("Canon_MXF", "Canon_CRM", "Canon_MP4", "Canon"):
-            ev = DetectionEvidence(
-                method="resolve_metadata",
-                source=f"Camera Type={camera_str}",
-                confidence="inferred",
-                camera_type=cam_type,
-                camera_label=camera_str.strip(),
-            )
-            result.add_evidence(ev)
-            result.camera_label = camera_str.strip()
-            return True
-        return False
+        # Preserve the specific Canon ecosystem type on the evidence; when the
+        # detection has already been refined to a model label, fall back to the
+        # MXF ecosystem token.
+        ecosystem = cam_type if cam_type.startswith("Canon") else "Canon_MXF"
+        return self._apply_resolve_model_evidence(
+            camera_str, result,
+            ecosystem=ecosystem,
+            model_map=self.MODEL_MAP,
+            generic_labels=self._CANON_GENERIC_LABELS,
+        )
 
 
 # ============================================================================
@@ -878,7 +1100,7 @@ class SonyDetector(BaseDetector):
             cache[folder_key] = None
             return None
 
-        models_sorted = sorted(self.MODEL_MAP.items(), key=lambda kv: -len(kv[0]))
+        models_sorted = _sorted_model_map(self.MODEL_MAP)
         texts = [
             data.decode('ascii', errors='ignore'),
             data.decode('utf-16-be', errors='ignore'),
@@ -907,6 +1129,15 @@ class SonyDetector(BaseDetector):
         Sony cameras write a companion XML for each clip:
             C001C001_260203PU.MP4  →  C001C001_260203PUM01.XML
         The XML contains <Device manufacturer="Sony" modelName="ILME-FX3"/>.
+
+        HIJACK GUARD (finding #28 / HOLE 2): a same-stem {stem}M01.XML is treated
+        as Sony evidence ONLY when its ROOT element is <NonRealTimeMeta> AND it
+        carries <Device manufacturer="Sony" modelName=...>. The root-element
+        check blocks a foreign document (ARRI/Canon) that happens to share the
+        stem and carries a stray Sony Device. The namespace URI is NOT checked:
+        genuine Sony NRT XML ships with no/versioned/foreign namespace URIs, and
+        requiring a specific namespace string previously DROPPED real Sony clips
+        (HOLE 2). The real signal is the NonRealTimeMeta root + Sony manufacturer.
         """
         stem = file_path.stem
         # Try the standard M01 sidecar naming
@@ -920,16 +1151,27 @@ class SonyDetector(BaseDetector):
             import xml.etree.ElementTree as ET
             tree = ET.parse(str(xml_path))
             root = tree.getroot()
-            # Namespace varies; try with and without
-            ns = {'nrt': 'urn:schemas-professionalDisc:nonRealTimeMeta:ver.2.20'}
-            device = root.find('.//nrt:Device', ns)
-            if device is None:
-                device = root.find('.//{urn:schemas-professionalDisc:nonRealTimeMeta:ver.2.10}Device')
-            if device is None:
-                device = root.find('.//Device')
+
+            # Root must be a NonRealTimeMeta document (namespace-agnostic). This
+            # alone blocks a foreign-root XML carrying a stray Sony Device.
+            root_tag = root.tag
+            root_local = root_tag.rsplit('}', 1)[-1] if '}' in root_tag else root_tag
+            if root_local != 'NonRealTimeMeta':
+                return None
+
+            # Namespace varies; find the Device element by local tag name.
+            device = None
+            for el in root.iter():
+                t = el.tag
+                local = t.rsplit('}', 1)[-1] if '}' in t else t
+                if local == 'Device':
+                    device = el
+                    break
             if device is not None:
                 mfr = device.get('manufacturer', '')
                 model = device.get('modelName', '')
+                # NonRealTimeMeta root + Sony manufacturer + a model name is the
+                # genuine signal — regardless of the namespace URI.
                 if mfr.lower() == 'sony' and model:
                     return self.MODEL_MAP.get(model, model)
         except Exception:
@@ -966,34 +1208,12 @@ class SonyDetector(BaseDetector):
     def add_resolve_evidence(self, camera_str: str, cam_type: str, result: CameraDetectionResult) -> bool:
         if cam_type != "Sony" and cam_type not in self.MODEL_MAP.values():
             return False
-        name_upper = camera_str.upper()
-        for keyword, label in self.MODEL_MAP.items():
-            if keyword.upper() in name_upper:
-                ev = DetectionEvidence(
-                    method="resolve_metadata",
-                    source=f"Camera Type={camera_str}",
-                    confidence="strong",
-                    camera_type="Sony",
-                    camera_label=label,
-                )
-                result.add_evidence(ev)
-                if result.camera_label in ("Sony",):
-                    result.camera_label = label
-                    result.confidence = "strong"
-                return True
-        # Raw string fallback for unknown Sony models
-        if camera_str.strip() and result.camera_label in ("Sony",):
-            ev = DetectionEvidence(
-                method="resolve_metadata",
-                source=f"Camera Type={camera_str}",
-                confidence="inferred",
-                camera_type="Sony",
-                camera_label=camera_str.strip(),
-            )
-            result.add_evidence(ev)
-            result.camera_label = camera_str.strip()
-            return True
-        return False
+        return self._apply_resolve_model_evidence(
+            camera_str, result,
+            ecosystem="Sony",
+            model_map=self.MODEL_MAP,
+            generic_labels=("Sony",),
+        )
 
 
 # ============================================================================
@@ -1058,7 +1278,11 @@ class ARRIDetector(BaseDetector):
         if '_CANON' in file_path.name.upper():
             return []
 
-        # Check for ALE sidecar (definitive ARRI evidence)
+        # Gather positive ARRI signals. Cinema naming alone is SHARED with
+        # Canon/Sony and must never confidently win (findings #2, #5, #8). A
+        # confident ARRI claim requires either:
+        #   - an ALE that yields an ARRI Camera_model for THIS clip, or
+        #   - ALEXA/AMIRA model bytes in the file header.
         ale_dir_cache = context.get('ale_dir_cache', {})
         clip_dir = file_path.parent
         has_ale = self._check_for_ale_cached(clip_dir, ale_dir_cache)
@@ -1066,50 +1290,116 @@ class ARRIDetector(BaseDetector):
             has_ale = self._check_for_ale_cached(clip_dir.parent, ale_dir_cache)
         context['ale_dir_cache'] = ale_dir_cache
 
-        if has_ale:
+        ale_model = self._detect_model_from_ale(str(file_path), context) if has_ale else None
+        header_model, header_trustworthy = self._detect_model_from_file_header(
+            str(file_path), context)
+
+        # --- Positive ARRI signal: ALE Camera_model for this clip ---
+        if ale_model:
             evidence.append(DetectionEvidence(
                 method="sidecar",
-                source="ALE file present",
+                source=f"ALE: Camera_model={ale_model}",
                 confidence="definitive",
                 camera_type="ARRI",
+                camera_label=ale_model,
             ))
-            # Get specific model from ALE
-            model = self._detect_model_from_ale(str(file_path), context)
-            if not model:
-                model = self._detect_model_from_file_header(str(file_path), context)
-            if model:
-                evidence.append(DetectionEvidence(
-                    method="sidecar",
-                    source=f"ALE: Camera_model={model}",
-                    confidence="definitive",
-                    camera_type="ARRI",
-                    camera_label=model,
-                ))
             return evidence
 
-        # MXF with cinema naming but no ALE — likely ARRI but not certain
-        if ext == '.mxf':
+        # --- Positive ARRI signal: trustworthy ALEXA/AMIRA header bytes ---
+        # A model keyword is trusted at STRONG only when it is a genuine ARRI
+        # signal (ARRI maker anchor present, or a clean model value). Otherwise
+        # the 'ALEXA'/'AMIRA' run could be a look/LUT name embedded in a graded
+        # Sony/BMD file (HOLE 1), so we must NOT confidently win — emit a model-
+        # less 'inferred' ARRI so it routes to review (or becomes conflicting if
+        # Sony/BMD evidence is present), never a confident Videos/Alexa_* move.
+        if header_model and header_trustworthy:
             evidence.append(DetectionEvidence(
-                method="naming_pattern",
-                source="cinema_clip_pattern + .mxf (no ALE)",
+                method="header_bytes",
+                source=f"header: {header_model} (trustworthy ARRI signal)",
+                confidence="strong",
+                camera_type="ARRI",
+                camera_label=header_model,
+            ))
+            return evidence
+
+        if header_model and not header_trustworthy:
+            evidence.append(DetectionEvidence(
+                method="header_bytes",
+                source=f"header model keyword '{header_model}' in look/LUT context "
+                       "(not a trustworthy ARRI signal)",
                 confidence="inferred",
                 camera_type="ARRI",
             ))
-            # Try MXF header for ALEXA/AMIRA model strings
-            model = self._detect_model_from_file_header(str(file_path), context)
-            if model:
-                evidence.append(DetectionEvidence(
-                    method="header_bytes",
-                    source=f"MXF header: {model}",
-                    confidence="strong",
-                    camera_type="ARRI",
-                    camera_label=model,
-                ))
+            return evidence
 
+        # --- No positive ARRI signal. ---
+        # Bare ALE present but no ARRI model + no header hit: the ALE is not a
+        # reliable ARRI signal on its own (finding #2). Emit at most a weak,
+        # ecosystem-only candidate so that — absent corroborating evidence —
+        # the result is generic/low-confidence and the safety gate routes it to
+        # review, rather than a confident ARRI claim that silently wins.
+        if has_ale:
+            evidence.append(DetectionEvidence(
+                method="sidecar",
+                source="ALE file present (no ARRI Camera_model for this clip)",
+                confidence="inferred",
+                camera_type="ARRI",
+            ))
+            return evidence
+
+        # No ALE, no header model — cinema naming only. This is shared naming
+        # (Canon/Sony/ARRI). Emit a low-confidence ARRI candidate so the clip is
+        # always SURFACED (never dropped — finding #3 for .mov) but cannot
+        # confidently win against Canon/Sony header/path evidence (findings #5,
+        # #8). The gate will route a sole-inferred-ARRI card to review.
+        evidence.append(DetectionEvidence(
+            method="naming_pattern",
+            source=f"cinema_clip_pattern + {ext} (no ALE, no ARRI header)",
+            confidence="inferred",
+            camera_type="ARRI",
+        ))
         return evidence
 
-    def _detect_model_from_file_header(self, file_path: str, context: dict) -> Optional[str]:
-        """Scan first 512 KB of an ARRI file for ALEXA/AMIRA model strings.
+    # Literal ARRI brand-anchor byte runs that prove the file came from an ARRI
+    # body (as opposed to a graded Sony/BMD file that merely embeds an "ALEXA"
+    # look/LUT name). Mirrors Canon's anchored _probe_canon_mxf_header
+    # discipline (HOLE 1). 'ALEXA'/'AMIRA' are model keywords, NOT brand
+    # anchors, precisely because look names contain them.
+    _ARRI_BRAND_ANCHORS = (
+        "ARRIRAW",
+        "com.arri",
+        "ARRI Meta",
+        "ARRI MXF",
+        "uddc",          # ARRI QuickTime user-data maker atom
+        "ARRI ",         # 'ARRI ' with trailing space (maker string, not 'ALEXA')
+    )
+
+    # Look / LUT / colour-grade context that marks an ALEXA/AMIRA byte run as a
+    # LOOK NAME embedded in a graded NON-ARRI file (e.g. "ALEXA 35 EMULATION",
+    # an ASC-CDL note, a colour-science comment) rather than a genuine ARRI
+    # camera model value (HOLE 1). When present near the keyword, the model
+    # match is NOT trustworthy and must be downgraded.
+    _LOOK_CONTEXT_RE = re.compile(
+        r'EMULAT|\bLUT\b|\bLOOK\b|ASC[ \-]?CDL|\bCDL\b|REC\.?\s?709|'
+        r'\bGRADE\b|COLOR ?SCIENCE|COLOUR ?SCIENCE|TONE ?MAP|\bGAMUT\b',
+        re.IGNORECASE,
+    )
+
+    def _detect_model_from_file_header(
+        self, file_path: str, context: dict
+    ) -> Tuple[Optional[str], bool]:
+        """Scan first 512 KB of a file for ARRI model strings, returning whether
+        the match is a TRUSTWORTHY positive ARRI signal.
+
+        Returns (model, trustworthy):
+          - model: friendly label from MODEL_MAP if an ALEXA/AMIRA keyword is
+            present, else None.
+          - trustworthy: True only when a literal ARRI maker anchor is present
+            (ARRIRAW / com.arri / 'ARRI ' maker string / ARRI MXF / uddc). A
+            bare 'ALEXA 35' byte run with no ARRI maker bytes — e.g. a look name
+            in a graded Sony/BMD file ("ALEXA 35 EMULATION") — sets model but
+            trustworthy=False (HOLE 1) so it is downgraded to inferred (routed to
+            review) rather than winning as a confident ARRI move.
 
         Cached per folder — all clips on a card come from the same body.
         """
@@ -1122,24 +1412,48 @@ class ARRIDetector(BaseDetector):
             with open(file_path, 'rb') as f:
                 data = f.read(524288)
         except Exception:
-            cache[folder_key] = None
-            return None
+            cache[folder_key] = (None, False)
+            return (None, False)
 
-        models_sorted = sorted(self.MODEL_MAP.items(), key=lambda kv: -len(kv[0]))
+        models_sorted = _sorted_model_map(self.MODEL_MAP)
         texts = [
             data.decode('ascii', errors='ignore'),
             data.decode('utf-16-be', errors='ignore'),
             data.decode('utf-16-le', errors='ignore'),
         ]
+
+        has_brand_anchor = any(
+            anchor in text for text in texts for anchor in self._ARRI_BRAND_ANCHORS
+        )
+        has_look_context = any(self._LOOK_CONTEXT_RE.search(text) for text in texts)
+
+        model = None
         for text in texts:
             for keyword, label in models_sorted:
                 if keyword in text:
-                    cache[folder_key] = label
-                    log.info(f"ARRI header detection: '{keyword}' → '{label}' from {file_path}")
-                    return label
+                    model = label
+                    break
+            if model:
+                break
 
-        cache[folder_key] = None
-        return None
+        # A model keyword is a trustworthy ARRI signal ONLY when a literal ARRI
+        # maker anchor is present in the header. A bare model byte run with no
+        # ARRI maker bytes is indistinguishable from a look/LUT name embedded in
+        # a graded non-ARRI file (e.g. "ALEXA 35 EMULATION", an ASC-CDL note), so
+        # it is downgraded to 'inferred' and routed to review rather than winning
+        # as a confident ARRI move (HOLE 1). has_look_context is retained for
+        # diagnostics only.
+        trustworthy = bool(model) and has_brand_anchor
+        if model:
+            log.info(
+                f"ARRI header detection: '{model}' "
+                f"(brand_anchor={has_brand_anchor}, look_context={has_look_context}, "
+                f"trustworthy={trustworthy}) from {file_path}"
+            )
+
+        result = (model, trustworthy)
+        cache[folder_key] = result
+        return result
 
     def _check_for_ale_cached(self, directory: Path, cache: dict) -> bool:
         """Check if a directory contains .ale files, with caching."""
@@ -1154,100 +1468,155 @@ class ARRIDetector(BaseDetector):
         return cache[key]
 
     def _detect_model_from_ale(self, clip_path: str, context: dict) -> Optional[str]:
-        """Read ARRI camera model from ALE file in clip directory."""
-        clip_dir = Path(clip_path).parent
-        ale_file = None
+        """Resolve THIS clip's ARRI Camera_model from an ALE sidecar.
+
+        Per-clip matching (finding #4): consolidated ALEs cover multiple bodies,
+        so we parse a {clip_name -> Camera_model} map per ALE file and look up
+        THIS clip by its basename (stem). Falls back across ALL .ale files in
+        the clip dir and its parent — a column-less / clip-less ALE does NOT
+        block a valid ALE elsewhere (finding #54). Returns the model for this
+        clip, or None (ecosystem-only) if no ALE references it.
+        """
+        clip_p = Path(clip_path)
+        clip_dir = clip_p.parent
+        clip_stem = clip_p.stem.lower()
+
+        ale_files = []
+        seen = set()
         for search_dir in [clip_dir, clip_dir.parent]:
+            if str(search_dir) in seen:
+                continue
+            seen.add(str(search_dir))
             try:
-                for f in search_dir.iterdir():
-                    if f.suffix.lower() == '.ale':
-                        ale_file = f
-                        break
+                for f in sorted(search_dir.iterdir()):
+                    if f.is_file() and f.suffix.lower() == '.ale':
+                        ale_files.append(f)
             except OSError:
                 continue
-            if ale_file:
-                break
 
-        if not ale_file:
+        if not ale_files:
             return None
 
-        ale_cache = context.get('ale_cache', {})
-        ale_key = str(ale_file)
-        if ale_key in ale_cache:
-            return ale_cache[ale_key]
+        # Try each ALE; the first that actually references this clip wins.
+        # If none reference the clip by name, fall back to any ALE that yields
+        # a single distinct model (a single-body ALE) so legitimate one-camera
+        # cards still resolve a model.
+        single_model_fallback: Optional[str] = None
+        for ale_file in ale_files:
+            clip_map = self._parse_ale_clip_models(str(ale_file), context)
+            if not clip_map:
+                continue
+            # 1. EXACT stem match (case-insensitive — keys are lowercased).
+            if clip_stem in clip_map:
+                model = clip_map[clip_stem]
+                if model:
+                    return model
+            # 2. Boundary-anchored prefix match: ALE 'Name' rows carry the
+            # reel+clip ID (e.g. 'A001C001') while the filename adds a date/take
+            # suffix ('A001C001_240612_R1XY'). Match only when the row name is a
+            # prefix of the clip stem AT A SEGMENT BOUNDARY (next char is a '_'
+            # or '.'). This keeps the legitimate per-clip match while rejecting
+            # the unsafe bleed the audit names (LOW-2 / finding #4): a SHORTER
+            # clip stem like 'a001c00' must NOT match row 'a001c001', and
+            # 'a001c001...' must NOT match a different row 'a001c002'.
+            matched_model = None
+            ambiguous = False
+            for name, model in clip_map.items():
+                if not model:
+                    continue
+                if clip_stem.startswith(name) and \
+                        len(clip_stem) > len(name) and \
+                        clip_stem[len(name)] in ('_', '.', '-'):
+                    if matched_model is None:
+                        matched_model = model
+                    elif matched_model != model:
+                        ambiguous = True
+            if matched_model is not None and not ambiguous:
+                return matched_model
+            # 3. Track a single-distinct-model ALE as a last-resort fallback for
+            # a clip not named in any ALE (a one-body card whose clip names don't
+            # appear as ALE rows).
+            distinct = {m for m in clip_map.values() if m}
+            if len(distinct) == 1 and single_model_fallback is None:
+                single_model_fallback = next(iter(distinct))
 
+        return single_model_fallback
+
+    def _parse_ale_clip_models(self, ale_path: str, context: dict) -> Dict[str, Optional[str]]:
+        """Parse an ALE into a {clip_name_lower -> friendly_model} map.
+
+        Cached per ALE file path. A column-less ALE caches an EMPTY map (not a
+        poisoning None) so it is skipped without masking other ALEs (finding
+        #54). Clip names come from the 'Name' (or 'Clip') column.
+        """
+        cache = context.setdefault('ale_clip_cache', {})
+        if ale_path in cache:
+            return cache[ale_path]
+
+        clip_map: Dict[str, Optional[str]] = {}
         try:
-            with open(ale_file, 'r', encoding='utf-8', errors='ignore') as f:
+            with open(ale_path, 'r', encoding='utf-8', errors='ignore') as f:
                 lines = f.readlines()
 
             in_column = False
             in_data = False
-            col_idx = -1
+            model_idx = -1
+            name_idx = -1
             for line in lines:
-                line = line.strip()
-                if line == 'Column':
+                line = line.rstrip('\n').rstrip('\r')
+                stripped = line.strip()
+                if stripped == 'Column':
                     in_column = True
                     continue
                 if in_column:
                     cols = line.split('\t')
+                    cols = [c.strip() for c in cols]
                     try:
-                        col_idx = cols.index('Camera_model')
+                        model_idx = cols.index('Camera_model')
                     except ValueError:
-                        ale_cache[ale_key] = None
-                        context['ale_cache'] = ale_cache
-                        return None
+                        model_idx = -1
+                    for name_col in ('Name', 'Clip', 'clip', 'name'):
+                        if name_col in cols:
+                            name_idx = cols.index(name_col)
+                            break
                     in_column = False
+                    # No Camera_model column → empty map (skip, don't poison).
+                    if model_idx < 0:
+                        cache[ale_path] = {}
+                        return {}
                     continue
-                if line == 'Data':
+                if stripped == 'Data':
                     in_data = True
                     continue
-                if in_data and col_idx >= 0:
+                if in_data and model_idx >= 0:
                     fields = line.split('\t')
-                    if len(fields) > col_idx:
-                        model = fields[col_idx].strip()
-                        if model:
-                            result = self.MODEL_MAP.get(model, model)
-                            ale_cache[ale_key] = result
-                            context['ale_cache'] = ale_cache
-                            return result
-
-            ale_cache[ale_key] = None
+                    if len(fields) > model_idx:
+                        raw_model = fields[model_idx].strip()
+                        model = self.MODEL_MAP.get(raw_model, raw_model) if raw_model else None
+                        key = None
+                        if name_idx >= 0 and len(fields) > name_idx:
+                            key = fields[name_idx].strip()
+                        if key:
+                            # Index by both full name and extension-stripped stem.
+                            clip_map[key.lower()] = model
+                            stem = os.path.splitext(key)[0].strip().lower()
+                            if stem and stem != key.lower():
+                                clip_map.setdefault(stem, model)
         except Exception:
-            ale_cache[ale_key] = None
-        context['ale_cache'] = ale_cache
-        return None
+            clip_map = {}
+
+        cache[ale_path] = clip_map
+        return clip_map
 
     def add_resolve_evidence(self, camera_str: str, cam_type: str, result: CameraDetectionResult) -> bool:
         if cam_type != "ARRI" and cam_type not in self.MODEL_MAP.values():
             return False
-        name_upper = camera_str.upper()
-        for keyword, label in self.MODEL_MAP.items():
-            if keyword.upper() in name_upper:
-                ev = DetectionEvidence(
-                    method="resolve_metadata",
-                    source=f"Camera Type={camera_str}",
-                    confidence="strong",
-                    camera_type="ARRI",
-                    camera_label=label,
-                )
-                result.add_evidence(ev)
-                if result.camera_label in ("ARRI",):
-                    result.camera_label = label
-                    result.confidence = "strong"
-                return True
-        # Raw string fallback for unknown ARRI models
-        if camera_str.strip() and result.camera_label in ("ARRI",):
-            ev = DetectionEvidence(
-                method="resolve_metadata",
-                source=f"Camera Type={camera_str}",
-                confidence="inferred",
-                camera_type="ARRI",
-                camera_label=camera_str.strip(),
-            )
-            result.add_evidence(ev)
-            result.camera_label = camera_str.strip()
-            return True
-        return False
+        return self._apply_resolve_model_evidence(
+            camera_str, result,
+            ecosystem="ARRI",
+            model_map=self.MODEL_MAP,
+            generic_labels=("ARRI",),
+        )
 
 
 # ============================================================================

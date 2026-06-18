@@ -194,10 +194,40 @@ def make_arri_prores_noale_card(root, reel="A001", folder_name=None):
 def make_arri_mxf_header_card(root, reel="A001", model="ALEXA Mini LF",
                               folder_name=None):
     """ARRI .mxf with cinema naming and NO ALE, but model string in header.
-    Current code emits an 'inferred' ARRI naming match + 'strong' header."""
+    A genuine ARRI file carries an ARRI maker anchor ('ARRI MXF') alongside the
+    model, so the header is a TRUSTWORTHY positive ARRI signal -> strong."""
     card = _mkdir(os.path.join(root, folder_name or reel))
     sub = _mkdir(os.path.join(card, f"{reel}C001"))
-    data = b"\x06\x0e\x2b\x34" + _FILLER + model.encode("ascii") + b"\x00" + _FILLER
+    data = (b"\x06\x0e\x2b\x34" + _FILLER + b"ARRI MXF\x00"
+            + model.encode("ascii") + b"\x00" + _FILLER)
+    _write_bytes(os.path.join(sub, f"{reel}C001_240612_R1XY.mxf"), data)
+    return card
+
+
+def make_arri_prores_mov_header_card(root, reel="A001", model="ALEXA",
+                                     folder_name=None):
+    """ARRI ProRes .mov, cinema-named, NO ALE (contract c). A genuine ARRI
+    QuickTime file carries the ARRI maker atom ('com.arri') alongside the model,
+    so the header is a TRUSTWORTHY positive ARRI signal -> strong, no ALE
+    required."""
+    card = _mkdir(os.path.join(root, folder_name or reel))
+    sub = _mkdir(os.path.join(card, f"{reel}C001"))
+    data = (b"\x00\x00\x00\x18ftypqt  " + _FILLER + b"com.arri\x00"
+            + model.encode("ascii") + b"\x00" + _FILLER)
+    _write_bytes(os.path.join(sub, f"{reel}C001_240612_R1XY.mov"), data)
+    return card
+
+
+def make_fake_alexa_token_card(root, reel="A001", folder_name=None):
+    """A NON-ARRI cinema-named .mxf whose header contains a bare 'ALEXA' byte
+    run with NO ARRI maker anchor and NO look/grade context words (HOLE 1, the
+    strict case). Must NOT be claimed as a confident (strong) ARRI: it has no
+    way to be told apart from a genuine ARRI file other than the missing maker
+    bytes, so it must be downgraded to inferred and routed to review."""
+    card = _mkdir(os.path.join(root, folder_name or reel))
+    sub = _mkdir(os.path.join(card, f"{reel}C001"))
+    # 'ALEXA' present, but no 'ARRI'/'com.arri'/'ARRIRAW' maker bytes anywhere.
+    data = b"\x00\x00\x00\x18ftypmp42" + _FILLER + b"ALEXA\x00" + _FILLER
     _write_bytes(os.path.join(sub, f"{reel}C001_240612_R1XY.mxf"), data)
     return card
 
@@ -290,18 +320,37 @@ def make_canon_mxf_card(root, reel="A001", model="C300 Mark III",
 
 def make_stripped_canon_mxf_card(root, reel="A003", folder_name=None,
                                  embed_date="240612"):
-    """Flattened Canon MXF (finding #8 / #22).
+    """Flattened Canon MXF, NO Canon header bytes (finding #8 / #22).
 
-    A DIT re-wrapped a Canon C300 MkIII card: removed CONTENTS/CLIPS, dropped
-    the _CANON suffix, no XML/MIF/ALE. Clips keep cinema A003C012 names. The
-    ONLY detectors that fire are ARRIDetector ('inferred' ARRI from cinema
-    naming). Current code mislabels this ARRI; the safe behavior is to either
-    probe the Canon MXF header or refuse to auto-route (needs_review).
+    A DIT re-wrapped a Canon card: removed CONTENTS/CLIPS, dropped the _CANON
+    suffix, no XML/MIF/ALE, and the header has no 'Canon EOS' marker. Cinema
+    A003C012 names remain. The only positive signal anywhere is ARRI's
+    inferred cinema-naming guess. Safe behavior: NOT a confident ARRI claim →
+    needs_review (gated, no executable move).
     """
     card = _mkdir(os.path.join(root, folder_name or f"A_{reel}"))
-    # bare cinema-named .mxf, no _CANON, no CONTENTS, no sidecar
+    # bare cinema-named .mxf, no _CANON, no CONTENTS, no sidecar, no header model
     _write_bytes(os.path.join(card, f"{reel}C012_{embed_date}.mxf"),
                  b"\x06\x0e\x2b\x34" + _FILLER)
+    return card
+
+
+def make_stripped_canon_mxf_card_with_header(root, reel="A003",
+                                             model="C400", folder_name=None,
+                                             embed_date="240612"):
+    """Flattened Canon MXF WITH 'Canon EOS <model>' bytes in the MXF header
+    (finding #8).
+
+    Same stripped layout as make_stripped_canon_mxf_card (no /CONTENTS/CLIPS,
+    no _CANON, no XML), but the header partition carries the Canon product
+    string. The MXF-header probe must classify this as Canon (Canon_MXF /
+    <model>, strong) and beat ARRI's weak cinema-naming guess.
+    """
+    card = _mkdir(os.path.join(root, folder_name or f"A_{reel}"))
+    model_str = model if model.upper().startswith("EOS ") else f"EOS {model}"
+    header = (b"\x06\x0e\x2b\x34" + _FILLER
+              + b"Canon " + model_str.encode("ascii") + b"\x00" + _FILLER)
+    _write_bytes(os.path.join(card, f"{reel}C012_{embed_date}.mxf"), header)
     return card
 
 
@@ -368,6 +417,48 @@ def make_sony_unmodeled_card(root, reel="C001", folder_name=None):
     # no model bytes in header, no sidecars
     _write_bytes(os.path.join(clip, f"{reel}C001_260203PU.MP4"),
                  b"\x00\x00\x00\x18ftypmp42" + _FILLER)
+    return card
+
+
+def make_mxf_with_foreign_m01_xml(root, reel="A001", folder_name=None):
+    """An .mxf with a coincidental {stem}M01.XML that is NOT a Sony NRT XML
+    (finding #28 hijack guard).
+
+    The XML is arbitrary (wrong root element / non-Sony manufacturer), so the
+    Sony clip-XML fallback must NOT claim this clip. Cinema-named, no ALE, no
+    header model — Sony emits no evidence; ARRI emits only inferred. The
+    contract is purely: camera_type is NOT 'Sony'.
+    """
+    card = _mkdir(os.path.join(root, folder_name or reel))
+    stem = f"{reel}C001_240612_R1XY"
+    _write_bytes(os.path.join(card, stem + ".mxf"),
+                 b"\x06\x0e\x2b\x34" + _FILLER)
+    # Looks superficially like a sidecar but is not a Sony NonRealTimeMeta doc.
+    xml = (
+        '<?xml version="1.0"?>\n'
+        '<ClipMetadata xmlns="http://example.com/arbitrary">\n'
+        '  <Device manufacturer="ARRI" modelName="ALEXA 35"/>\n'
+        '</ClipMetadata>\n'
+    )
+    _write_text(os.path.join(card, stem + "M01.XML"), xml)
+    return card
+
+
+def make_sony_clipxml_only(root, reel="C001", model="ILME-FX30",
+                           folder_name=None):
+    """A single .mp4 whose {stem}M01.XML is a genuine Sony NRT XML (contract j,
+    positive half). Resolves to its model via the clip-XML fallback."""
+    card = _mkdir(os.path.join(root, folder_name or "CLIP"))
+    stem = f"{reel}C001_260203PU"
+    _write_bytes(os.path.join(card, stem + ".MP4"),
+                 b"\x00\x00\x00\x18ftypmp42" + _FILLER)
+    xml = (
+        '<?xml version="1.0"?>\n'
+        '<NonRealTimeMeta xmlns="urn:schemas-professionalDisc:nonRealTimeMeta:ver.2.20">\n'
+        f'  <Device manufacturer="Sony" modelName="{model}"/>\n'
+        '</NonRealTimeMeta>\n'
+    )
+    _write_text(os.path.join(card, stem + "M01.XML"), xml)
     return card
 
 
