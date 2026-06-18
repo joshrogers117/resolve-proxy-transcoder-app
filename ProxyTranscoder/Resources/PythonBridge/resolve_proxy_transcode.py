@@ -94,6 +94,87 @@ MIN_CLIP_DURATION_SEC = 1.0
 
 
 # ============================================================================
+# LABEL SAFETY (Phase 0 — findings #6 #7 #16 #60)
+# ============================================================================
+
+# Generic ecosystem / brand tokens that the detectors emit when they cannot
+# resolve a specific camera model. These are NOT safe to use as a model-folder
+# name (we don't actually know the body), so a card whose label is one of these
+# must be routed to user review rather than auto-moved into Videos/{model}/.
+#
+# Enumerated from detectors.py: every camera_type the detectors set, plus the
+# bare "Canon" token used in the Canon raw-string fallback gates, and "Photo".
+GENERIC_ECOSYSTEM_LABELS = frozenset({
+    "RED",
+    "Blackmagic",
+    "Canon",
+    "Canon_MXF",
+    "Canon_MP4",
+    "Canon_CRM",
+    "Sony",
+    "ARRI",
+    "Photo",
+    "Unknown",
+    "Unknown_Recorder",
+})
+
+# Characters allowed in a sanitized path-component label.
+_SANITIZE_ALLOWED = re.compile(r'[^A-Za-z0-9 _.+\-]')
+_SANITIZE_WS_RUN = re.compile(r'\s+')
+_SANITIZE_CTRL = re.compile(r'[\x00-\x1f\x7f]')
+_SANITIZE_MAX_LEN = 40
+
+
+def sanitize_label(label: Optional[str], fallback: str) -> str:
+    """Sanitize a camera/recorder model label for use as a filesystem path
+    component. Header/metadata/Resolve-derived labels are untrusted and must
+    never become a literal folder name without passing through here.
+
+    Rules (findings #6 #7 #16 #60):
+      - None/empty (after processing) → return fallback.
+      - Remove path separators / traversal: '/', '\\', ':', and any '..'.
+      - Strip ASCII control chars; collapse internal whitespace runs to '_'.
+      - Restrict to charset [A-Za-z0-9 _.+-]; drop anything else.
+      - Convert remaining spaces to '_'. Trim leading/trailing '._- '.
+      - Cap length to 40 chars.
+      - Empty result → return fallback.
+    """
+    if label is None:
+        return fallback
+
+    s = str(label)
+
+    # Strip ASCII control characters first.
+    s = _SANITIZE_CTRL.sub('', s)
+
+    # Remove path separators and traversal sequences. Order matters: drop the
+    # separators, then collapse any '..' runs so e.g. "a/../b" cannot escape.
+    s = s.replace('/', '').replace('\\', '').replace(':', '')
+    while '..' in s:
+        s = s.replace('..', '')
+
+    # Collapse internal whitespace runs to a single '_'.
+    s = _SANITIZE_WS_RUN.sub('_', s)
+
+    # Restrict to the safe charset (drop anything else).
+    s = _SANITIZE_ALLOWED.sub('', s)
+
+    # Any remaining spaces (none should survive the WS collapse, but be safe).
+    s = s.replace(' ', '_')
+
+    # Trim leading/trailing dot/underscore/hyphen/space.
+    s = s.strip('._- ')
+
+    # Cap length, then re-trim in case the cut landed on a trim char.
+    if len(s) > _SANITIZE_MAX_LEN:
+        s = s[:_SANITIZE_MAX_LEN].strip('._- ')
+
+    if not s:
+        return fallback
+    return s
+
+
+# ============================================================================
 # DATA CLASSES
 # ============================================================================
 
@@ -108,6 +189,10 @@ class MediaClip:
     card_folder: str       # the folder this was found in
     # Detection evidence from evidence-fusion architecture
     detection: Optional[CameraDetectionResult] = None
+    # Detection-confidence propagation (Phase 0 — findings #1 #15 #16 #23 #31)
+    detection_confidence: str = "inferred"
+    detection_candidates: List[Tuple[str, str]] = field(default_factory=list)
+    conflict_reason: Optional[str] = None
     # Populated after Resolve import:
     width: Optional[int] = None
     height: Optional[int] = None
@@ -136,6 +221,13 @@ class CardInfo:
     # Proxy status (Phase 3): "none", "partial", "complete"
     proxy_status: str = "none"
     proxy_folder: Optional[str] = None
+    # Needs-review gate (Phase 0 — findings #1 #15 #16 #17 #23 #31)
+    # When True the engine refuses to auto-route this card during reorganize;
+    # it is surfaced for user assignment instead of moving irreplaceable media.
+    needs_review: bool = False
+    review_reason: str = ""
+    suggested_label: str = ""
+    candidates: List[Tuple[str, str]] = field(default_factory=list)
 
     @property
     def clip_count(self) -> int:
@@ -471,6 +563,9 @@ def scan_input_folder(input_path: str) -> List[CardInfo]:
             camera_type=cam_type,
             card_folder=card_folder,
             detection=detection,
+            detection_confidence=getattr(detection, "confidence", "inferred"),
+            detection_candidates=list(getattr(detection, "candidates", []) or []),
+            conflict_reason=getattr(detection, "conflict_reason", None),
         )
 
         # Group by (camera_type, card_id, card_folder) to prevent offload collisions
@@ -491,6 +586,12 @@ def scan_input_folder(input_path: str) -> List[CardInfo]:
 
     # Detect card ID collisions (same camera_type + card_id from different folders)
     _detect_card_collisions(cards)
+
+    # Evaluate the needs-review safety gate for every card (Phase 0 —
+    # findings #1 #15 #16 #17 #23 #31). Cards that are not confidently named
+    # are flagged so the reorg planner refuses to auto-route them.
+    for card in cards:
+        _evaluate_card_review(card)
 
     # Check for already-proxied clips by scanning _Proxy folders
     _detect_existing_proxies(cards, input_dir)
@@ -516,6 +617,84 @@ def _detect_card_collisions(cards: List[CardInfo]):
                     f"Multiple '{cid}' cards found for {cam}. "
                     f"These appear to be separate offloads."
                 )
+
+
+# Confidence levels the engine is willing to auto-route on. Anything weaker
+# (or "conflicting") forces the card to user review.
+_CONFIDENT_LEVELS = frozenset({"definitive", "strong"})
+
+
+def _evaluate_card_review(card: CardInfo) -> None:
+    """Decide whether a card is safe to auto-route, or must be flagged for
+    user review before any media is moved (Phase 0 — findings #1 #15 #16
+    #17 #23 #31).
+
+    A card needs_review when ANY of:
+      a) detection confidence is "conflicting" or weaker than strong/definitive;
+      b) its camera_label is a bare generic ecosystem token (we cannot name a
+         model folder safely);
+      c) its clips disagree on refined model (post-preflight camera_type
+         differs across clips).
+
+    Sets needs_review / review_reason / suggested_label / candidates. Always
+    sets suggested_label (so the UI can default a value) and candidates (the
+    detection candidates, plus distinct clip models in the mixed-model case).
+    """
+    # Default best label / candidates.
+    card.suggested_label = card.camera_label or card.camera_type or "Unknown"
+    if not card.candidates:
+        card.candidates = list(getattr(card.detection, "candidates", []) or [])
+
+    reasons = []
+
+    # (a) confidence gate
+    confidence = (
+        getattr(card.detection, "confidence", None)
+        or (card.clips[0].detection_confidence if card.clips else "inferred")
+        or "inferred"
+    )
+    if confidence == "conflicting":
+        cand_str = "/".join(
+            cl for _ct, cl in card.candidates
+        ) if card.candidates else (card.camera_label or card.camera_type)
+        reasons.append(f"conflicting:{cand_str}")
+    elif confidence not in _CONFIDENT_LEVELS:
+        reasons.append(f"low-confidence:{confidence}")
+
+    # (b) generic-ecosystem-only label
+    label = card.camera_label or card.camera_type
+    if not label or label in GENERIC_ECOSYSTEM_LABELS:
+        reasons.append(f"generic:{label or 'Unknown'}")
+    elif len((label or "").strip()) < 2:
+        # Backstop: a single character (e.g. a Resolve "Camera #" unit letter
+        # "A"/"B") is never a real camera model and must never become a
+        # destination folder name (finding #16). Detector-side guards (Phase 1)
+        # reject these at the source; this is the last line of defense.
+        reasons.append(f"invalid-label:{(label or '').strip()}")
+
+    # (c) clips disagree on refined model (matters after preflight refinement,
+    # but also catches a mixed scan-time grouping). Compare the per-clip
+    # camera_type labels; ignore empties.
+    clip_models = []
+    for c in card.clips:
+        m = (c.camera_type or "").strip()
+        if m:
+            clip_models.append(m)
+    distinct_models = sorted(set(clip_models))
+    if len(distinct_models) > 1:
+        reasons.append("mixed-model:" + "/".join(distinct_models))
+        # Surface the distinct clip models as candidates for the UI.
+        existing = {cl for _ct, cl in card.candidates}
+        for m in distinct_models:
+            if m not in existing:
+                card.candidates.append((card.camera_type, m))
+
+    if reasons:
+        card.needs_review = True
+        card.review_reason = "; ".join(reasons)
+    else:
+        card.needs_review = False
+        card.review_reason = ""
 
 
 def _detect_existing_proxies(cards: List[CardInfo], scan_dir: Path):
@@ -671,6 +850,15 @@ _TRACKE_PATTERN = re.compile(r'\b(track\s*e)\b', re.IGNORECASE)
 AUDIO_EXTENSIONS = {'.wav', '.bwf', '.aif', '.aiff', '.mp3'}
 
 
+# Log schema version for the durable transactional reorganize log.
+REORG_LOG_VERSION = 2
+
+
+class ReorgCancelled(Exception):
+    """Raised internally when a reorganize is cancelled between moves."""
+    pass
+
+
 @dataclass
 class ReorgMove:
     """A single move operation in a reorganization plan."""
@@ -700,6 +888,14 @@ class ReorgPlan:
     moves: List[ReorgMove] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     conflicts: List[ReorgConflict] = field(default_factory=list)
+    # Cards the engine refuses to auto-route (Phase 0 — findings #1 #15 #16
+    # #17 #23 #31). Each item is a dict (see _make_review_item). Swift surfaces
+    # these and requires explicit user assignment before they can be moved.
+    needs_review: List[dict] = field(default_factory=list)
+    # Destination collisions blocked from execution (duplicate_card / cross_type).
+    # The colliding moves are excluded from .moves; entries describe what was
+    # blocked so the UI can ask the user to disambiguate (finding #23).
+    blocked: List[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -727,6 +923,8 @@ class ReorgPlan:
                 }
                 for c in self.conflicts
             ],
+            "needs_review": self.needs_review,
+            "blocked": self.blocked,
         }
 
 
@@ -1310,6 +1508,35 @@ def _get_clean_card_name(
     return card_id
 
 
+def _make_review_item(card: CardInfo) -> dict:
+    """Build a JSON-safe needs-review entry for a card the engine refuses to
+    auto-route (Phase 0 — findings #1 #15 #16 #17 #23 #31).
+
+    Shape (stable contract for Swift + tests):
+      {
+        "card_id": str,
+        "camera_type": str,          # ecosystem type
+        "source": str,               # absolute card folder path
+        "suggested_label": str,      # current best label (UI default)
+        "review_reason": str,        # e.g. "conflicting:RED/Blackmagic"
+        "candidates": [ {"camera_type": str, "camera_label": str}, ... ],
+        "clip_count": int,
+      }
+    """
+    return {
+        "card_id": card.card_id,
+        "camera_type": card.camera_type,
+        "source": str(card.card_folder),
+        "suggested_label": card.suggested_label or card.camera_label or card.camera_type,
+        "review_reason": card.review_reason,
+        "candidates": [
+            {"camera_type": ct, "camera_label": cl}
+            for ct, cl in (card.candidates or [])
+        ],
+        "clip_count": len(card.clips),
+    }
+
+
 def build_reorganize_plan(
     input_path: str,
     cards: List[CardInfo],
@@ -1342,6 +1569,18 @@ def build_reorganize_plan(
     # --- Video cards ---
     for card in cards:
         card_path = Path(card.card_folder)
+
+        # SAFETY GATE (Phase 0 — findings #1 #15 #16 #17 #23 #31): never emit an
+        # executable video move for a card the engine is not confident about.
+        # Collect it for user review instead of moving irreplaceable media.
+        if getattr(card, "needs_review", False):
+            plan.needs_review.append(_make_review_item(card))
+            plan.warnings.append(
+                f"Card '{card.card_id}' ({card.camera_type}) needs review "
+                f"before it can be reorganized: {card.review_reason}"
+            )
+            continue
+
         date = _extract_date_from_ancestors(card_path)
 
         # Reel: always use the card ID from the camera's own metadata.
@@ -1372,13 +1611,19 @@ def build_reorganize_plan(
                 f"({card.camera_type}). Using '{date}'."
             )
 
-        camera_model = card.camera_label or card.camera_type
+        # Sanitize the model label before it becomes a path component
+        # (findings #6 #7 #16 #60). The raw label can carry header/metadata
+        # garbage, separators, or '..'. Fall back to the ecosystem type.
+        raw_model = card.camera_label or card.camera_type
+        camera_model = sanitize_label(raw_model, fallback=sanitize_label(card.camera_type, "Unknown"))
 
         # Strip DIT-appended metadata from the card folder name.
         # DITs often append job name, date, etc. when offloading, e.g.
         # "C001_emo_ado_5950_spotlights_20251204" → "C001R3HC".
         # The camera's own card label (e.g. "C001R3HC", "CanonA001") must
         # be preserved — only job/date metadata should be stripped.
+        # NOTE: folder_name is a real on-disk name we are preserving, so it is
+        # NOT passed through sanitize_label — only the derived model component is.
         folder_name = _get_clean_card_name(card_path, reel, camera_model)
 
         camera_dir = root / date / "Videos" / camera_model
@@ -1446,11 +1691,14 @@ def build_reorganize_plan(
             )
 
         audio_path = Path(af["path"])
-        audio_dir = root / date / "Audio" / af["recorder_model"]
+        # Sanitize the recorder model before it becomes a path component
+        # (findings #6 #7 #60). Derived from header/path heuristics.
+        recorder_model = sanitize_label(af["recorder_model"], fallback="Unknown_Recorder")
+        audio_dir = root / date / "Audio" / recorder_model
         # MP3 companion cards get a descriptive folder name instead of
         # the original (often just a date like "2026_03_31")
         if af["is_mp3_card"]:
-            dest_name = f"{af['recorder_model']} MP3"
+            dest_name = f"{recorder_model} MP3"
             reel = dest_name
         else:
             dest_name = audio_path.name
@@ -1461,7 +1709,7 @@ def build_reorganize_plan(
             source=af["path"],
             destination=str(dest),
             media_type="audio",
-            camera_model=af["recorder_model"],
+            camera_model=recorder_model,
             reel=reel,
             date=date,
             file_count=af["file_count"],
@@ -1475,7 +1723,7 @@ def build_reorganize_plan(
                 source=str(reports_folder),
                 destination=str(report_dest),
                 media_type="audio",
-                camera_model=af["recorder_model"],
+                camera_model=recorder_model,
                 reel=af["reel"],
                 date=date,
                 file_count=_count_files_in_tree(str(reports_folder)),
@@ -1486,7 +1734,9 @@ def build_reorganize_plan(
     for pf_info in photo_folders:
         date = pf_info["date"] or "Unknown_Date"
         photo_path = Path(pf_info["path"])
-        camera_model = pf_info.get("camera_model", "Unknown")
+        # Sanitize the photo camera model before it becomes a path component
+        # (findings #6 #7 #60).
+        camera_model = sanitize_label(pf_info.get("camera_model", "Unknown"), fallback="Unknown")
         photo_dir = root / date / "Photos" / camera_model
         dest = photo_dir / photo_path.name
 
@@ -1501,12 +1751,26 @@ def build_reorganize_plan(
         ))
 
     # --- Validate no duplicate destinations ---
-    # Report conflicts instead of silently auto-suffixing
-    seen_dests: Dict[str, int] = {}  # dest → index of first move claiming it
+    # Collision keys are normalized with os.path.normcase so case-only variants
+    # collide on case-insensitive macOS volumes (finding #20). For a
+    # "duplicate_card" (or "cross_type") collision we do NOT auto-suffix and
+    # proceed — that risks merging/misrouting two distinct cards (finding #23).
+    # Instead we BLOCK both colliding moves (exclude from executable moves) and
+    # surface them for user disambiguation. Auto-suffix is reserved for the
+    # harmless "duplicate_report" case.
+    def _dest_key(dest: str) -> str:
+        # normcase handles Windows; on POSIX it is a no-op, so casefold() is
+        # added to catch case-only collisions on case-insensitive macOS volumes
+        # (finding #20). macOS APFS/HFS+ are case-insensitive by default, so two
+        # destinations differing only in case ARE the same directory on disk.
+        return os.path.normcase(os.path.normpath(dest)).casefold()
+
+    seen_dests: Dict[str, int] = {}  # normalized dest → index of first claimer
+    blocked_indices: set = set()
     for i, move in enumerate(plan.moves):
-        if move.destination in seen_dests:
-            first_idx = seen_dests[move.destination]
-            # Check if this is a report-folder collision (harmless) vs card collision
+        key = _dest_key(move.destination)
+        if key in seen_dests:
+            first_idx = seen_dests[key]
             first_move = plan.moves[first_idx]
             if move.media_type != first_move.media_type:
                 conflict_type = "cross_type"
@@ -1521,17 +1785,48 @@ def build_reorganize_plan(
                 conflict_type=conflict_type,
             ))
 
-            # Still auto-suffix for now (user can review conflicts in UI)
-            base_dest = move.destination
-            counter = 2
-            while move.destination in seen_dests:
-                move.destination = f"{base_dest}_{counter}"
-                counter += 1
-            plan.warnings.append(
-                f"Destination conflict: '{Path(move.source).name}' "
-                f"renamed to '{Path(move.destination).name}' to avoid collision."
-            )
-        seen_dests[move.destination] = i
+            if conflict_type == "duplicate_report":
+                # Harmless: auto-suffix the later report folder to avoid the
+                # collision and let it proceed.
+                base_dest = move.destination
+                counter = 2
+                while _dest_key(move.destination) in seen_dests:
+                    move.destination = f"{base_dest}_{counter}"
+                    counter += 1
+                plan.warnings.append(
+                    f"Report destination conflict: '{Path(move.source).name}' "
+                    f"renamed to '{Path(move.destination).name}' to avoid collision."
+                )
+                seen_dests[_dest_key(move.destination)] = i
+            else:
+                # duplicate_card / cross_type: refuse to execute either move.
+                blocked_indices.add(first_idx)
+                blocked_indices.add(i)
+                plan.warnings.append(
+                    f"BLOCKED destination collision ({conflict_type}): "
+                    f"'{Path(first_move.source).name}' and "
+                    f"'{Path(move.source).name}' both target "
+                    f"'{move.destination}'. These must be disambiguated before "
+                    f"reorganizing — neither will be moved."
+                )
+        else:
+            seen_dests[key] = i
+
+    # Record blocked moves and exclude them from the executable plan so
+    # execute_reorganize can never move a collided/needs-review card.
+    if blocked_indices:
+        for idx in sorted(blocked_indices):
+            m = plan.moves[idx]
+            plan.blocked.append({
+                "source": m.source,
+                "destination": m.destination,
+                "media_type": m.media_type,
+                "camera_model": m.camera_model,
+                "reel": m.reel,
+                "date": m.date,
+                "reason": "duplicate-destination collision (requires disambiguation)",
+            })
+        plan.moves = [m for j, m in enumerate(plan.moves) if j not in blocked_indices]
 
     return plan
 
@@ -1569,37 +1864,72 @@ def _remove_empty_dirs(root_dir: str, ignore_files: set = frozenset()):
             pass
 
 
+def _write_log_durable(log_path: str, log_data: dict) -> None:
+    """Atomically write the reorganize log and force it to stable storage.
+
+    A naive in-place rewrite can truncate the log if the process dies mid
+    json.dump — leaving moved media with NO recoverable log. So we write to a
+    temp file in the SAME directory, flush()+os.fsync() it, then os.replace()
+    it over the real log (atomic rename on POSIX), then fsync the directory so
+    the rename is durable. At every instant the on-disk _reorganize_log.json is
+    either the previous complete version or the new complete version — never a
+    truncated half-write (findings #21 #45).
+    """
+    tmp_path = log_path + ".tmp"
+    with open(tmp_path, 'w') as f:
+        json.dump(log_data, f, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    # Atomic swap into place: a crash before this leaves the old log intact,
+    # a crash after leaves the new log intact. There is no truncated window.
+    os.replace(tmp_path, log_path)
+    # fsync the directory so the rename (directory entry) is durable.
+    try:
+        dir_fd = os.open(os.path.dirname(log_path), os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        # Some filesystems don't permit directory fsync; the file fsync above
+        # plus the atomic replace are the important durability barriers.
+        pass
+
+
 def execute_reorganize(
     plan: ReorgPlan,
     progress_callback: Optional[callable] = None,
+    cancel_event=None,
 ) -> dict:
     """
-    Execute a reorganization plan.
-    1. Validates all moves
-    2. Creates empty directory structure
-    3. Moves card folders via os.rename (atomic on same filesystem)
-    4. Cleans up empty directories
-    5. Writes operation log
+    Execute a reorganization plan with a crash-safe transactional log.
 
-    Returns dict with 'success', 'moves_completed', 'errors', 'log_path'.
+    Durability/recovery contract (findings #21 #22 #40 #44 #45 #66 #73 #75):
+    1. Validate all moves; abort BEFORE any move if validation fails.
+    2. Create the destination parent structure.
+    3. Write the FULL planned move list (status="in_progress", every move
+       "pending") and fsync it BEFORE the first os.rename.
+    4. After EACH os.rename: mark that move "done" (or "failed"+error), rewrite
+       + fsync the log.
+    5. Re-check os.path.exists immediately before each os.rename (finding #75).
+    6. Check cancel_event BETWEEN moves (never mid-rename); flush the durable
+       log before honoring a cancel (finding #22).
+    7. On completion set status="complete" and fsync.
+
+    Returns dict with 'success', 'moves_completed', 'total_moves', 'errors',
+    'log_path', and 'cancelled'.
     """
 
     errors = []
-    completed_moves = []
-    log_entries = []
 
-    # --- Validation ---
+    # --- Validation (re-check exists; abort whole run if any fails) ---
     for move in plan.moves:
         if not os.path.isdir(move.source):
             errors.append(f"Source not found: {move.source}")
             continue
-
         if os.path.exists(move.destination):
-            errors.append(
-                f"Destination already exists: {move.destination}"
-            )
+            errors.append(f"Destination already exists: {move.destination}")
             continue
-
         if not _verify_same_filesystem(move.source, move.destination):
             errors.append(
                 f"Cross-filesystem move not supported: "
@@ -1610,116 +1940,174 @@ def execute_reorganize(
         return {
             "success": False,
             "moves_completed": 0,
+            "total_moves": len(plan.moves),
             "errors": errors,
             "log_path": None,
+            "cancelled": False,
         }
 
-    # --- Create empty directory structure ---
+    # --- Create destination parent structure ---
     for move in plan.moves:
-        dest_parent = os.path.dirname(move.destination)
-        os.makedirs(dest_parent, exist_ok=True)
+        os.makedirs(os.path.dirname(move.destination), exist_ok=True)
+
+    # --- Build the durable log skeleton (all moves pending) ---
+    log_path = os.path.join(plan.root_path, "_reorganize_log.json")
+    os.makedirs(os.path.dirname(log_path), exist_ok=True)
+
+    move_records = [
+        {
+            "index": i,
+            "src": move.source,
+            "dest": move.destination,
+            "kind": move.media_type,
+            "status": "pending",
+            "error": None,
+            # Retained metadata (informational; not required for undo).
+            "camera_model": move.camera_model,
+            "reel": move.reel,
+            "date": move.date,
+        }
+        for i, move in enumerate(plan.moves)
+    ]
+
+    log_data = {
+        "version": REORG_LOG_VERSION,
+        "status": "in_progress",
+        "timestamp": datetime.now().isoformat(),
+        "job_name": plan.job_name,
+        "root_path": plan.root_path,
+        "scan_path": plan.scan_path,
+        "moves": move_records,
+        "created_dirs": [],
+    }
+
+    # Persist the full plan BEFORE the first move so an interrupted run is
+    # always recoverable.
+    try:
+        _write_log_durable(log_path, log_data)
+    except OSError as e:
+        log.error(f"Failed to write initial reorganize log: {e}")
+        # Without a durable log we must not move irreplaceable media.
+        return {
+            "success": False,
+            "moves_completed": 0,
+            "total_moves": len(plan.moves),
+            "errors": [f"Could not write recovery log, aborting: {e}"],
+            "log_path": None,
+            "cancelled": False,
+        }
 
     # --- Execute moves ---
     total = len(plan.moves)
+    completed = 0
+    cancelled = False
     for i, move in enumerate(plan.moves):
+        # Honor cancel BETWEEN moves only (never mid-rename). The log is already
+        # durable up to this point.
+        if cancel_event is not None and cancel_event.is_set():
+            cancelled = True
+            break
+
+        rec = move_records[i]
+
+        # Mark "moving" and durably persist BEFORE the rename. This removes the
+        # ambiguous window where a folder is physically at dest but the log
+        # still says "pending": a crash mid-rename leaves status="moving", and
+        # undo treats that as "needs inspection" rather than guessing (H2).
+        rec["status"] = "moving"
+        rec["timestamp"] = datetime.now().isoformat()
+        log_data["timestamp"] = rec["timestamp"]
         try:
+            _write_log_durable(log_path, log_data)
+        except OSError as e:
+            log.error(f"Failed to mark move {i} as moving: {e}")
+
+        try:
+            # TOCTOU guard: re-check the destination right before the rename.
+            if os.path.exists(move.destination):
+                raise OSError(f"Destination appeared before move: {move.destination}")
             os.rename(move.source, move.destination)
-            completed_moves.append(move)
-            log_entries.append({
-                "timestamp": datetime.now().isoformat(),
-                "action": "move",
-                "source": move.source,
-                "destination": move.destination,
-                "media_type": move.media_type,
-                "camera_model": move.camera_model,
-                "reel": move.reel,
-                "date": move.date,
-                "file_count": move.file_count,
-            })
-            if progress_callback:
-                progress_callback({
-                    "step": i + 1,
-                    "total": total,
-                    "action": "moved",
-                    "source": os.path.basename(move.source),
-                    "destination": move.destination,
-                    "media_type": move.media_type,
-                })
+            rec["status"] = "done"
+            rec["timestamp"] = datetime.now().isoformat()
+            completed += 1
         except OSError as e:
             err_msg = f"Failed to move {move.source}: {e}"
             errors.append(err_msg)
             log.error(err_msg)
-            # Don't abort — continue with remaining moves
-            log_entries.append({
-                "timestamp": datetime.now().isoformat(),
-                "action": "error",
-                "source": move.source,
+            rec["status"] = "failed"
+            rec["error"] = str(e)
+            # Don't abort — continue with remaining moves.
+
+        # Durably record this move's outcome before proceeding.
+        log_data["timestamp"] = datetime.now().isoformat()
+        try:
+            _write_log_durable(log_path, log_data)
+        except OSError as e:
+            log.error(f"Failed to update reorganize log after move {i}: {e}")
+
+        if progress_callback and rec["status"] == "done":
+            progress_callback({
+                "step": i + 1,
+                "total": total,
+                "action": "moved",
+                "source": os.path.basename(move.source),
                 "destination": move.destination,
-                "error": str(e),
+                "media_type": move.media_type,
             })
 
-    # --- Clean up empty directories ---
+    # --- Clean up empty directories (only when not cancelled) ---
     # Walk the input tree bottom-up and remove directories that are now empty
     # (only .DS_Store files, no real content). Track removals for undo.
-    # Skip the walk root and reorg_root (where the log file will be written).
-    # When scan_root != reorg_root (nested case), also skip anything inside
-    # reorg_root as belt-and-suspenders protection for destination dirs.
-    # When they're equal (anti-nesting case), we can't skip the whole tree
-    # — destination dirs are protected by having files in them.
-    scan_root = Path(plan.scan_path) if plan.scan_path else Path(plan.root_path).parent
-    reorg_root = Path(plan.root_path)
-    protect_reorg_tree = scan_root != reorg_root
     cleaned_dirs = []
-    for dirpath, dirnames, filenames in os.walk(str(scan_root), topdown=False):
-        dp = Path(dirpath)
-        if dp == scan_root or dp == reorg_root:
-            continue
-        if protect_reorg_tree and dp.is_relative_to(reorg_root):
-            continue
-        significant = [f for f in filenames if f != '.DS_Store']
-        # Check actual children on disk — dirnames may be stale after earlier removals
-        try:
-            actual_children = [
-                d for d in os.listdir(dirpath)
-                if d != '.DS_Store' and os.path.isdir(os.path.join(dirpath, d))
-            ]
-        except OSError:
-            continue
-        if significant or actual_children:
-            continue
-        try:
-            for f in filenames:
-                os.remove(os.path.join(dirpath, f))
-            os.rmdir(dirpath)
-            cleaned_dirs.append(dirpath)
-        except OSError:
-            pass
+    if not cancelled:
+        scan_root = Path(plan.scan_path) if plan.scan_path else Path(plan.root_path).parent
+        reorg_root = Path(plan.root_path)
+        protect_reorg_tree = scan_root != reorg_root
+        for dirpath, dirnames, filenames in os.walk(str(scan_root), topdown=False):
+            dp = Path(dirpath)
+            if dp == scan_root or dp == reorg_root:
+                continue
+            if protect_reorg_tree and dp.is_relative_to(reorg_root):
+                continue
+            significant = [f for f in filenames if f != '.DS_Store']
+            try:
+                actual_children = [
+                    d for d in os.listdir(dirpath)
+                    if d != '.DS_Store' and os.path.isdir(os.path.join(dirpath, d))
+                ]
+            except OSError:
+                continue
+            if significant or actual_children:
+                continue
+            try:
+                for f in filenames:
+                    os.remove(os.path.join(dirpath, f))
+                os.rmdir(dirpath)
+                cleaned_dirs.append(dirpath)
+            except OSError:
+                pass
 
-    # --- Write operation log ---
-    log_path = os.path.join(plan.root_path, "_reorganize_log.json")
+    # --- Finalize the log ---
+    log_data["created_dirs"] = cleaned_dirs
+    if cancelled:
+        log_data["status"] = "cancelled"
+    elif errors:
+        log_data["status"] = "failed"
+    else:
+        log_data["status"] = "complete"
+    log_data["timestamp"] = datetime.now().isoformat()
     try:
-        os.makedirs(os.path.dirname(log_path), exist_ok=True)
-        log_data = {
-            "timestamp": datetime.now().isoformat(),
-            "job_name": plan.job_name,
-            "root_path": plan.root_path,
-            "scan_path": plan.scan_path,
-            "moves": log_entries,
-            "cleaned_dirs": cleaned_dirs,
-            "errors": errors,
-        }
-        with open(log_path, 'w') as f:
-            json.dump(log_data, f, indent=2)
+        _write_log_durable(log_path, log_data)
     except OSError as e:
-        log.error(f"Failed to write reorganize log: {e}")
-        log_path = None
+        log.error(f"Failed to write final reorganize log: {e}")
 
     return {
-        "success": len(errors) == 0,
-        "moves_completed": len(completed_moves),
+        "success": (not cancelled) and len(errors) == 0,
+        "moves_completed": completed,
         "total_moves": total,
         "errors": errors,
         "log_path": log_path,
+        "cancelled": cancelled,
     }
 
 
@@ -1728,12 +2116,21 @@ def undo_reorganize(
     progress_callback: Optional[callable] = None,
 ) -> dict:
     """
-    Undo a reorganization by reading its log and reversing all moves.
-    1. Reads _reorganize_log.json
-    2. Moves folders back: destination → source (recreating parent dirs as needed)
-    3. Removes the now-empty reorganized directory structure
+    Undo a reorganization by reading its log and reversing completed moves.
 
-    Returns dict with 'success', 'moves_completed', 'total_moves', 'errors'.
+    Runs from an in_progress / failed / complete / cancelled log
+    (findings #44 #66 #73 #75):
+      1. Recreate created_dirs that were removed (shallowest-first).
+      2. Reverse only moves with status == "done", in REVERSE order.
+      3. Before each reverse-move, if the original src path is now OCCUPIED,
+         REFUSE that one and record it (never clobber).
+      4. Remove the now-empty reorganized directory structure.
+
+    Backward-compatible with the legacy v1 log shape
+    (moves with action=="move", cleaned_dirs).
+
+    Returns dict with 'success', 'moves_completed', 'total_moves', 'errors',
+    'skipped'.
     """
     if not os.path.isfile(log_path):
         return {
@@ -1741,59 +2138,219 @@ def undo_reorganize(
             "moves_completed": 0,
             "total_moves": 0,
             "errors": [f"Log file not found: {log_path}"],
+            "skipped": [],
         }
 
     with open(log_path, 'r') as f:
         log_data = json.load(f)
 
-    moves = [m for m in log_data.get("moves", []) if m.get("action") == "move"]
-    cleaned_dirs = log_data.get("cleaned_dirs", [])
+    version = log_data.get("version", 1)
     reorg_root = log_data.get("root_path", "")
 
+    # Normalize the move list + created/cleaned dirs across log versions.
+    # Each normalized move is (forward_src, forward_dest) where forward_dest is
+    # where media currently sits and forward_src is where to put it back.
+    # "needs_inspection" marks a record left mid-rename (status="moving") whose
+    # true location must be probed on disk before reversing (H2).
+    reversible = []
+    if version >= 2:
+        created_dirs = log_data.get("created_dirs", []) or []
+        for m in log_data.get("moves", []):
+            status = m.get("status")
+            if status == "done":
+                reversible.append({
+                    "src": m.get("src"),
+                    "dest": m.get("dest"),
+                    "kind": m.get("kind", ""),
+                    "needs_inspection": False,
+                })
+            elif status == "moving":
+                # Crash/interrupt mid-rename: don't trust the recorded status.
+                # The folder is at exactly one of src/dest (os.rename is atomic).
+                reversible.append({
+                    "src": m.get("src"),
+                    "dest": m.get("dest"),
+                    "kind": m.get("kind", ""),
+                    "needs_inspection": True,
+                })
+    else:
+        # Legacy v1: action=="move" entries are the successful ones.
+        created_dirs = log_data.get("cleaned_dirs", []) or []
+        for m in log_data.get("moves", []):
+            if m.get("action") == "move":
+                reversible.append({
+                    "src": m.get("source"),
+                    "dest": m.get("destination"),
+                    "kind": m.get("media_type", ""),
+                    "needs_inspection": False,
+                })
+
     errors = []
+    skipped = []
 
     # --- Recreate directories that were removed during the original reorg ---
-    # Sort shallowest-first so parent dirs are created before children
-    for d in sorted(cleaned_dirs, key=lambda p: len(Path(p).parts)):
+    # Shallowest-first so parent dirs exist before children.
+    for d in sorted(created_dirs, key=lambda p: len(Path(p).parts)):
         try:
             os.makedirs(d, exist_ok=True)
         except OSError as e:
             errors.append(f"Failed to recreate directory {d}: {e}")
 
-    # --- Reverse the moves (destination → source) ---
-    total = len(moves)
+    # --- Reverse the completed moves (dest → src), in REVERSE order ---
+    total = len(reversible)
     completed = 0
-    for i, move in enumerate(moves):
-        src = move["destination"]
-        dst = move["source"]
+    for i, move in enumerate(reversible[::-1]):
+        current = move["dest"]    # where the media currently is
+        original = move["src"]    # where it should go back to
+        if not current or not original:
+            errors.append(f"Malformed log entry: {move}")
+            continue
+
+        # For a record left mid-rename ("moving"), the rename either fully
+        # happened or fully didn't (os.rename is atomic) — so the folder sits
+        # at exactly one of dest/src. Probe disk to decide; never clobber (H2).
+        if move.get("needs_inspection"):
+            at_dest = os.path.isdir(current)
+            at_src = os.path.isdir(original)
+            if at_dest:
+                # Rename completed before the crash → reverse it like a done move.
+                pass
+            elif at_src:
+                # Rename never happened → already in the original place, no-op.
+                if progress_callback:
+                    progress_callback({
+                        "step": i + 1,
+                        "total": total,
+                        "action": "skipped",
+                        "source": os.path.basename(original),
+                        "destination": original,
+                        "media_type": move.get("kind", ""),
+                    })
+                continue
+            else:
+                # At neither location — cannot safely recover this entry.
+                skipped.append({
+                    "destination": current,
+                    "source": original,
+                    "reason": "interrupted move ('moving') found at neither src nor dest — manual inspection required",
+                })
+                log.warning(f"Undo cannot locate interrupted move: {current} / {original}")
+                if progress_callback:
+                    progress_callback({
+                        "step": i + 1,
+                        "total": total,
+                        "action": "skipped",
+                        "source": os.path.basename(original),
+                        "destination": original,
+                        "media_type": move.get("kind", ""),
+                    })
+                continue
+
+        # Refuse to clobber: if something already occupies the original source
+        # path, skip this reversal and record it (finding #73).
+        if os.path.exists(original):
+            skipped.append({
+                "destination": current,
+                "source": original,
+                "reason": "original source path is occupied — refused to overwrite",
+            })
+            log.warning(f"Undo skipped (source occupied): {current} → {original}")
+            if progress_callback:
+                progress_callback({
+                    "step": i + 1,
+                    "total": total,
+                    "action": "skipped",
+                    "source": os.path.basename(original),
+                    "destination": original,
+                    "media_type": move.get("kind", ""),
+                })
+            continue
+
         try:
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            os.rename(src, dst)
+            os.makedirs(os.path.dirname(original), exist_ok=True)
+            os.rename(current, original)
             completed += 1
         except OSError as e:
-            errors.append(f"Failed to restore {src} → {dst}: {e}")
+            errors.append(f"Failed to restore {current} → {original}: {e}")
 
         if progress_callback:
             progress_callback({
                 "step": i + 1,
                 "total": total,
                 "action": "restored",
-                "source": os.path.basename(dst),
-                "destination": dst,
-                "media_type": move.get("media_type", ""),
+                "source": os.path.basename(original),
+                "destination": original,
+                "media_type": move.get("kind", ""),
             })
 
-    # --- Clean up the reorganized directory structure ---
-    if reorg_root and os.path.isdir(reorg_root):
-        _remove_empty_dirs(reorg_root, ignore_files={'.DS_Store', '_reorganize_log.json'})
+    # --- Clean up ONLY the directory scaffolding the reorg itself created ---
+    # Never walk/rmdir arbitrary dirs under reorg_root: in the anti-nesting case
+    # (reorg_root == input_dir) that would delete pre-existing EMPTY user folders
+    # under the scan target. Instead remove only the destination parent dirs we
+    # created for the moves, deepest-first, and only if genuinely empty (H3).
+    _cleanup_undo_scaffolding(reversible, reorg_root)
 
     return {
         "success": len(errors) == 0,
         "moves_completed": completed,
         "total_moves": total,
         "errors": errors,
+        "skipped": skipped,
         "log_path": None,
     }
+
+
+def _cleanup_undo_scaffolding(reversible: List[dict], reorg_root: str) -> None:
+    """Remove the empty destination-parent directories the reorg created,
+    deepest-first, after media has been moved back. Scoped strictly to the
+    ancestor chains of move destinations (bounded by reorg_root) so it can
+    never delete pre-existing user folders elsewhere under the scan tree (H3).
+
+    A directory is removed only if it is empty apart from .DS_Store /
+    _reorganize_log.json; any directory still holding real content is left
+    untouched.
+    """
+    if not reorg_root:
+        return
+    reorg_root_p = Path(reorg_root)
+
+    # Collect candidate dirs: every ancestor of each move destination that is
+    # strictly inside reorg_root (not reorg_root itself or above).
+    candidates = set()
+    for move in reversible:
+        dest = move.get("dest")
+        if not dest:
+            continue
+        parent = Path(dest).parent
+        while True:
+            try:
+                inside = parent.is_relative_to(reorg_root_p) and parent != reorg_root_p
+            except ValueError:
+                inside = False
+            if not inside:
+                break
+            candidates.add(parent)
+            parent = parent.parent
+
+    ignore_files = {'.DS_Store', '_reorganize_log.json'}
+    # Deepest-first so children are removed before their parents.
+    for d in sorted(candidates, key=lambda p: len(p.parts), reverse=True):
+        if not d.is_dir():
+            continue
+        try:
+            entries = os.listdir(d)
+        except OSError:
+            continue
+        # Only remove if nothing significant remains.
+        significant = [e for e in entries if e not in ignore_files]
+        if significant:
+            continue
+        try:
+            for e in entries:
+                os.remove(os.path.join(str(d), e))
+            os.rmdir(str(d))
+        except OSError:
+            pass
 
 
 # ============================================================================
@@ -2078,9 +2635,11 @@ def read_clip_properties(resolve, clips: List[MediaClip]) -> List[MediaClip]:
         clip.codec = str(props.get("Video Codec", props.get("Codec", "")))
 
         # Camera model from Resolve metadata — add as evidence to detection result.
-        # Prefer "Camera Type" (full model like "Canon EOS C400") over
-        # "Camera #" (often just the unit letter like "A").
-        camera = props.get("Camera Type", "") or props.get("Camera #", "")
+        # Use ONLY "Camera Type" (full model like "Canon EOS C400"). Do NOT fall
+        # back to "Camera #": it is a unit designation (often just the letter
+        # "A"/"B"), not a model, and would mislabel cards as A/B/C and route
+        # media into Videos/A/ (finding #16, engine half).
+        camera = props.get("Camera Type", "")
         if camera:
             camera_str = str(camera).strip()
             if clip.detection:

@@ -27,6 +27,8 @@ handled on a separate thread so they aren't blocked.
 import os
 import sys
 import json
+import atexit
+import signal
 import logging
 import importlib
 import threading
@@ -86,8 +88,18 @@ _stdout_lock = threading.Lock()
 # Flag to signal render cancellation
 _cancel_render = threading.Event()
 
-# Flag indicating a render is in progress
+# Flag to signal reorganize cancellation (checked between moves, never mid-rename)
+_cancel_reorg = threading.Event()
+
+# Flag indicating a render/reorg is in progress
 _streaming_active = threading.Event()
+
+# Reference to the in-flight reorganize thread (non-daemon) so signal/atexit
+# teardown can join it before the interpreter exits (H1).
+_reorg_thread = None
+
+# Set once teardown has run so we don't double-join / re-handle.
+_teardown_done = threading.Event()
 
 
 def _write_json(obj):
@@ -179,6 +191,16 @@ def serialize_card(card):
         # Proxy status (Phase 3): "none", "partial", "complete"
         "proxy_status": getattr(card, "proxy_status", "none"),
         "proxy_folder": getattr(card, "proxy_folder", None),
+        # Needs-review safety gate (Phase 0 — findings #1 #15 #16 #17 #23 #31)
+        "needs_review": getattr(card, "needs_review", False),
+        "review_reason": getattr(card, "review_reason", ""),
+        "suggested_label": _friendly_label(
+            getattr(card, "suggested_label", "") or card.camera_label, card.camera_type
+        ),
+        "review_candidates": [
+            {"camera_type": ct, "camera_label": cl}
+            for ct, cl in (getattr(card, "candidates", []) or [])
+        ],
         "clips": [
             {
                 "filename": c.filename,
@@ -276,23 +298,49 @@ def handle_preflight(params):
 
     # Update cards with enriched clips and refresh card-level labels
     clip_idx = 0
+    GENERIC_TYPES = (
+        "Canon_MXF", "Canon_CRM", "Canon_MP4",
+        "ARRI", "Sony", "RED", "Blackmagic",
+    )
     for card in cards:
         count = len(card.clips)
         card.clips = all_clips[clip_idx:clip_idx + count]
         clip_idx += count
-        # Update card-level camera_type/label from the refined clip data
+        # Update card-level camera_type/label from the refined clip data.
+        # Do NOT blindly trust clips[0]: if clips on this card refined to
+        # DIFFERENT models, keep the ecosystem label and flag the card for
+        # review (mixed-model) rather than mislabeling all footage with the
+        # first clip's model (finding #17).
         if card.clips:
-            refined_type = card.clips[0].camera_type
-            # Only overwrite if current type is still a generic ecosystem classification
-            if refined_type and card.camera_type in (
-                "Canon_MXF", "Canon_CRM", "Canon_MP4",
-                "ARRI", "Sony", "RED", "Blackmagic",
-            ) and refined_type != card.camera_type:
-                card.camera_type = refined_type
-                card.camera_label = refined_type
-                # Propagate detection from first clip to card level
-                if card.clips[0].detection:
-                    card.detection = card.clips[0].detection
+            refined_models = sorted({
+                (c.camera_type or "").strip()
+                for c in card.clips
+                if (c.camera_type or "").strip()
+            })
+            if len(refined_models) > 1:
+                # Clips disagree — refuse to auto-name the card by one model.
+                card.needs_review = True
+                card.review_reason = "mixed-model:" + "/".join(refined_models)
+                card.suggested_label = card.camera_label or card.camera_type
+                # Surface the distinct clip models as candidates for the UI.
+                existing = {cl for _ct, cl in (card.candidates or [])}
+                for m in refined_models:
+                    if m not in existing:
+                        card.candidates.append((card.camera_type, m))
+            else:
+                refined_type = card.clips[0].camera_type
+                # Only overwrite if current type is still generic.
+                if refined_type and card.camera_type in GENERIC_TYPES \
+                        and refined_type != card.camera_type:
+                    card.camera_type = refined_type
+                    card.camera_label = refined_type
+                    # Propagate detection from first clip to card level
+                    if card.clips[0].detection:
+                        card.detection = card.clips[0].detection
+                # Re-evaluate the review gate with refined labels so a card
+                # that is now confidently named clears review, and one that is
+                # still generic stays flagged.
+                proxy_mod._evaluate_card_review(card)
 
     # Run preflight
     source_path = str(Path(cards[0].card_folder).parent)
@@ -474,8 +522,13 @@ def handle_reorganize_execute(params, req_id):
         },
     })
 
+    _cancel_reorg.clear()
     try:
-        result = execute_reorganize(plan, progress_callback=_make_progress_callback(req_id, "Moved"))
+        result = execute_reorganize(
+            plan,
+            progress_callback=_make_progress_callback(req_id, "Moved"),
+            cancel_event=_cancel_reorg,
+        )
         return result
     finally:
         _streaming_active.clear()
@@ -507,6 +560,31 @@ def handle_reorganize_undo(params, req_id):
         _streaming_active.clear()
 
 
+def _summarize_reorg_log(log_file, log_data):
+    """Build a detect_reorg_log summary, counting reversible moves across both
+    the v2 (status=="done") and legacy v1 (action=="move") log shapes."""
+    version = log_data.get("version", 1)
+    if version >= 2:
+        move_count = len([
+            m for m in log_data.get("moves", [])
+            if m.get("status") == "done"
+        ])
+    else:
+        move_count = len([
+            m for m in log_data.get("moves", [])
+            if m.get("action") == "move"
+        ])
+    return {
+        "found": True,
+        "log_path": str(log_file),
+        "job_name": log_data.get("job_name", ""),
+        "timestamp": log_data.get("timestamp", ""),
+        "status": log_data.get("status", "complete"),
+        "version": version,
+        "move_count": move_count,
+    }
+
+
 def handle_detect_reorg_log(params):
     """Search for a _reorganize_log.json in the given path."""
     path = params.get("path")
@@ -515,53 +593,39 @@ def handle_detect_reorg_log(params):
 
     # Search for the log file — it lives inside the job name folder
     from pathlib import Path
+    import json as _json
     input_dir = Path(path).resolve()
     for item in sorted(input_dir.iterdir()):
         if not item.is_dir() or item.name.startswith('.'):
             continue
         log_file = item / "_reorganize_log.json"
         if log_file.is_file():
-            import json as _json
             try:
                 with open(log_file, 'r') as f:
                     log_data = _json.load(f)
-                return {
-                    "found": True,
-                    "log_path": str(log_file),
-                    "job_name": log_data.get("job_name", ""),
-                    "timestamp": log_data.get("timestamp", ""),
-                    "move_count": len([
-                        m for m in log_data.get("moves", [])
-                        if m.get("action") == "move"
-                    ]),
-                }
+                return _summarize_reorg_log(log_file, log_data)
             except (OSError, _json.JSONDecodeError):
                 pass
     # Also check the input dir itself
     log_file = input_dir / "_reorganize_log.json"
     if log_file.is_file():
-        import json as _json
         try:
             with open(log_file, 'r') as f:
                 log_data = _json.load(f)
-            return {
-                "found": True,
-                "log_path": str(log_file),
-                "job_name": log_data.get("job_name", ""),
-                "timestamp": log_data.get("timestamp", ""),
-                "move_count": len([
-                    m for m in log_data.get("moves", [])
-                    if m.get("action") == "move"
-                ]),
-            }
+            return _summarize_reorg_log(log_file, log_data)
         except (OSError, _json.JSONDecodeError):
             pass
     return {"found": False}
 
 
 def handle_cancel(params):
-    """Signal render cancellation."""
+    """Signal render and reorganize cancellation.
+
+    For reorg, execute_reorganize checks _cancel_reorg BETWEEN moves (never
+    mid-rename) and flushes the durable log before honoring it (finding #22).
+    """
     _cancel_render.set()
+    _cancel_reorg.set()
     # Also try to stop Resolve rendering
     resolve = _state.get("resolve")
     if resolve:
@@ -621,8 +685,57 @@ def process_request(request):
         return {"id": req_id, "error": {"code": -1, "message": str(e)}}
 
 
+def _graceful_teardown(timeout=30.0):
+    """Cancel an in-flight reorganize and wait for it to finish, so the current
+    move completes and the durable log is flushed before the process exits.
+
+    Triggered by SIGTERM (the Swift side's proc.terminate() on app quit) and by
+    atexit as a backstop. The durable transactional log already makes an
+    abrupt kill recoverable; this makes a graceful quit actually graceful so the
+    user is not left mid-reorg (H1). Render is left to its own cancel path
+    (Resolve StopRendering) and is not joined here.
+    """
+    if _teardown_done.is_set():
+        return
+    _teardown_done.set()
+    t = _reorg_thread
+    if t is not None and t.is_alive():
+        log.info("Teardown: cancelling in-flight reorganize and joining thread...")
+        _cancel_reorg.set()
+        t.join(timeout)
+        if t.is_alive():
+            log.warning("Teardown: reorganize thread did not finish within timeout")
+        else:
+            log.info("Teardown: reorganize thread joined cleanly")
+
+
+def _handle_sigterm(signum, frame):
+    """SIGTERM handler — run graceful teardown then exit.
+
+    Python's default SIGTERM handling terminates the process WITHOUT running
+    finally/atexit, which would kill the reorg loop mid-move. Installing this
+    handler lets the in-flight move complete and the log flush first.
+    """
+    log.info(f"Received signal {signum}; tearing down gracefully")
+    _graceful_teardown()
+    # Exiting normally lets atexit handlers run; the durable log is already
+    # flushed by _graceful_teardown's join.
+    sys.exit(0)
+
+
 def main():
+    global _reorg_thread
+
     log.info("Bridge started, waiting for commands...")
+
+    # Install graceful-teardown hooks. SIGTERM is what Swift's proc.terminate()
+    # sends on app quit; atexit is a backstop for any other normal exit path.
+    try:
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+    except (ValueError, OSError):
+        # signal.signal only works on the main thread / supported platforms.
+        log.warning("Could not install SIGTERM handler")
+    atexit.register(_graceful_teardown)
 
     # Queue for requests that arrive during rendering
     render_thread = None
@@ -663,7 +776,19 @@ def main():
                 response = process_request(req)
                 _write_json(response)
 
-            render_thread = threading.Thread(target=run_streaming, args=(request,), daemon=True)
+            # Reorganize moves IRREPLACEABLE original media via os.rename.
+            # Run it on a NON-daemon thread so an abrupt main-loop exit (stdin
+            # close) cannot tear it down mid-move — main() join()s it on
+            # shutdown. Render is daemon (it can be stopped via Resolve's
+            # StopRendering and holds no atomic-move invariant). (finding #22)
+            is_reorg = method in ("reorganize_execute", "reorganize_undo")
+            render_thread = threading.Thread(
+                target=run_streaming, args=(request,), daemon=not is_reorg,
+            )
+            # Track the reorg thread at module scope so signal/atexit teardown
+            # can join it on shutdown (H1).
+            if is_reorg:
+                _reorg_thread = render_thread
             render_thread.start()
             continue
 
