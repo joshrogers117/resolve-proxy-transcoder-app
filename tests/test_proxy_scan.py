@@ -4,9 +4,10 @@ Phase 4 regression tests — proxy-folder scoping + scan robustness.
 These guard the behaviors that just landed in resolve_proxy_transcode.py:
 
   * derive_proxy_dir() / _proxy_base_dir() / _assign_proxy_dirs() give each
-    distinct offload its OWN card/offload-scoped _Proxy folder, so two offloads
-    that share a camera-type folder can never collapse into one proxy folder
-    (#24 #46 #49).
+    offload whose proxy FILENAMES overlap another offload's its OWN
+    card/offload-scoped _Proxy folder, so colliding offloads can never collapse
+    into one proxy folder (#24 #46 #49). Offloads with disjoint filenames
+    share the flat per-camera folder (DisjointStemFlatSharingTests).
   * cleanup_partial_proxies() is card-scoped on two axes (folder + stem), so a
     partial cleanup of one card can never delete another card's proxies (#24).
   * proxy "complete" requires a real, non-trivially-sized file (>= _MIN_PROXY_BYTES)
@@ -128,6 +129,214 @@ class PerCardProxyScopingTests(unittest.TestCase):
             _real(a.proxy_folder), _real(b.proxy_folder),
             "two distinct offloads share one card.proxy_folder — a partial "
             "cleanup of one would delete the other's proxies (#24)")
+
+
+# ===========================================================================
+# (1b) collision-aware scoping: cards with DISJOINT proxy filenames share one
+#   flat per-camera _Proxy folder (no needless per-card subfolders)
+# ===========================================================================
+
+class DisjointStemFlatSharingTests(unittest.TestCase):
+    """Two cards under one camera-type folder whose proxy filenames are fully
+    disjoint (reel embedded in every clip name — the ARRI/Sony/Canon norm) must
+    share the flat `{Camera}_Proxy` folder with NO per-card subfolders. Stem
+    disjointness means renders cannot overwrite each other and stem-scoped
+    cleanup/detection cannot cross cards, so splitting them into subfolders
+    (e.g. AlexaMini_Proxy/C001R3HC_1) was needless structure."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="ptx_flatshare_")
+        self.videos = os.path.join(self.root, "Videos", "FX6")
+        os.makedirs(self.videos)
+        self.custom = tempfile.mkdtemp(prefix="ptx_flatshareout_")
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+        shutil.rmtree(self.custom, ignore_errors=True)
+
+    def _two_disjoint_cards(self):
+        # Different reels → every clip filename differs between the cards.
+        fx.make_sony_offload(self.videos, reel="A001", model="ILME-FX6",
+                             folder_name="A001_day1")
+        fx.make_sony_offload(self.videos, reel="B001", model="ILME-FX6",
+                             folder_name="B001_day1")
+        cards = scan_input_folder(self.root)
+        self.assertEqual(len(cards), 2)
+        return cards
+
+    def test_disjoint_cards_share_one_flat_folder(self):
+        a, b = self._two_disjoint_cards()
+        da, db = derive_proxy_dir(a), derive_proxy_dir(b)
+        self.assertIsNone(a.proxy_subfolder,
+                          f"disjoint-stem card got a needless subfolder: "
+                          f"{a.proxy_subfolder!r}")
+        self.assertIsNone(b.proxy_subfolder,
+                          f"disjoint-stem card got a needless subfolder: "
+                          f"{b.proxy_subfolder!r}")
+        self.assertEqual(_real(da), _real(db),
+                         "disjoint-stem cards should share ONE flat folder")
+        self.assertEqual(Path(da).name, "FX6_Proxy",
+                         "shared folder should be the flat per-camera _Proxy")
+
+    def test_detection_stays_per_card_in_shared_flat_folder(self):
+        # Card A fully proxied in the SHARED flat folder; card B not. Detection
+        # must mark A complete without B inheriting A's files.
+        a, b = self._two_disjoint_cards()
+        for clip in a.clips:
+            fx.write_proxy_file(derive_proxy_dir(a), Path(clip.filename).stem)
+        engine._detect_existing_proxies([a, b], Path(self.root))
+        self.assertEqual(a.proxy_status, "complete",
+                         "card A's proxies in the shared flat folder were not "
+                         "detected as complete")
+        self.assertEqual(b.proxy_status, "none",
+                         "card B wrongly matched card A's proxies")
+
+    def test_custom_root_disjoint_cards_share_one_flat_folder(self):
+        # Same-leaf FX6 folders from different days: in custom_root they share
+        # {base}/FX6_Proxy — allowed, because their filenames are disjoint.
+        v2 = os.path.join(self.root, "day2", "Videos", "FX6")
+        os.makedirs(v2)
+        fx.make_sony_offload(self.videos, reel="A001", model="ILME-FX6",
+                             folder_name="A001_d1")
+        fx.make_sony_offload(v2, reel="B001", model="ILME-FX6",
+                             folder_name="B001_d2")
+        cards = scan_input_folder(self.root)
+        self.assertEqual(len(cards), 2)
+        engine._assign_proxy_dirs(cards, output_mode="custom_root",
+                                  output_base=self.custom)
+        a, b = cards
+        da = derive_proxy_dir(a, "custom_root", self.custom)
+        db = derive_proxy_dir(b, "custom_root", self.custom)
+        self.assertIsNone(a.proxy_subfolder)
+        self.assertIsNone(b.proxy_subfolder)
+        self.assertEqual(_real(da), _real(db))
+        self.assertTrue(_real(da).startswith(_real(self.custom)))
+
+    def test_finalize_specs_share_flat_folder(self):
+        # Render-side twin must agree: both specs resolve to the SAME flat dir.
+        cards = self._two_disjoint_cards()
+        specs = build_timeline_specs(cards, "sibling", "")
+        engine._finalize_spec_proxy_dirs(specs, "sibling", "")
+        dirs = {_real(s.proxy_dir) for s in specs}
+        self.assertEqual(len(dirs), 1,
+                         f"render-side dirs did not collapse to one flat "
+                         f"folder: {dirs}")
+        self.assertIsNone(specs[0].proxy_subfolder)
+
+    def test_mixed_group_only_colliding_cards_get_subfolders(self):
+        # Three cards in one camera folder: two share reel A001 (collide), one
+        # is reel B001 (disjoint). Only the colliding pair gets subfolders.
+        fx.make_sony_offload(self.videos, reel="A001", model="ILME-FX6",
+                             folder_name="A001_day1")
+        fx.make_sony_offload(self.videos, reel="A001", model="ILME-FX6",
+                             folder_name="A001_day2")
+        fx.make_sony_offload(self.videos, reel="B001", model="ILME-FX6",
+                             folder_name="B001_day1")
+        cards = scan_input_folder(self.root)
+        self.assertEqual(len(cards), 3)
+        by_reel = {}
+        for c in cards:
+            by_reel.setdefault(c.card_id, []).append(c)
+        colliders = by_reel["A001"]
+        loner = by_reel["B001"][0]
+        self.assertEqual(len(colliders), 2)
+        self.assertIsNone(loner.proxy_subfolder,
+                          "disjoint card was dragged into subfoldering by an "
+                          "unrelated collision in the same folder")
+        self.assertTrue(colliders[0].proxy_subfolder and
+                        colliders[1].proxy_subfolder,
+                        "colliding same-reel cards must still be separated")
+        dirs = {_real(derive_proxy_dir(c)) for c in cards}
+        self.assertEqual(len(dirs), 3, "expected loner flat + two subfolders")
+
+
+# ===========================================================================
+# (1c) camera clock skew: source mtimes ahead of the machine clock must not
+#   mark freshly rendered proxies stale (endless-re-render bug)
+# ===========================================================================
+
+class ClockSkewStalenessTests(unittest.TestCase):
+    """The staleness gate rejects a proxy whose mtime is older than its source.
+    Camera clocks are routinely hours off the machine clock (unset timezone,
+    home-timezone cameras), so camera-written source mtimes can LEAD the wall
+    clock — observed on a real FX3 card whose clips were stamped hours in the
+    future, making every same-day proxy read 'stale' and re-render on every
+    run. The gate must tolerate bounded skew and ignore future source mtimes,
+    while still rejecting genuinely old strays."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="ptx_skew_")
+        self.videos = os.path.join(self.root, "Videos", "FX6")
+        os.makedirs(self.videos)
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def _card_with_proxies(self, src_offset_sec, proxy_offset_sec,
+                           proxy_size=9 * 1024):
+        """One Sony card, one clip; source and proxy mtimes set to
+        now + the given offsets (negative = past)."""
+        fx.make_sony_offload(self.videos, reel="A001", model="ILME-FX6",
+                             folder_name="A001_day1")
+        cards = scan_input_folder(self.root)
+        self.assertEqual(len(cards), 1)
+        card = cards[0]
+        now = time.time()
+        for clip in card.clips:
+            os.utime(clip.path, (now + src_offset_sec, now + src_offset_sec))
+        for clip in card.clips:
+            p = fx.write_proxy_file(derive_proxy_dir(card),
+                                    Path(clip.filename).stem,
+                                    size_bytes=proxy_size)
+            os.utime(p, (now + proxy_offset_sec, now + proxy_offset_sec))
+        engine._detect_existing_proxies([card], Path(self.root))
+        return card
+
+    def test_future_source_mtime_does_not_stale_fresh_proxy(self):
+        # The real-world FX3 repro: sources stamped ~4h in the FUTURE by the
+        # camera clock, proxies rendered minutes ago. Must be complete.
+        card = self._card_with_proxies(src_offset_sec=4 * 3600,
+                                       proxy_offset_sec=-60)
+        self.assertEqual(
+            card.proxy_status, "complete",
+            "future-stamped sources marked a freshly rendered proxy stale — "
+            "the card would needlessly re-render on every run")
+
+    def test_past_skew_within_tolerance_is_accepted(self):
+        # Tomorrow's version of the same card: source mtimes now in the past
+        # but still AHEAD of the proxy render time by a few hours of camera
+        # clock skew. Must stay complete once wall time passes the source
+        # mtimes, not flip back to re-rendering.
+        card = self._card_with_proxies(src_offset_sec=-1 * 3600,
+                                       proxy_offset_sec=-5 * 3600)
+        self.assertEqual(
+            card.proxy_status, "complete",
+            "a few hours of camera clock skew (proxy predating source) was "
+            "treated as staleness")
+
+    def test_genuinely_stale_proxy_still_rejected(self):
+        # A stray same-name proxy DAYS older than the source (re-offloaded /
+        # reshot footage) must still be caught by the gate.
+        card = self._card_with_proxies(src_offset_sec=-1 * 3600,
+                                       proxy_offset_sec=-3 * 24 * 3600)
+        self.assertEqual(
+            card.proxy_status, "partial",
+            "a proxy 3 days older than its source was accepted — a stale "
+            "stray could mask footage (#48/HOLE 5)")
+        self.assertEqual(card.proxied_count, 0)
+
+    def test_future_source_mtime_keeps_size_gate(self):
+        # Skipping the mtime comparison for unreliable clocks must NOT skip
+        # the size gate: a sub-threshold file still cannot mark the card
+        # complete.
+        card = self._card_with_proxies(src_offset_sec=4 * 3600,
+                                       proxy_offset_sec=-60,
+                                       proxy_size=1024)
+        self.assertEqual(
+            card.proxy_status, "partial",
+            "a truncated proxy was accepted just because the source mtime "
+            "was unreliable")
+        self.assertEqual(card.proxied_count, 0)
 
 
 # ===========================================================================
@@ -455,10 +664,13 @@ class CustomRootProxyScopingTests(unittest.TestCase):
         shutil.rmtree(self.custom, ignore_errors=True)
 
     def _two_cards(self):
+        # SAME reel on both offloads → identical clip filenames, so the two
+        # cards genuinely collide when they land in one custom_root _Proxy
+        # folder (disjoint-stem cards may now legitimately share a folder).
         fx.make_sony_offload(self.v1, reel="A001", model="ILME-FX6",
                              folder_name="A001_d1")
-        fx.make_sony_offload(self.v2, reel="B001", model="ILME-FX6",
-                             folder_name="B001_d2")
+        fx.make_sony_offload(self.v2, reel="A001", model="ILME-FX6",
+                             folder_name="A001_d2")
         cards = scan_input_folder(self.root)
         self.assertEqual(len(cards), 2,
                          "expected two distinct Sony offloads (separate FX6 "
@@ -632,16 +844,17 @@ class DetectRenderParityTests(unittest.TestCase):
 
     def test_detect_folder_matches_render_dir_with_collision(self):
         # Two distinct offloads from DIFFERENT camera folders sharing leaf FX6
-        # (the HOLE 1 custom_root collision): each card's detect folder must
-        # match ITS OWN render dir, never the sibling's.
+        # (the HOLE 1 custom_root collision), with the SAME reel so their clip
+        # filenames genuinely collide: each card's detect folder must match ITS
+        # OWN render dir, never the sibling's.
         v1 = os.path.join(self.root, "day1", "Videos", "FX6")
         v2 = os.path.join(self.root, "day2", "Videos", "FX6")
         os.makedirs(v1)
         os.makedirs(v2)
         fx.make_sony_offload(v1, reel="A001", model="ILME-FX6",
                              folder_name="A001_d1")
-        fx.make_sony_offload(v2, reel="B001", model="ILME-FX6",
-                             folder_name="B001_d2")
+        fx.make_sony_offload(v2, reel="A001", model="ILME-FX6",
+                             folder_name="A001_d2")
         cards = scan_input_folder(self.root)
         self.assertEqual(len(cards), 2)
         specs = build_timeline_specs(cards, "custom_root", self.custom)
@@ -679,8 +892,11 @@ class DetectRenderParityTests(unittest.TestCase):
 
 class ProxyMtimeProvenanceTests(unittest.TestCase):
     """A stale / aborted / hand-placed same-name proxy whose mtime predates the
-    source clip must NOT count toward 'complete' — the card stays 'partial' and
-    is re-rendered. A proxy at least as new as the source IS accepted."""
+    source clip by MORE than the camera-clock skew tolerance
+    (_PROXY_MTIME_SKEW_TOLERANCE_SEC) must NOT count toward 'complete' — the
+    card stays 'partial' and is re-rendered. A proxy at least as new as the
+    source (or within the skew bound — see ClockSkewStalenessTests) IS
+    accepted."""
 
     def setUp(self):
         self.root = tempfile.mkdtemp(prefix="ptx_mtime_")
@@ -706,7 +922,10 @@ class ProxyMtimeProvenanceTests(unittest.TestCase):
         now = time.time()
         os.utime(src, (now, now))
         proxy = fx.write_proxy_file(pdir, stem, size_bytes=9 * 1024)
-        os.utime(proxy, (now - 3600, now - 3600))  # proxy 1h OLDER than source
+        # Proxy predates the source by clearly MORE than the camera-clock skew
+        # tolerance — unambiguously stale, not clock skew.
+        stale = now - engine._PROXY_MTIME_SKEW_TOLERANCE_SEC - 24 * 3600
+        os.utime(proxy, (stale, stale))
 
         engine._detect_existing_proxies(cards, Path(self.root))
         self.assertNotEqual(

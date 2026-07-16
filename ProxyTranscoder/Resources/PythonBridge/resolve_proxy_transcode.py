@@ -33,6 +33,7 @@ import shutil
 import subprocess
 import argparse
 import logging
+import time
 from pathlib import Path
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -883,6 +884,15 @@ def apply_card_assignments(cards: List[CardInfo], assignments) -> None:
 # "complete" and silently skips its footage.
 _MIN_PROXY_BYTES = 8 * 1024
 
+# Camera clocks are routinely hours off the machine clock (unset timezone, DST,
+# home-timezone cameras, exFAT local-time semantics), so a source clip's mtime
+# can LEAD the wall-clock time its proxy was rendered at. 26h covers the worst
+# real-world timezone spread (UTC-12 .. UTC+14) plus drift — the same bound
+# rsync-style tools use for FAT timestamps. A proxy predating its source by
+# MORE than this is genuinely stale (yesterday's stray, a re-offloaded reshoot);
+# within it, the mtimes are treated as same-render-session clock skew.
+_PROXY_MTIME_SKEW_TOLERANCE_SEC = 26 * 3600
+
 
 def _acceptable_proxy_stems(clip: MediaClip) -> set:
     """Return the set of proxy filename stems that legitimately satisfy this
@@ -933,8 +943,12 @@ def _detect_existing_proxies(cards: List[CardInfo], scan_dir: Path,
     "complete" is decided by more than a filename-stem coincidence (#48 #77 +
     HOLE 5): a candidate proxy must (a) exist, (b) be non-trivially sized, AND
     (c) be at least as new as its source clip (a real proxy is rendered AFTER
-    the source exists). A stale/aborted/hand-placed same-name file therefore
-    cannot silently mark a card complete and skip its footage.
+    the source exists) — modulo bounded camera clock skew
+    (_PROXY_MTIME_SKEW_TOLERANCE_SEC), because camera-written source mtimes can
+    lead the machine clock by hours; source mtimes in the future are ignored as
+    provably unreliable. A stale/aborted/hand-placed same-name file (older than
+    the source by more than the skew bound) therefore cannot silently mark a
+    card complete and skip its footage.
 
     Also maintains backward-compatible already_proxied/proxied_count fields.
     """
@@ -979,9 +993,17 @@ def _detect_existing_proxies(cards: List[CardInfo], scan_dir: Path,
                     if size < _MIN_PROXY_BYTES:
                         continue
                     # Provenance: a real proxy is rendered after the source
-                    # exists, so its mtime must be >= the source's. If we cannot
+                    # exists, so its mtime must be >= the source's — modulo
+                    # camera clock skew (_PROXY_MTIME_SKEW_TOLERANCE_SEC): a
+                    # camera clock hours ahead of the machine gives sources
+                    # mtimes that lead the proxy's render time even though the
+                    # proxy is genuinely newer. A source mtime in the FUTURE is
+                    # provably from an unreliable clock, so the comparison is
+                    # skipped entirely (size gate still applies). If we cannot
                     # read the source mtime, fall back to the size gate alone.
-                    if src_mtime is not None and p_mtime < src_mtime:
+                    if (src_mtime is not None
+                            and src_mtime - p_mtime > _PROXY_MTIME_SKEW_TOLERANCE_SEC
+                            and src_mtime <= time.time()):
                         continue
                     usable += 1
                     break
@@ -3759,46 +3781,66 @@ def _casefold_key(name: str) -> str:
     return name.casefold()
 
 
-def _assign_proxy_dirs(cards: List[CardInfo], output_mode: str = "sibling",
-                       output_base: str = "") -> None:
-    """Assign each card a disambiguation subfolder iff it would otherwise share
-    one camera-type `_Proxy` folder with another distinct card (findings #24
-    #46 #49), for the ACTUAL chosen output_mode/output_base (HOLE 1).
+def _card_proxy_stems(clips: List[MediaClip]) -> set:
+    """Casefolded union of every acceptable proxy stem across `clips`.
 
-    Runs once over the WHOLE card set so it can see real collisions. The
-    collision key is the card's REAL base `_Proxy` folder under the chosen mode:
-    in custom_root mode that base is `{output_base}/{cam_leaf}_Proxy`, keyed
-    only on the camera-folder leaf name, so every card sharing a leaf (e.g.
-    "FX6") across the drive collides and MUST be disambiguated — sibling-only
-    keying missed this (HOLE 1).
+    This is the card's proxy filename footprint: two cards whose footprints are
+    disjoint can share one flat `_Proxy` folder — their renders cannot
+    overwrite each other and stem-scoped cleanup/detection cannot confuse their
+    files. Casefolded because the output filesystem may be case-insensitive
+    (APFS/exFAT/SMB), where `a001.mov` and `A001.mov` are the same file."""
+    stems: set = set()
+    for clip in clips:
+        stems |= {s.casefold() for s in _acceptable_proxy_stems(clip)}
+    return stems
 
-    Cards whose base `_Proxy` folder is already unique keep
-    `proxy_subfolder = None` (the common single-card-per-model-folder layout,
-    output layout unchanged). Colliding cards each get their own subfolder —
-    the card folder's leaf name, ALWAYS suffixed with the offload index or an
-    ordinal so every subfolder is numerically unique regardless of filesystem
-    case-sensitivity (HOLE 2).
+
+def _resolve_proxy_subfolders(
+        entries: List[Tuple[Optional[str], str, Optional[int], set]]
+) -> List[Optional[str]]:
+    """Shared collision resolver for `_assign_proxy_dirs` (scan side) and
+    `_finalize_spec_proxy_dirs` (render side), so both always agree.
+
+    Each entry is `(base_dir_key, card_leaf, offload_index, proxy_stems)` for
+    one distinct card; returns a parallel list of disambiguation subfolders
+    (None = write flat into the base `_Proxy` folder).
+
+    A card gets a subfolder ONLY when it shares its base `_Proxy` folder with
+    another card AND their proxy filename stems actually overlap (casefolded).
+    Cards with disjoint stems — e.g. two ARRI reels C001R3HC/C002R3HC whose
+    clips embed the reel name — coexist flat in one folder per camera model:
+    nothing can overwrite, and cleanup/detection are already stem-scoped.
+    Stem overlap is judged on the full ACCEPTABLE stem set (which for RED
+    includes the first-segment alias), so any pair whose files detection or
+    cleanup could mistake for each other is still separated (fail-safe).
+
+    Subfolder names keep the HOLE 2 guarantees: the card folder's leaf name
+    ALWAYS suffixed with the offload index or an ordinal, deduped under
+    casefold, so two colliding cards get numerically distinct subfolders even
+    on a case-insensitive filesystem.
     """
-    groups: Dict[str, List[CardInfo]] = defaultdict(list)
-    for card in cards:
-        card.proxy_subfolder = None
-        base = _proxy_base_dir(_find_camera_type_folder(card), output_mode, output_base)
-        if base is None:
-            continue
-        # casefold so case-insensitive filesystems don't hide a collision
-        groups[_casefold_key(str(base))].append(card)
+    subfolders: List[Optional[str]] = [None] * len(entries)
+    groups: Dict[str, List[int]] = defaultdict(list)
+    for i, (base_key, _leaf, _oi, _stems) in enumerate(entries):
+        if base_key is not None:
+            groups[base_key].append(i)
 
-    for base_key, group in groups.items():
-        if len(group) <= 1:
+    for base_key, idxs in groups.items():
+        if len(idxs) <= 1:
             continue  # base folder is already unique to this card
+        # Stems present on 2+ cards of this group mark a real filename
+        # collision; only the cards carrying such a stem need disambiguation.
+        counts: Dict[str, int] = defaultdict(int)
+        for i in idxs:
+            for stem in entries[i][3]:
+                counts[stem] += 1
+        colliding = [i for i in idxs
+                     if any(counts[stem] > 1 for stem in entries[i][3])]
         used: set = set()
-        for i, card in enumerate(group):
-            leaf = Path(card.card_folder).name or "offload"
-            # ALWAYS append a numeric discriminator (offload index, else an
-            # ordinal). This guarantees uniqueness even when two card-folder
-            # leaves differ only in case (Day1/DAY1) on a case-insensitive FS,
-            # where the leaf strings alone would collide on disk (HOLE 2).
-            ordinal = card.offload_index if card.offload_index is not None else (i + 1)
+        for j, i in enumerate(colliding):
+            _bk, leaf, offload_index, _stems = entries[i]
+            leaf = leaf or "offload"
+            ordinal = offload_index if offload_index is not None else (j + 1)
             candidate = f"{leaf}_{ordinal}"
             extra = 2
             unique = candidate
@@ -3806,7 +3848,40 @@ def _assign_proxy_dirs(cards: List[CardInfo], output_mode: str = "sibling",
                 unique = f"{candidate}_{extra}"
                 extra += 1
             used.add(_casefold_key(unique))
-            card.proxy_subfolder = unique
+            subfolders[i] = unique
+    return subfolders
+
+
+def _assign_proxy_dirs(cards: List[CardInfo], output_mode: str = "sibling",
+                       output_base: str = "") -> None:
+    """Assign each card a disambiguation subfolder iff it shares a camera-type
+    `_Proxy` folder with another distinct card whose proxy FILENAMES overlap
+    (findings #24 #46 #49), for the ACTUAL chosen output_mode/output_base
+    (HOLE 1).
+
+    Runs once over the WHOLE card set so it can see real collisions. The
+    grouping key is the card's REAL base `_Proxy` folder under the chosen mode:
+    in custom_root mode that base is `{output_base}/{cam_leaf}_Proxy`, keyed
+    only on the camera-folder leaf name, so every card sharing a leaf (e.g.
+    "FX6") across the drive lands in one group — sibling-only keying missed
+    this (HOLE 1).
+
+    Within a group, the collision test is stem overlap (`_card_proxy_stems`):
+    cards whose proxy filenames are disjoint keep `proxy_subfolder = None` and
+    share the flat per-camera folder (the layout editors expect); only cards
+    that would actually write/clean the same filenames are separated into
+    per-card subfolders (see `_resolve_proxy_subfolders`).
+    """
+    entries: List[Tuple[Optional[str], str, Optional[int], set]] = []
+    for card in cards:
+        card.proxy_subfolder = None
+        base = _proxy_base_dir(_find_camera_type_folder(card), output_mode, output_base)
+        # casefold so case-insensitive filesystems don't hide a collision
+        base_key = _casefold_key(str(base)) if base is not None else None
+        entries.append((base_key, Path(card.card_folder).name,
+                        card.offload_index, _card_proxy_stems(card.clips)))
+    for card, sub in zip(cards, _resolve_proxy_subfolders(entries)):
+        card.proxy_subfolder = sub
 
 
 def _spec_proxy_dir(spec: "TimelineSpec", output_mode: str,
@@ -3830,12 +3905,15 @@ def _finalize_spec_proxy_dirs(specs: List["TimelineSpec"], output_mode: str,
     `build_timeline_specs` runs without knowing the chosen mode (the bridge
     calls it before render), so its sibling-default assignment can be wrong for
     custom_root (HOLE 1). This runs at render time, when the mode IS known, and
-    recomputes collisions against the real base dirs so every distinct card gets
-    a DISTINCT proxy directory in whichever mode is actually used.
+    recomputes collisions against the real base dirs so every card whose
+    filenames could collide gets a DISTINCT proxy directory in whichever mode
+    is actually used.
 
     All specs from one card (mixed-spec timelines) share that card's identity
     `(card_folder, camera_folder, offload_index)`, so they get the SAME
-    subfolder; collisions are detected across DISTINCT cards only.
+    subfolder; collisions are detected across DISTINCT cards only, using the
+    same stem-overlap rule as `_assign_proxy_dirs` (via
+    `_resolve_proxy_subfolders`), so render and detection/cleanup always agree.
     """
     # Group specs by card identity so multiple specs of one card stay together.
     by_card: Dict[Tuple[str, str, Optional[int]], List["TimelineSpec"]] = defaultdict(list)
@@ -3846,36 +3924,21 @@ def _finalize_spec_proxy_dirs(specs: List["TimelineSpec"], output_mode: str,
             order.append(key)
         by_card[key].append(s)
 
-    # Group distinct cards by their real base _Proxy dir under the chosen mode.
-    base_groups: Dict[str, List[Tuple[str, str, Optional[int]]]] = defaultdict(list)
+    # One entry per distinct card: its real base _Proxy dir under the chosen
+    # mode plus the union of proxy stems across all its specs.
+    entries: List[Tuple[Optional[str], str, Optional[int], set]] = []
     for key in order:
-        card_folder, camera_folder, _oi = key
+        card_folder, camera_folder, offload_index = key
         base = _proxy_base_dir(camera_folder, output_mode, output_base)
-        if base is None:
-            for s in by_card[key]:
-                s.proxy_subfolder = None
-            continue
-        base_groups[_casefold_key(str(base))].append(key)
+        base_key = _casefold_key(str(base)) if base is not None else None
+        stems: set = set()
+        for s in by_card[key]:
+            stems |= _card_proxy_stems(s.clips)
+        entries.append((base_key, Path(card_folder).name, offload_index, stems))
 
-    for base_key, keys in base_groups.items():
-        unique_dir = len(keys) <= 1
-        used: set = set()
-        for i, key in enumerate(keys):
-            card_folder, camera_folder, offload_index = key
-            if unique_dir:
-                sub = None
-            else:
-                leaf = Path(card_folder).name or "offload"
-                ordinal = offload_index if offload_index is not None else (i + 1)
-                candidate = f"{leaf}_{ordinal}"
-                extra = 2
-                sub = candidate
-                while _casefold_key(sub) in used:
-                    sub = f"{candidate}_{extra}"
-                    extra += 1
-                used.add(_casefold_key(sub))
-            for s in by_card[key]:
-                s.proxy_subfolder = sub
+    for key, sub in zip(order, _resolve_proxy_subfolders(entries)):
+        for s in by_card[key]:
+            s.proxy_subfolder = sub
 
     # Stash the resolved directory string on each spec for render to use.
     for s in specs:
@@ -3895,10 +3958,11 @@ def derive_proxy_dir(card: CardInfo, output_mode: str = "sibling",
 
     The result is CARD/OFFLOAD-scoped (findings #24, #46): a per-card
     disambiguation subfolder (`card.proxy_subfolder`, assigned by
-    `_assign_proxy_dirs`) is appended whenever this card would otherwise share a
-    camera-type `_Proxy` folder with another distinct card, so proxies cannot
-    overwrite each other and a partial cleanup of one card cannot delete
-    another's proxies.
+    `_assign_proxy_dirs`) is appended whenever this card shares a camera-type
+    `_Proxy` folder with another distinct card whose proxy FILENAMES overlap,
+    so proxies cannot overwrite each other and a partial cleanup of one card
+    cannot delete another's proxies. Cards with disjoint filenames share the
+    flat per-camera folder — stem-scoped cleanup/detection keeps them safe.
 
       sibling  (default): {cameraFolder}/../{cameraFolder.name}_Proxy[/{sub}]
       custom_root:        {output_base}/{cameraFolder.name}_Proxy[/{sub}]

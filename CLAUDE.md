@@ -121,16 +121,16 @@ Cards are grouped by `(camera_label, card_id, card_folder)` — the `card_folder
 
 ### Proxy Status Detection (per-card scoping)
 
-Proxy folders are derived through **one shared helper** — `derive_proxy_dir` / `_assign_proxy_dirs` / `_proxy_base_dir` — used identically by detection, cleanup, AND render, for **both** sibling and custom-root output modes, with case-safe disambiguation so two distinct cards never share a proxy dir. Because detection, cleanup, and render all agree on the directory, `cleanup_partial_proxies()` can never delete another card's proxies.
+Proxy folders are derived through **one shared helper** — `derive_proxy_dir` / `_assign_proxy_dirs` / `_proxy_base_dir` / `_resolve_proxy_subfolders` — used identically by detection, cleanup, AND render, for **both** sibling and custom-root output modes. Disambiguation is **collision-aware**: cards sharing a camera-type `_Proxy` folder get per-card subfolders ONLY when their proxy filename stems actually overlap (casefolded union of `_acceptable_proxy_stems`); cards with disjoint filenames (e.g. ARRI reels, which embed the reel in every clip name) share the flat per-camera folder that editors expect. Because detection, cleanup, and render all agree on the directory and are stem-scoped, `cleanup_partial_proxies()` can never delete another card's proxies.
 
 `output_mode` / `output_base` now thread all the way into preflight (not just render), so existing-proxy detection runs against the ACTUAL chosen destination. Status is one of:
-- `"complete"` — every clip has a usable proxy → skipped at preflight. A proxy counts as usable only if a stem-matching file is `>= 8KB` (`_MIN_PROXY_BYTES`) AND its mtime is `>= source` mtime (a zero-byte / truncated / stale same-name file does NOT mark a card complete).
+- `"complete"` — every clip has a usable proxy → skipped at preflight. A proxy counts as usable only if a stem-matching file is `>= 8KB` (`_MIN_PROXY_BYTES`) AND its mtime is `>= source` mtime minus a camera-clock skew tolerance (`_PROXY_MTIME_SKEW_TOLERANCE_SEC`, 26h — camera clocks run hours off the machine clock; source mtimes in the future are ignored as provably unreliable). A zero-byte / truncated / genuinely stale same-name file does NOT mark a card complete.
 - `"partial"` — some clips have proxies → existing proxies cleaned, full re-render
 - `"none"` — no proxies found
 
 `cleanup_partial_proxies()` deletes only proxy files whose stems match clips in the card, scoped to that card's own derived `_Proxy` folder.
 
-**`UseUniqueFilenames` is `False`** — per-card proxy directories already prevent cross-card filename collisions, and keeping source stems intact keeps post-render stem verification accurate.
+**`UseUniqueFilenames` is `False`** — collision-aware per-card subfolders already prevent cross-card filename collisions, and keeping source stems intact keeps post-render stem verification accurate.
 
 ## Footage Reorganization Design
 
@@ -226,7 +226,7 @@ echo '{"id":1,"method":"scan","params":{"path":"/path/to/cards"}}' | python3 Pro
 A synthetic-fixture test harness lives in `tests/` (stdlib `unittest`). Tests build temp dirs with tiny stub media via `fixtures.py` — they **never touch real footage**. Run:
 
 ```bash
-python3 -m unittest discover -s tests   # currently 148 tests
+python3 -m unittest discover -s tests   # currently 165 tests
 ```
 
 Suites: `test_detection`, `test_misidentification`, `test_assignments`, `test_dates`, `test_proxy_scan`, `test_reorg_safety`, `test_safety`, `test_longtail`. The audit findings, implementation plan, and coverage map live in `docs/audit/` (`AUDIT-FINDINGS.md`, `IMPLEMENTATION-PLAN.md`).
