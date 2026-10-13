@@ -68,9 +68,10 @@ Requires: Xcode, macOS 14+, Python 3 (for the bridge subprocess), DaVinci Resolv
 **Detector modules:**
 - `REDDetector` — `.r3d` extension (definitive), Resolve metadata for model
 - `BlackmagicDetector` — `.braw` extension (definitive), MOV header check for Video Assist
-- `CanonDetector` — path structure (`/CONTENTS/CLIPS`, `/DCIM/`), XML sidecar, MIF binary, CRM header
+- `CanonDetector` — path structure (`/CONTENTS/CLIPS`, `/DCIM/`, `/XFVC/` XF-AVC reels on R5 Mk II/R1 hybrids — CPF sidecar + `_CANON` name when flattened), XML sidecar, MIF binary, CRM header
 - `SonyDetector` — path structure (`/M4ROOT/CLIP/`, `/XDROOT/Clip/`), `MEDIAPRO.XML` sidecar, per-clip Non-Real Time Meta XML sidecar (fallback when M4ROOT stripped)
 - `ARRIDetector` — `.ari` extension (definitive), cinema naming + ALE sidecar for `.mxf`/`.mov`
+- `AppleDetector` — "cardless" iPhone/iPad footage: `.mov`/`.mp4` whose QuickTime `moov/meta` keys name an Apple device (strong): Camera app writes `make=Apple` + `model=iPhone 15 Pro`; the Blackmagic Camera iOS app writes NO make key, `model=Apple iPhone 18 Pro Max 24mm`, `com.apple.proapps.manufacturer=Apple Inc.` and `com.blackmagic-design.*` keys — so the family is matched as a word anywhere in the model and `BlackmagicDetector` stands down on any Apple-device file (`_is_apple_device_file`), never claiming a phone clip as a Blackmagic camera. Walks the atom tree with a few header seeks (no multi-MB tail read). Ecosystem `camera_type` is `Apple`; label is the device FAMILY (`iPhone`/`iPad`, which are real routing labels — a bare `Apple` label is generic → review). Card = the clip's parent folder; card_id falls back to the folder name.
 - `PhotoDetector` — photo extensions in known structures (DCIM, raw extensions)
 - `AudioRecorderDetector` — folder-based detection for Sound Devices, Zaxcom (Nova, Nomad, Deva), Tentacle, Zoom
 
@@ -90,6 +91,7 @@ classify_media_file(path, context)
 2. **Path structure markers** — `/CONTENTS/CLIPS` → Canon MXF, `/M4ROOT/CLIP/` → Sony (definitive)
 3. **Naming pattern + sidecar evidence** — ARRI requires ALE sidecar or cinema naming pattern; bare `.mov`/`.mxf` files without evidence are NOT assumed to be camera media
 4. **Blackmagic MOV detection** — `.mov` files checked for `blackmagic-design` metadata marker in first/last 128KB
+5. **Apple QuickTime keys** — `.mov`/`.mp4` with `com.apple.quicktime.make/model` keys → `Apple` ecosystem, `iPhone`/`iPad` label. A plain `.mov` with no keys (re-encoded phone clip) stays unclaimed.
 
 **Model refinement is integrated into evidence collection:**
 - During scan: each detector collects sidecar evidence (ALE for ARRI, XML/MIF for Canon, MEDIAPRO.XML for Sony, CRM headers for Canon CRM)
@@ -171,6 +173,7 @@ Proxy folders are derived through **one shared helper** — `derive_proxy_dir` /
 Two modes for proxy output, selectable at preflight:
 - **Sibling** (default): `{CameraFolder}/../{CameraFolder}_Proxy/` — proxies next to source
 - **Custom Root**: `{CustomPath}/{CameraFolder}_Proxy/` — for LucidLink or other destinations
+- **Cardless iPhone/iPad folders** (ecosystem `Apple`): the folder name is NOT a camera name, so the `_Proxy` leaf is `{label}_Proxy` (`iPhone_Proxy`) placed **next to the source folder** (`{SourceFolder}/../iPhone_Proxy/`, or `{CustomPath}/iPhone_Proxy/`). Implemented as the `base_name` override of `_proxy_base_dir` via `_proxy_base_name_for`; `_find_camera_type_folder` anchors on the source folder itself (never walks up to `Videos/`). Collision-aware subfolders still apply when two phone folders share filenames.
 
 The `output_mode` / `output_base` parameters flow from Swift → bridge.py → preflight AND `render_proxies()`. Both modes resolve their `_Proxy` directory through the single shared `_proxy_base_dir` / `derive_proxy_dir` helper (see Proxy Status Detection), so detection, cleanup, and render always agree on the destination.
 
@@ -226,10 +229,10 @@ echo '{"id":1,"method":"scan","params":{"path":"/path/to/cards"}}' | python3 Pro
 A synthetic-fixture test harness lives in `tests/` (stdlib `unittest`). Tests build temp dirs with tiny stub media via `fixtures.py` — they **never touch real footage**. Run:
 
 ```bash
-python3 -m unittest discover -s tests   # currently 165 tests
+python3 -m unittest discover -s tests   # currently 193 tests
 ```
 
-Suites: `test_detection`, `test_misidentification`, `test_assignments`, `test_dates`, `test_proxy_scan`, `test_reorg_safety`, `test_safety`, `test_longtail`. The audit findings, implementation plan, and coverage map live in `docs/audit/` (`AUDIT-FINDINGS.md`, `IMPLEMENTATION-PLAN.md`).
+Suites: `test_detection`, `test_misidentification`, `test_assignments`, `test_dates`, `test_proxy_scan`, `test_reorg_safety`, `test_safety`, `test_longtail`, `test_iphone`. The audit findings, implementation plan, and coverage map live in `docs/audit/` (`AUDIT-FINDINGS.md`, `IMPLEMENTATION-PLAN.md`).
 
 ## Distribution (Phase 3 — not yet implemented)
 

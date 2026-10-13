@@ -1005,5 +1005,37 @@ class UseUniqueFilenamesGuardTests(unittest.TestCase):
             "found a UseUniqueFilenames:True render setting (HOLE 3)")
 
 
+class R5Mk2HybridCardScanTests(unittest.TestCase):
+    """R5 Mark II hybrid card: XF-AVC video reels under XFVC/, stills under
+    DCIM/. The scan must surface the video as one card and must NEVER pull
+    the mixed-in photos into the transcode clip list."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="ptx_xfvc_")
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def test_xfvc_card_scans_video_only(self):
+        fx.make_canon_xfvc_card(self.root, with_photos=True, n_clips=3)
+        cards = scan_input_folder(self.root)
+        self.assertEqual(len(cards), 1)
+        card = cards[0]
+        self.assertEqual(card.camera_label, "R5Mk2")
+        self.assertEqual(card.card_id, "A0001")
+        self.assertEqual(len(card.clips), 3)
+        exts = {c.extension.lower() for c in card.clips}
+        self.assertEqual(exts, {".mp4"},
+                         "photos (CR3/JPG) must never appear as clips")
+        # Model label is real (not a bare ecosystem token) → no review gate.
+        self.assertFalse(getattr(card, "needs_review", False))
+
+    def test_xfvc_card_folder_is_card_root_not_reel(self):
+        card_root = fx.make_canon_xfvc_card(self.root, with_photos=True)
+        cards = scan_input_folder(self.root)
+        self.assertEqual(os.path.normpath(cards[0].card_folder),
+                         os.path.normpath(card_root))
+
+
 if __name__ == "__main__":
     unittest.main()

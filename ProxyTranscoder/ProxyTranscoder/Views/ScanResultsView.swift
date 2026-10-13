@@ -113,7 +113,7 @@ struct ScanResultsView: View {
                 } header: {
                     SectionLabel(
                         title: displayName(for: group.cameraType),
-                        symbol: "camera",
+                        symbol: sectionSymbol(for: group.cameraType),
                         trailing: "\(group.cards.count)"
                     )
                 }
@@ -216,6 +216,15 @@ struct ScanResultsView: View {
 
     private func displayName(for cameraType: String) -> String {
         cameraType.replacingOccurrences(of: "_", with: " ")
+    }
+
+    /// Cardless iPhone/iPad folders are grouped under their device family;
+    /// give them the device glyph instead of the generic camera.
+    private func sectionSymbol(for cameraType: String) -> String {
+        let lower = cameraType.lowercased()
+        if lower.hasPrefix("iphone") { return "iphone" }
+        if lower.hasPrefix("ipad") { return "ipad" }
+        return "camera"
     }
 }
 

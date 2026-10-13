@@ -23,9 +23,12 @@ Byte/sidecar cheat-sheet (mirrors detectors.py):
   Photo       PHOTO_EXTENSIONS (.cr2/.arw/.dng...) in a /DCIM/ structure.
   Audio       AUDIO_EXTENSIONS (.wav/.mp3...); recorder model from folder
               name (833/Nomad/etc.) or SDINFO.JSON.
+  Apple       .mov/.mp4 whose QuickTime moov/meta keys carry
+              com.apple.quicktime.make=Apple + model=iPhone.../iPad...
 """
 
 import os
+import struct
 
 # A small but non-trivial chunk of filler so header/tail scans have something
 # to read past the markers without the files being suspiciously empty.
@@ -392,6 +395,29 @@ def make_canon_mp4_dcim_card(root, reel="A001", folder_name=None):
     dcim = _mkdir(os.path.join(card, "DCIM", "100CANON"))
     _write_bytes(os.path.join(dcim, "MVI_0001.mp4"),
                  b"\x00\x00\x00\x18ftypmp42" + _FILLER)
+    return card
+
+
+def make_canon_xfvc_card(root, folder_name=None, with_photos=False,
+                         flattened=False, n_clips=2):
+    """EOS R5 Mark II hybrid card: XF-AVC video reels under XFVC/ with
+    per-clip .CPF sidecars; stills (CR3/JPG) under DCIM/. Video never lives
+    in DCIM on these bodies. ``flattened=True`` strips the XFVC/ wrapper
+    (DIT offload) so detection rides on the _CANON clip name + CPF sidecar.
+    """
+    card = _mkdir(os.path.join(root, folder_name or "EOS_DIGITAL"))
+    reel_dir = (_mkdir(os.path.join(card, "REEL_0001")) if flattened
+                else _mkdir(os.path.join(card, "XFVC", "REEL_0001")))
+    head = (b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 240
+            + b"Canon EOS R5m2\x00" + _FILLER)
+    for i in range(1, n_clips + 1):
+        stem = f"A_0001C{i:03d}H260810_08243{i}EJ_CANON"
+        _write_bytes(os.path.join(reel_dir, stem + ".MP4"), head)
+        _write_bytes(os.path.join(reel_dir, stem + ".CPF"), b"\x00" * 64)
+    if with_photos:
+        dcim = _mkdir(os.path.join(card, "DCIM", "100EOSR5"))
+        _write_bytes(os.path.join(dcim, "R52_0001.CR3"), _FILLER)
+        _write_bytes(os.path.join(dcim, "R52_0002.JPG"), _FILLER)
     return card
 
 
@@ -1018,3 +1044,136 @@ def make_fallback_id_card(root, folder_name="CARD_ALPHA",
     data = b"\x00\x00\x00\x18ftypbraw" + _FILLER + model + b"\x00" + _FILLER
     _write_bytes(os.path.join(card, "capture.braw"), data)
     return card
+
+
+# ---------------------------------------------------------------------------
+# Apple (iPhone / iPad) — "cardless" phone footage
+# ---------------------------------------------------------------------------
+
+def _qt_atom(atype, payload=b""):
+    """One QuickTime/ISO atom: 32-bit size + 4-char type + payload."""
+    return struct.pack(">I", 8 + len(payload)) + atype + payload
+
+
+def _qt_largesize_atom(atype, payload=b""):
+    """The 64-bit ``largesize`` atom form (size field == 1, then a uint64)."""
+    return struct.pack(">I", 1) + atype + struct.pack(">Q", 16 + len(payload)) + payload
+
+
+def _qt_keys_meta(pairs, iso_fullbox=False):
+    """Build a ``meta`` atom carrying keys-style metadata exactly the way the
+    iOS Camera app lays it out under ``moov``: ``hdlr`` (mdta), ``keys``
+    (ordered reverse-DNS names) and ``ilst`` (1-based index → ``data``).
+    ``iso_fullbox=True`` writes the ISO-BMFF flavour (4 bytes version/flags
+    before the children) so the parser's dual-layout handling is exercised.
+    """
+    hdlr = _qt_atom(b"hdlr", b"\x00" * 8 + b"mdta" + b"\x00" * 13)
+    keys = _qt_atom(
+        b"keys",
+        b"\x00" * 4 + struct.pack(">I", len(pairs))
+        + b"".join(_qt_atom(b"mdta", k.encode("utf-8")) for k, _v in pairs),
+    )
+    entries = b""
+    for i, (_k, v) in enumerate(pairs, start=1):
+        data = _qt_atom(b"data", struct.pack(">I", 1) + struct.pack(">I", 0)
+                        + v.encode("utf-8"))
+        entries += struct.pack(">I", 8 + len(data)) + struct.pack(">I", i) + data
+    ilst = _qt_atom(b"ilst", entries)
+    body = hdlr + keys + ilst
+    if iso_fullbox:
+        body = b"\x00" * 4 + body
+    return _qt_atom(b"meta", body)
+
+
+def make_quicktime_movie_bytes(make="Apple", model="iPhone 15 Pro",
+                               software="17.4", moov_first=False,
+                               iso_fullbox=False, meta_in_udta=False,
+                               largesize_mdat=False, brand=b"qt  ",
+                               extra_keys=(), head_marker=b""):
+    """Bytes of a minimal atom-structured movie carrying QuickTime keys
+    metadata. Defaults mimic an iPhone Camera recording (mdat first, moov at
+    the end, QTFF-style meta). The flags switch on the structural variants
+    the AppleDetector parser must tolerate. ``make``/``model``/``software``
+    set to None omit that key.
+    """
+    pairs = []
+    if make is not None:
+        pairs.append(("com.apple.quicktime.make", make))
+    if model is not None:
+        pairs.append(("com.apple.quicktime.model", model))
+    if software is not None:
+        pairs.append(("com.apple.quicktime.software", software))
+    pairs.append(("com.apple.quicktime.creationdate", "2026-10-12T15:20:44-0400"))
+    pairs.extend(extra_keys)
+    meta = _qt_keys_meta(pairs, iso_fullbox=iso_fullbox)
+    if meta_in_udta:
+        meta = _qt_atom(b"udta", meta)
+    moov = _qt_atom(b"moov", _qt_atom(b"mvhd", b"\x00" * 100)
+                    + _qt_atom(b"trak", b"\x00" * 64) + meta)
+    ftyp = _qt_atom(b"ftyp", brand + struct.pack(">I", 0) + brand)
+    if head_marker:
+        # Arbitrary bytes near the head (inside a `free` atom) — lets a test
+        # plant another detector's marker where its head-gate will see it.
+        ftyp += _qt_atom(b"free", head_marker)
+    mdat_payload = _FILLER * 4
+    mdat = (_qt_largesize_atom(b"mdat", mdat_payload) if largesize_mdat
+            else _qt_atom(b"mdat", mdat_payload))
+    if moov_first:
+        return ftyp + moov + mdat
+    return ftyp + _qt_atom(b"wide") + mdat + moov
+
+
+def make_iphone_loose_folder(root, folder_name="Phone Clips",
+                             stems=("IMG_0001", "IMG_0002"), ext=".MOV",
+                             model="iPhone 15 Pro", **movie_kwargs):
+    """A "cardless" phone-footage folder: ``{root}/{folder_name}/IMG_xxxx.MOV``
+    files with NO DCIM/reel structure, each carrying iPhone QuickTime keys.
+    Extra kwargs go to make_quicktime_movie_bytes. Returns the folder path."""
+    folder = _mkdir(os.path.join(root, folder_name))
+    data = make_quicktime_movie_bytes(model=model, **movie_kwargs)
+    for stem in stems:
+        _write_bytes(os.path.join(folder, stem + ext), data)
+    return folder
+
+
+def make_non_apple_quicktime_folder(root, folder_name="Other MOVs",
+                                    make="Canon", model="EOS R5",
+                                    stems=("MVI_0001",), ext=".MOV"):
+    """A folder of atom-structured .MOVs whose QuickTime keys name a NON-Apple
+    make/model. Must yield no Apple evidence (and, with no other signal, stay
+    unclaimed). Returns the folder path."""
+    folder = _mkdir(os.path.join(root, folder_name))
+    data = make_quicktime_movie_bytes(make=make, model=model)
+    for stem in stems:
+        _write_bytes(os.path.join(folder, stem + ext), data)
+    return folder
+
+
+def make_blackmagic_cam_app_folder(root, folder_name="iPhone",
+                                   stems=("B001_10121453_C146", "B001_10121454_C147"),
+                                   phone="iPhone 18 Pro Max", lens="24mm",
+                                   marker_in_head=False):
+    """iPhone clips recorded with the **Blackmagic Camera** iOS app, as seen on
+    a real drive: NO ``com.apple.quicktime.make`` key; the model key is
+    make-prefixed and lens-suffixed ("Apple iPhone 18 Pro Max 24mm");
+    ``com.apple.proapps.manufacturer = Apple Inc.``; software "Blackmagic Cam";
+    plus ``com.blackmagic-design.*`` keys, which put the literal
+    ``blackmagic-design`` marker in the moov (the file tail). With
+    ``marker_in_head`` the marker is ALSO planted in the head, where
+    BlackmagicDetector's cheap gate would otherwise claim the clip.
+    """
+    folder = _mkdir(os.path.join(root, folder_name))
+    extra = (
+        ("com.apple.proapps.manufacturer", "Apple Inc."),
+        ("com.apple.proapps.clipID", stems[0]),
+        ("com.blackmagic-design.camera.lensType", f"{phone} {lens}"),
+        ("com.blackmagic-design.camera.projectName", "paul-test"),
+        ("com.blackmagic-design.sensorFPS", "23.98"),
+    )
+    data = make_quicktime_movie_bytes(
+        make=None, model=f"Apple {phone} {lens}",
+        software="Blackmagic Cam 3.5.200045", extra_keys=extra,
+        head_marker=(b"blackmagic-design" if marker_in_head else b""))
+    for stem in stems:
+        _write_bytes(os.path.join(folder, stem + ".mov"), data)
+    return folder

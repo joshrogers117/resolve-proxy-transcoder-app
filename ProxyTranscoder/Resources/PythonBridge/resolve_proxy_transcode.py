@@ -114,6 +114,10 @@ GENERIC_ECOSYSTEM_LABELS = frozenset({
     "Canon_CRM",
     "Sony",
     "ARRI",
+    # Apple device recording whose model is neither iPhone nor iPad (a Mac
+    # screen capture, unknown device). "iPhone"/"iPad" themselves are REAL
+    # routing labels (Videos/iPhone, iPhone_Proxy), not generic tokens.
+    "Apple",
     "Photo",
     "Unknown",
     "Unknown_Recorder",
@@ -403,8 +407,10 @@ def _find_card_folder(file_path: str, cam_type: str) -> str:
         return str(fp.parent)
 
     if cam_type == "Canon_MP4":
+        # Card root holds DCIM/ (stills-style layout) and/or XFVC/ (R5 Mark II
+        # / R1 XF-AVC video reels) — either marks the card folder.
         for parent in fp.parents:
-            if (parent / "DCIM").exists():
+            if (parent / "DCIM").exists() or (parent / "XFVC").exists():
                 return str(parent)
         return str(fp.parent)
 
@@ -440,7 +446,8 @@ def _find_card_folder(file_path: str, cam_type: str) -> str:
                 rdc_parent = str(parent.parent)
         return rdc_parent or str(fp.parent)
 
-    # Blackmagic, etc.
+    # Blackmagic, Apple (cardless iPhone/iPad folders), etc.: the clip's
+    # immediate parent IS the card/source folder.
     return str(fp.parent)
 
 
@@ -3724,6 +3731,13 @@ def _find_camera_type_folder(card: CardInfo) -> str:
     if not card.clips:
         return card.card_folder
 
+    # Cardless iPhone/iPad folder: the source folder itself is the routing
+    # anchor — its PARENT receives `iPhone_Proxy` (see _proxy_base_name_for).
+    # Never walk up to a Videos/ ancestor here: that would name the proxy
+    # folder after whatever the phone folder happened to be nested in.
+    if _is_apple_device_card(card.clips):
+        return card.card_folder
+
     # Find the camera type folder by looking for a folder that has
     # or would have a _Proxy sibling. The camera type folder is identified
     # as the highest-level folder that contains camera-specific content.
@@ -3756,18 +3770,57 @@ def _find_camera_type_folder(card: CardInfo) -> str:
     return str(card_folder)
 
 
+# Ecosystem camera_type emitted by detectors.AppleDetector for iPhone/iPad
+# recordings. Such folders are "cardless" (no DCIM/reel structure), so their
+# proxy routing is keyed on the DEVICE label rather than on the folder name.
+APPLE_DEVICE_ECOSYSTEM = "Apple"
+
+
+def _is_apple_device_card(clips: List[MediaClip]) -> bool:
+    """True when the clips were detected as an Apple device (iPhone/iPad)
+    recording. Judged on the scan-time detection ecosystem, which survives
+    preflight label refinement and user assignments."""
+    return any(
+        getattr(getattr(c, "detection", None), "camera_type", None)
+        == APPLE_DEVICE_ECOSYSTEM
+        for c in clips
+    )
+
+
+def _proxy_base_name_for(camera_label: str, clips: List[MediaClip]) -> Optional[str]:
+    """Leaf-name override for `_proxy_base_dir`, or None for the default
+    `{cameraFolder.name}_Proxy`.
+
+    iPhone/iPad clips are transferred "cardless" into an arbitrarily named
+    folder ("Phone Clips", "josh iphone", ...), so their proxies go to
+    `{label}_Proxy` — e.g. `iPhone_Proxy` — NEXT TO the source folder: the
+    folder's own name is not a camera name. The label passes through
+    sanitize_label so a user-assigned label can never become an unsafe path
+    component.
+    """
+    if not _is_apple_device_card(clips):
+        return None
+    return f"{sanitize_label(camera_label, fallback=APPLE_DEVICE_ECOSYSTEM)}_Proxy"
+
+
 def _proxy_base_dir(camera_folder: str, output_mode: str,
-                    output_base: str) -> Optional[Path]:
+                    output_base: str,
+                    base_name: Optional[str] = None) -> Optional[Path]:
     """The camera-type-level `_Proxy` folder for a card, BEFORE any per-card
     disambiguation subfolder.
 
       sibling  (default): {cameraFolder}/../{cameraFolder.name}_Proxy
       custom_root:        {output_base}/{cameraFolder.name}_Proxy
+
+    `base_name` replaces the `{cameraFolder.name}_Proxy` leaf. It is set (via
+    `_proxy_base_name_for`) for cardless iPhone/iPad folders, whose proxies
+    land in `iPhone_Proxy` beside the source folder whatever that folder is
+    called.
     """
     if not camera_folder:
         return None
     cam_path = Path(camera_folder)
-    proxy_base_name = f"{cam_path.name}_Proxy"
+    proxy_base_name = base_name or f"{cam_path.name}_Proxy"
     if output_mode == "custom_root" and output_base:
         return Path(output_base) / proxy_base_name
     return cam_path.parent / proxy_base_name
@@ -3875,7 +3928,8 @@ def _assign_proxy_dirs(cards: List[CardInfo], output_mode: str = "sibling",
     entries: List[Tuple[Optional[str], str, Optional[int], set]] = []
     for card in cards:
         card.proxy_subfolder = None
-        base = _proxy_base_dir(_find_camera_type_folder(card), output_mode, output_base)
+        base = _proxy_base_dir(_find_camera_type_folder(card), output_mode, output_base,
+                               _proxy_base_name_for(card.camera_label, card.clips))
         # casefold so case-insensitive filesystems don't hide a collision
         base_key = _casefold_key(str(base)) if base is not None else None
         entries.append((base_key, Path(card.card_folder).name,
@@ -3889,7 +3943,8 @@ def _spec_proxy_dir(spec: "TimelineSpec", output_mode: str,
     """Render-side twin of `derive_proxy_dir`, computed from the carried spec
     fields. Uses the SAME `_proxy_base_dir` formula + the spec's finalized
     `proxy_subfolder`, so render and detection/cleanup can never disagree."""
-    base = _proxy_base_dir(spec.camera_folder, output_mode, output_base)
+    base = _proxy_base_dir(spec.camera_folder, output_mode, output_base,
+                           _proxy_base_name_for(spec.camera_label, spec.clips))
     if base is None:
         return output_base
     if spec.proxy_subfolder:
@@ -3929,10 +3984,13 @@ def _finalize_spec_proxy_dirs(specs: List["TimelineSpec"], output_mode: str,
     entries: List[Tuple[Optional[str], str, Optional[int], set]] = []
     for key in order:
         card_folder, camera_folder, offload_index = key
-        base = _proxy_base_dir(camera_folder, output_mode, output_base)
+        card_specs = by_card[key]
+        all_clips = [c for s in card_specs for c in s.clips]
+        base = _proxy_base_dir(camera_folder, output_mode, output_base,
+                               _proxy_base_name_for(card_specs[0].camera_label, all_clips))
         base_key = _casefold_key(str(base)) if base is not None else None
         stems: set = set()
-        for s in by_card[key]:
+        for s in card_specs:
             stems |= _card_proxy_stems(s.clips)
         entries.append((base_key, Path(card_folder).name, offload_index, stems))
 
@@ -3966,11 +4024,14 @@ def derive_proxy_dir(card: CardInfo, output_mode: str = "sibling",
 
       sibling  (default): {cameraFolder}/../{cameraFolder.name}_Proxy[/{sub}]
       custom_root:        {output_base}/{cameraFolder.name}_Proxy[/{sub}]
+      iPhone/iPad (cardless): {sourceFolder}/../iPhone_Proxy[/{sub}]  (sibling)
+                              {output_base}/iPhone_Proxy[/{sub}]      (custom)
 
     Falls back to output_base (or the card folder) only when no camera-type
     folder can be determined — never to a shared label-only folder (#24).
     """
-    base = _proxy_base_dir(_find_camera_type_folder(card), output_mode, output_base)
+    base = _proxy_base_dir(_find_camera_type_folder(card), output_mode, output_base,
+                           _proxy_base_name_for(card.camera_label, card.clips))
     if base is None:
         return output_base or card.card_folder
     if card.proxy_subfolder:

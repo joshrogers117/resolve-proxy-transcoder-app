@@ -90,6 +90,33 @@ class DetectionCharacterizationTests(unittest.TestCase):
         res = self._classify(_first_media(card, {".mp4"}))
         self.assertEqual(res.camera_type, "Canon_MP4")
 
+    def test_canon_mp4_in_xfvc_is_r5mk2(self):
+        # R5 Mark II XF-AVC reel: XFVC/ path is definitive Canon, header
+        # token "Canon EOS R5m2" refines the model.
+        card = fx.make_canon_xfvc_card(self.root)
+        res = self._classify(_first_media(card, {".mp4"}))
+        self.assertEqual(res.camera_type, "Canon_MP4")
+        self.assertEqual(res.confidence, "definitive")
+        self.assertEqual(res.camera_label, "R5Mk2")
+
+    def test_canon_xfvc_flattened_cpf_sidecar_is_canon_mp4(self):
+        # XFVC wrapper stripped by the DIT — the _CANON clip name + CPF
+        # sidecar together are still strong Canon evidence.
+        card = fx.make_canon_xfvc_card(self.root, flattened=True)
+        res = self._classify(_first_media(card, {".mp4"}))
+        self.assertEqual(res.camera_type, "Canon_MP4")
+        self.assertEqual(res.camera_label, "R5Mk2")
+
+    def test_bare_mp4_without_evidence_stays_unclaimed(self):
+        # A lone .mp4 with no XFVC path, no CPF sidecar, no _CANON name and
+        # no recognizable structure must NOT be claimed as Canon.
+        loose = os.path.join(self.root, "loose")
+        os.makedirs(loose)
+        p = os.path.join(loose, "clip_0001.mp4")
+        with open(p, "wb") as f:
+            f.write(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 4096)
+        self.assertIsNone(classify_media_file(p, self.ctx))
+
     def test_sony_m4root_is_sony(self):
         card = fx.make_sony_m4root_card(self.root, model="ILME-FX3")
         res = self._classify(_first_media(card, {".mp4"}))

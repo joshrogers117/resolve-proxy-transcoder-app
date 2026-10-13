@@ -17,6 +17,7 @@ Evidence flows through two passes:
 
 import os
 import re
+import struct
 import logging
 from pathlib import Path
 from dataclasses import dataclass, field
@@ -536,6 +537,12 @@ class BlackmagicDetector(BaseDetector):
 
         # Check MOV files for blackmagic-design metadata
         if ext == '.mov':
+            # An iPhone/iPad recording made with the Blackmagic Camera iOS app
+            # carries the 'blackmagic-design' marker (its com.blackmagic-design
+            # keys) but is PHONE footage — AppleDetector owns it. Stand down so
+            # the two can never conflict (cheap, cached atom-header walk).
+            if _is_apple_device_file(str(file_path), context):
+                return evidence
             # Only check MOVs that don't match cinema clip naming (those are likely ARRI)
             # or that were passed to us explicitly
             is_bmd, model = self._read_blackmagic_metadata(str(file_path), context)
@@ -705,6 +712,8 @@ class CanonDetector(BaseDetector):
         "EOS C400": "C400",
         "EOS C200": "C200",
         "EOS C70": "C70",
+        "EOS R5 Mark II": "R5Mk2",
+        "EOS R5m2": "R5Mk2",
         "EOS R5 C": "R5C",
         "EOS R5C": "R5C",
         "EOS R5": "R5",
@@ -812,6 +821,39 @@ class CanonDetector(BaseDetector):
                     camera_label=model,
                 ))
             return evidence
+
+        # --- MP4 in XF-AVC reel structure: /XFVC/REEL_xxxx/ ---
+        # Hybrid EOS bodies (R5 Mark II, R1) record video into XFVC/ reels
+        # with a per-clip .CPF sidecar, keeping DCIM/ for stills only — so a
+        # mixed stills+video card never has its video under DCIM. A flattened
+        # offload (XFVC wrapper stripped) still carries the _CANON clip name
+        # and the CPF sidecar, which together are strong Canon evidence.
+        if ext == '.mp4':
+            in_xfvc = '/XFVC/' in path_str.upper()
+            has_cpf = (file_path.with_suffix('.CPF').exists()
+                       or file_path.with_suffix('.cpf').exists())
+            has_canon_name = '_CANON' in file_path.name.upper()
+            if in_xfvc or (has_cpf and has_canon_name):
+                if in_xfvc:
+                    method, source, confidence = "path_structure", "/XFVC/", "definitive"
+                else:
+                    method, source, confidence = "naming_pattern", "CPF sidecar + _CANON name", "strong"
+                evidence.append(DetectionEvidence(
+                    method=method,
+                    source=source,
+                    confidence=confidence,
+                    camera_type="Canon_MP4",
+                ))
+                model = self._detect_model_from_mxf_header(str(file_path), context)
+                if model:
+                    evidence.append(DetectionEvidence(
+                        method="header_bytes",
+                        source=f"MP4 header: Canon EOS {model}",
+                        confidence="strong",
+                        camera_type="Canon_MP4",
+                        camera_label=model,
+                    ))
+                return evidence
 
         return evidence
 
@@ -1845,6 +1887,309 @@ class ARRIDetector(BaseDetector):
 
 
 # ============================================================================
+# APPLE (iPhone / iPad) DETECTOR — "cardless" phone footage
+# ============================================================================
+#
+# Phone clips usually arrive without any card structure: AirDropped, pulled
+# with Image Capture, or exported from Photos straight into a plain folder.
+# There is no DCIM/, no reel naming, nothing structural to key on. The one
+# durable signal is INSIDE the file: the iOS Camera app writes a QuickTime
+# ``moov/meta`` atom whose ``keys``/``ilst`` tables carry
+#   com.apple.quicktime.make     = "Apple"
+#   com.apple.quicktime.model    = "iPhone 15 Pro"   (etc.)
+#   com.apple.quicktime.software = "17.4"
+# Those survive every lossless transfer (AirDrop, Image Capture, Photos
+# "Export Unmodified Original", iCloud, Dropbox) and are stripped only by a
+# re-encode — which is exactly the fail-safe boundary we want: a re-encoded
+# phone clip has no evidence and stays UNCLAIMED rather than guessed (bare
+# .mov/.mp4 files are never assumed to be camera media).
+#
+# The reader walks the atom tree with a handful of 8–16 byte seeks (top-level
+# atoms → moov children → the few-KB ``meta`` atom) instead of slurping a
+# multi-MB head/tail, so it stays cheap on slow DIT shuttle drives and on the
+# Canon/Sony/ARRI MP4/MOV clips it is run against for nothing (finding #53).
+
+_QT_MAX_TOP_ATOMS = 64
+_QT_MAX_CHILD_ATOMS = 256
+_QT_MAX_KEYS = 512
+_QT_META_READ_CAP = 2 * 1024 * 1024   # a real meta atom is a few KB
+
+_QT_KEY_MAKE = "com.apple.quicktime.make"
+_QT_KEY_MODEL = "com.apple.quicktime.model"
+_QT_KEY_SOFTWARE = "com.apple.quicktime.software"
+_QT_KEY_CREATIONDATE = "com.apple.quicktime.creationdate"
+# Written by third-party capture apps on iOS (Blackmagic Camera, FiLMiC...)
+# instead of / alongside the Camera app's make key.
+_QT_KEY_PROAPPS_MANUFACTURER = "com.apple.proapps.manufacturer"
+
+# Device family anywhere in the model string, as a whole word. The Camera app
+# writes "iPhone 15 Pro"; the Blackmagic Camera app writes
+# "Apple iPhone 18 Pro Max 24mm" (make-prefixed, lens-suffixed) — both are
+# the same iPhone family for routing purposes.
+_APPLE_FAMILY_RE = re.compile(r"\b(iphone|ipad)\b", re.IGNORECASE)
+_APPLE_FAMILY_LABELS = {"iphone": "iPhone", "ipad": "iPad"}
+
+
+def _qt_be32(b: bytes) -> int:
+    return struct.unpack(">I", b)[0]
+
+
+def _qt_atom_header_from_bytes(buf: bytes, off: int, end: int) -> Optional[Tuple[bytes, int, int]]:
+    """Decode the atom header at ``buf[off]``: (type, header_len, size).
+
+    Handles the 64-bit ``largesize`` form (size == 1) and the "to end of
+    parent" form (size == 0). A size that overruns ``end`` is clamped; a size
+    smaller than its own header is malformed → None.
+    """
+    if off + 8 > end:
+        return None
+    size = _qt_be32(buf[off:off + 4])
+    atype = buf[off + 4:off + 8]
+    hlen = 8
+    if size == 1:
+        if off + 16 > end:
+            return None
+        size = struct.unpack(">Q", buf[off + 8:off + 16])[0]
+        hlen = 16
+    elif size == 0:
+        size = end - off
+    if size < hlen:
+        return None
+    return atype, hlen, min(size, end - off)
+
+
+def _qt_iter_atoms_bytes(buf: bytes, start: int, end: int, limit: int):
+    """Yield (type, offset, header_len, size) for sibling atoms in ``buf``."""
+    off, n = start, 0
+    while off + 8 <= end and n < limit:
+        hdr = _qt_atom_header_from_bytes(buf, off, end)
+        if hdr is None:
+            return
+        atype, hlen, size = hdr
+        yield atype, off, hlen, size
+        off += size
+        n += 1
+
+
+def _qt_iter_atoms_file(f, start: int, end: int, limit: int):
+    """Yield (type, offset, header_len, size) for sibling atoms on disk,
+    reading only each 8/16-byte header and SEEKING past the payload."""
+    off, n = start, 0
+    while off + 8 <= end and n < limit:
+        f.seek(off)
+        hdr = f.read(16)
+        if len(hdr) < 8:
+            return
+        parsed = _qt_atom_header_from_bytes(hdr, 0, min(len(hdr), end - off))
+        if parsed is None:
+            return
+        atype, hlen, size = parsed
+        # Re-clamp against the real parent end (the header-only buffer above
+        # clamped against its own 16-byte window).
+        size = _qt_be32(hdr[:4])
+        if size == 1:
+            size = struct.unpack(">Q", hdr[8:16])[0]
+        elif size == 0:
+            size = end - off
+        if size < hlen:
+            return
+        size = min(size, end - off)
+        yield atype, off, hlen, size
+        off += size
+        n += 1
+
+
+def _qt_find_child_file(f, start: int, end: int, wanted: bytes) -> Optional[Tuple[int, int, int]]:
+    for atype, off, hlen, size in _qt_iter_atoms_file(f, start, end, _QT_MAX_CHILD_ATOMS):
+        if atype == wanted:
+            return off, hlen, size
+    return None
+
+
+def _qt_parse_keys(buf: bytes) -> List[str]:
+    """``keys`` atom → ordered key names (1-based indices in ``ilst``)."""
+    if len(buf) < 8:
+        return []
+    count = min(_qt_be32(buf[4:8]), _QT_MAX_KEYS)
+    names: List[str] = []
+    off = 8
+    while off + 8 <= len(buf) and len(names) < count:
+        size = _qt_be32(buf[off:off + 4])
+        if size < 8 or off + size > len(buf):
+            break
+        # buf[off+4:off+8] is the namespace (b'mdta' for reverse-DNS keys).
+        names.append(buf[off + 8:off + size].decode("utf-8", errors="replace"))
+        off += size
+    return names
+
+
+def _qt_parse_ilst(buf: bytes, names: List[str]) -> Dict[str, str]:
+    """``ilst`` atom → {key_name: utf-8 value} for text-typed entries only."""
+    out: Dict[str, str] = {}
+    for idx_bytes, off, hlen, size in _qt_iter_atoms_bytes(buf, 0, len(buf), _QT_MAX_KEYS):
+        # In a keys-style ilst the "type" field is the 1-based key index.
+        idx = _qt_be32(idx_bytes)
+        if idx < 1 or idx > len(names):
+            continue
+        for dtype, doff, dhlen, dsize in _qt_iter_atoms_bytes(buf, off + hlen, off + size, 8):
+            if dtype != b"data" or dsize < dhlen + 8:
+                continue
+            type_indicator = _qt_be32(buf[doff + dhlen:doff + dhlen + 4])
+            payload = buf[doff + dhlen + 8:doff + dsize]
+            if type_indicator == 1:  # UTF-8 text
+                out[names[idx - 1]] = payload.decode("utf-8", errors="replace").strip("\x00").strip()
+            break
+    return out
+
+
+def _qt_parse_meta_body(body: bytes) -> Optional[Dict[str, str]]:
+    """Parse a ``meta`` atom payload. Apple's QTFF ``moov/meta`` has NO
+    version/flags; the ISO-BMFF flavour is a FullBox with 4 leading bytes.
+    Try both layouts and accept the first that yields keys + values."""
+    for skip in (0, 4):
+        keys = ilst = None
+        for atype, off, hlen, size in _qt_iter_atoms_bytes(body, skip, len(body), 64):
+            if atype == b"keys":
+                keys = body[off + hlen:off + size]
+            elif atype == b"ilst":
+                ilst = body[off + hlen:off + size]
+        if keys is not None and ilst is not None:
+            names = _qt_parse_keys(keys)
+            if names:
+                values = _qt_parse_ilst(ilst, names)
+                if values:
+                    return values
+    return None
+
+
+def _parse_quicktime_keys(file_path: str) -> Optional[Dict[str, str]]:
+    """Return the ``com.apple.quicktime.*`` keys/values of a QuickTime/MP4
+    file, or None when the file carries none (or is not an atom-structured
+    file at all). Cheap: a handful of header reads plus the small meta atom."""
+    file_size = os.path.getsize(file_path)
+    if file_size < 16:
+        return None
+    with open(file_path, "rb") as f:
+        moov = None
+        for atype, off, hlen, size in _qt_iter_atoms_file(f, 0, file_size, _QT_MAX_TOP_ATOMS):
+            if atype == b"moov":
+                moov = (off, hlen, size)
+                break
+        if moov is None:
+            return None
+        moff, mhlen, msize = moov
+        meta = _qt_find_child_file(f, moff + mhlen, moff + msize, b"meta")
+        if meta is None:
+            # Some writers nest the keys-style meta under udta.
+            udta = _qt_find_child_file(f, moff + mhlen, moff + msize, b"udta")
+            if udta is not None:
+                meta = _qt_find_child_file(f, udta[0] + udta[1], udta[0] + udta[2], b"meta")
+        if meta is None:
+            return None
+        off, hlen, size = meta
+        f.seek(off + hlen)
+        body = f.read(min(size - hlen, _QT_META_READ_CAP))
+    return _qt_parse_meta_body(body)
+
+
+def _read_quicktime_keys_metadata(file_path: str, context: dict) -> Optional[Dict[str, str]]:
+    """Cached, exception-safe wrapper around _parse_quicktime_keys. Any
+    malformed/truncated file simply yields None (no evidence), never an
+    exception out of the scan."""
+    cache = context.setdefault("qt_keys_cache", {})
+    if file_path in cache:
+        return cache[file_path]
+    try:
+        result = _parse_quicktime_keys(file_path)
+    except (OSError, IOError, ValueError, struct.error):
+        result = None
+    cache[file_path] = result
+    return result
+
+
+def _apple_device_from_keys(meta: Optional[Dict[str, str]]) -> Optional[Tuple[str, str, str, str]]:
+    """Interpret parsed QuickTime keys as an Apple device recording.
+
+    Returns (label, make, model, software) — label is "iPhone" / "iPad" when
+    the model names a device family, else the generic "Apple" token — or None
+    when the keys do not describe an Apple device at all.
+
+    Apple-ness is established by ANY of: ``com.apple.quicktime.make`` ==
+    "Apple" (Camera app), ``com.apple.proapps.manufacturer`` starting with
+    "Apple" (third-party capture apps such as Blackmagic Camera, which omit
+    the make key), or a device-family word in the model string.
+    """
+    if not meta:
+        return None
+    make = (meta.get(_QT_KEY_MAKE) or "").strip()
+    manufacturer = (meta.get(_QT_KEY_PROAPPS_MANUFACTURER) or "").strip()
+    model = (meta.get(_QT_KEY_MODEL) or "").strip()
+    software = (meta.get(_QT_KEY_SOFTWARE) or "").strip()
+    m = _APPLE_FAMILY_RE.search(model)
+    family = _APPLE_FAMILY_LABELS[m.group(1).lower()] if m else None
+    apple_make = (make.lower() == "apple"
+                  or manufacturer.lower().startswith("apple"))
+    if not apple_make and family is None:
+        return None
+    return (family or "Apple", make or manufacturer, model, software)
+
+
+def _is_apple_device_file(file_path: str, context: dict) -> bool:
+    """Cheap, cached: does this .mov/.mp4 carry Apple-device QuickTime keys?
+    Used by other MOV detectors (Blackmagic) to stand down on phone clips —
+    e.g. the Blackmagic Camera iOS app stamps ``com.blackmagic-design.*`` keys
+    (and the ``blackmagic-design`` marker) into iPhone recordings, which must
+    route as iPhone footage, not as a Blackmagic camera."""
+    return _apple_device_from_keys(
+        _read_quicktime_keys_metadata(file_path, context)) is not None
+
+
+class AppleDetector(BaseDetector):
+    """Detects iPhone / iPad recordings via the QuickTime ``keys`` metadata
+    the iOS Camera app embeds (see the section comment above).
+
+    Ecosystem ``camera_type`` is "Apple". The label is the device FAMILY
+    ("iPhone" / "iPad") because that is what the folder convention and the
+    proxy routing (``iPhone_Proxy`` beside the source folder) want — the exact
+    model stays in the evidence source string. An Apple file whose model is
+    neither family (a Mac screen recording, an unknown device) gets the bare
+    "Apple" token, which GENERIC_ECOSYSTEM_LABELS routes to user review.
+    """
+
+    # Device family prefixes → label (ordered longest-first by convention).
+    MODEL_MAP = {
+        "iPhone": "iPhone",
+        "iPad": "iPad",
+    }
+
+    def collect_evidence(self, file_path: Path, context: dict) -> List[DetectionEvidence]:
+        ext = file_path.suffix.lower()
+        if ext not in (".mov", ".mp4"):
+            return []
+        device = _apple_device_from_keys(
+            _read_quicktime_keys_metadata(str(file_path), context))
+        if device is None:
+            return []  # no keys, or keys that are not an Apple device
+        label, make, model, software = device
+        source = f"QuickTime keys make={make or '?'} model={model or '?'}"
+        if software:
+            source += f" software={software}"
+        return [DetectionEvidence(
+            method="header_bytes",
+            source=source,
+            confidence="strong",
+            camera_type="Apple",
+            camera_label=label,
+        )]
+
+    def add_resolve_evidence(self, camera_str: str, cam_type: str, result: CameraDetectionResult) -> bool:
+        # Resolve's "Camera Type" for phone clips is empty or the raw model
+        # string; the family label from the file is already the label we
+        # route on, so never let a raw string replace it.
+        return False
+
+
+# ============================================================================
 # AUDIO RECORDER DETECTOR
 # ============================================================================
 
@@ -1986,6 +2331,7 @@ _blackmagic_detector = BlackmagicDetector()
 _canon_detector = CanonDetector()
 _sony_detector = SonyDetector()
 _arri_detector = ARRIDetector()
+_apple_detector = AppleDetector()
 _photo_detector = PhotoDetector()
 _audio_detector = AudioRecorderDetector()
 
@@ -1997,6 +2343,7 @@ DETECTORS: List[BaseDetector] = [
     _canon_detector,      # .crm definitive, path structure, _CANON marker
     _sony_detector,       # Path structure (M4ROOT, XDROOT)
     _arri_detector,       # .ari definitive, naming + ALE for .mxf/.mov
+    _apple_detector,      # iPhone/iPad QuickTime keys metadata in .mov/.mp4
     _photo_detector,      # Photo extensions in known structures
 ]
 
@@ -2009,6 +2356,7 @@ _DETECTOR_MAP: Dict[str, BaseDetector] = {
     "Canon_MP4": _canon_detector,
     "Sony": _sony_detector,
     "ARRI": _arri_detector,
+    "Apple": _apple_detector,
 }
 
 
