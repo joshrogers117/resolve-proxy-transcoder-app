@@ -52,6 +52,8 @@ from detectors import (
     RED_CLIP_PATTERN,
     CANON_CARD_PATTERN,
     PHOTO_EXTENSIONS,
+    in_camera_proxy_reason,
+    in_camera_proxy_source_stem,
 )
 
 # ============================================================================
@@ -136,6 +138,21 @@ _LAST_SCAN_WARNINGS: List[str] = []
 def get_scan_warnings() -> List[str]:
     """Return the subtree-drop warnings recorded by the most recent scan."""
     return list(_LAST_SCAN_WARNINGS)
+
+
+# In-camera proxies the most recent scan recognized and LEFT OUT of the clip
+# list (folder → {"count", "reason"}). Surfaced to the UI so skipping them is
+# visible, never silent — see detectors.in_camera_proxy_reason.
+_LAST_SCAN_IN_CAMERA_PROXIES: Dict[str, dict] = {}
+
+
+def get_scan_in_camera_proxies() -> List[dict]:
+    """Folders of in-camera proxies the most recent scan skipped, sorted by path:
+    ``[{"folder", "count", "reason"}]``."""
+    return [
+        {"folder": folder, "count": info["count"], "reason": info["reason"]}
+        for folder, info in sorted(_LAST_SCAN_IN_CAMERA_PROXIES.items())
+    ]
 
 
 # Characters allowed in a sanitized path-component label.
@@ -535,8 +552,9 @@ def scan_input_folder(input_path: str) -> List[CardInfo]:
     # can go un-proxied while the scan reports success. Record every failure so
     # it is SURFACED (as a preflight warning) instead of vanishing — but do NOT
     # abort the whole scan over one bad subtree.
-    global _LAST_SCAN_WARNINGS
+    global _LAST_SCAN_WARNINGS, _LAST_SCAN_IN_CAMERA_PROXIES
     _LAST_SCAN_WARNINGS = []
+    _LAST_SCAN_IN_CAMERA_PROXIES = {}
 
     def _on_walk_error(err: OSError):
         failed_path = getattr(err, "filename", None) or str(err)
@@ -564,10 +582,28 @@ def scan_input_folder(input_path: str) -> List[CardInfo]:
                 continue
 
             file_path = os.path.join(root, filename)
+
+            # Camera-written proxies (Canon *_CANON_Proxy.MP4, Sony M4ROOT/SUB,
+            # Proxy/ folders) carry the original's make/model, so the detectors
+            # would claim them as a second set of originals. Only originals
+            # are transcoded — record the skip so the UI can show it.
+            proxy_reason = in_camera_proxy_reason(file_path)
+            if proxy_reason:
+                info = _LAST_SCAN_IN_CAMERA_PROXIES.setdefault(
+                    root, {"count": 0, "reason": proxy_reason})
+                info["count"] += 1
+                continue
+
             result = _classify_media_file(file_path, detection_context)
 
             if result is not None and result.media_kind == "video":
                 classified_files.append((file_path, result))
+
+    if _LAST_SCAN_IN_CAMERA_PROXIES:
+        n_proxies = sum(i["count"] for i in _LAST_SCAN_IN_CAMERA_PROXIES.values())
+        log.info(f"Skipped {n_proxies} in-camera proxy file(s) in "
+                 f"{len(_LAST_SCAN_IN_CAMERA_PROXIES)} folder(s) — only camera "
+                 f"originals are transcoded")
 
     if not classified_files:
         log.info(f"No recognized camera media found in {input_path}")
@@ -1170,6 +1206,7 @@ SIDECAR_EXTENSIONS = frozenset({
     '.txt', '.csv', '.json', '.xml', '.xmp', '.pdf', '.md', '.log',
     '.mhl', '.ale', '.edl', '.html', '.htm', '.rtf', '.ini', '.plist',
     '.cfg', '.lut', '.cube', '.srt', '.thm', '.bin', '.cif', '.mif',
+    '.cpf',  # Canon clip property file — sits beside every Canon clip/proxy
     '.ds_store',
 })
 
@@ -2324,6 +2361,12 @@ def _find_unclassified_media_folders(
                     reason = "unclassified-media: dng-sequence"
                     break
                 continue  # DCIM .dng is a real photo — not flagged.
+            if in_camera_proxy_reason(os.path.join(root, f)):
+                # A camera-written proxy is recognized media, not unclassified:
+                # it travels with its card (see _in_camera_proxy_companions) or
+                # stays put. Purity checks still treat it as VIDEO, so audio /
+                # photo walk-ups can never engulf it.
+                continue
             cls = _file_purity_class(f, allowed)
             if cls is not None:  # _PURITY_VIDEO or _PURITY_UNKNOWN
                 reason = "unclassified-media"
@@ -2335,6 +2378,69 @@ def _find_unclassified_media_folders(
                 flagged[str(root_path)] = reason
 
     return sorted(flagged.items())
+
+
+def _proxy_folder_source_stems(folder: Path, cache: Dict[str, Optional[frozenset]]
+                               ) -> Optional[frozenset]:
+    """If ``folder`` holds ONLY in-camera proxies (+ sidecar/metadata), the
+    casefolded stems of the originals they mirror; else None. Stops at the first
+    disqualifying file (a real card folder fails within a listing or two) and is
+    memoized per plan, so each sibling folder is walked at most once."""
+    key = str(folder)
+    if key in cache:
+        return cache[key]
+    stems = set()
+    verdict: Optional[frozenset] = None
+    pure = True
+    for dirpath, _dirs, files in os.walk(folder):
+        for f in files:
+            fp = os.path.join(dirpath, f)
+            if (os.path.splitext(f)[1].lower() in VIDEO_EXTENSIONS
+                    and in_camera_proxy_reason(fp)):
+                stems.add(in_camera_proxy_source_stem(fp).casefold())
+            elif _file_purity_class(f, frozenset()) is not None:
+                pure = False  # an original, audio, or unknown media
+                break
+        if not pure:
+            break
+    if pure and stems:
+        verdict = frozenset(stems)
+    cache[key] = verdict
+    return verdict
+
+
+def _in_camera_proxy_companions(card: CardInfo, card_path: Path, within: Path,
+                                cache: Dict[str, Optional[frozenset]]
+                                ) -> List[Path]:
+    """Sibling folders of ``card_path`` that hold ONLY this card's in-camera
+    proxies — e.g. a DIT's ``CanonF_0001_InCamProxy`` beside ``CanonF_0001`` —
+    so they move with the card instead of being stranded in the old layout.
+
+    Fail-safe: a sibling qualifies only when EVERY video file in its subtree is
+    an in-camera proxy of one of THIS card's clips, it holds nothing else but
+    sidecar/metadata, and it lies inside the scanned folder. Anything else
+    (another card's proxies, a stray original, audio) stays where it is.
+    """
+    clip_stems = {Path(c.path).stem.casefold() for c in card.clips}
+    out: List[Path] = []
+    try:
+        siblings = sorted(card_path.parent.iterdir())
+    except OSError:
+        return out
+    for sib in siblings:
+        name = sib.name
+        if (name.startswith('.') or name.endswith('_Proxy')
+                or name.endswith('_Reports') or sib == card_path):
+            continue
+        try:
+            if not sib.is_dir() or not sib.resolve().is_relative_to(within):
+                continue
+        except OSError:
+            continue
+        stems = _proxy_folder_source_stems(sib, cache)
+        if stems and stems <= clip_stems:
+            out.append(sib)
+    return out
 
 
 def build_reorganize_plan(
@@ -2393,6 +2499,13 @@ def build_reorganize_plan(
     # automatically risks merging/confusing two distinct media sets. Per the
     # fail-safe principle we BLOCK these and surface them for user
     # disambiguation rather than guess-and-move.
+    # Companion moves (a card's _Reports / in-camera proxy folders) → the index
+    # of the card's own move, so a companion is never moved away from a card
+    # whose move ends up blocked by the duplicate-destination net below.
+    companion_of: Dict[int, int] = {}
+    proxy_companion_sources: List[str] = []
+    proxy_folder_cache: Dict[str, Optional[frozenset]] = {}
+
     _identity_groups: Dict[Tuple[str, str], int] = defaultdict(int)
     for _c in cards:
         if not getattr(_c, "needs_review", False):
@@ -2543,6 +2656,7 @@ def build_reorganize_plan(
 
         file_count = _count_files_in_tree(str(card_path), count_cache)
 
+        card_move_idx = len(plan.moves)
         plan.moves.append(ReorgMove(
             source=str(card_path),
             destination=str(dest),
@@ -2561,6 +2675,7 @@ def build_reorganize_plan(
         if reports_folder.is_dir():
             # Rename report folder to match the cleaned card name
             report_dest = camera_dir / f"{folder_name}_Reports"
+            companion_of[len(plan.moves)] = card_move_idx
             plan.moves.append(ReorgMove(
                 source=str(reports_folder),
                 destination=str(report_dest),
@@ -2569,6 +2684,29 @@ def build_reorganize_plan(
                 reel=reel,
                 date=date,
                 file_count=_count_files_in_tree(str(reports_folder), count_cache),
+            ))
+
+        # In-camera proxies offloaded beside the card (e.g. the proxy SD card
+        # of a C400 in `CanonF_0001_InCamProxy`) ride along into the same
+        # camera folder. The DIT's suffix is kept on the cleaned card name;
+        # a generic name ("Proxy") becomes `{card}_InCamProxy`. Never
+        # `{card}_Proxy` — that is the app's own render-output convention.
+        for pf in _in_camera_proxy_companions(card, card_path, input_dir,
+                                              proxy_folder_cache):
+            if pf.name.startswith(card_path.name):
+                pf_name = folder_name + pf.name[len(card_path.name):]
+            else:
+                pf_name = f"{folder_name}_InCamProxy"
+            companion_of[len(plan.moves)] = card_move_idx
+            proxy_companion_sources.append(str(pf))
+            plan.moves.append(ReorgMove(
+                source=str(pf),
+                destination=str(camera_dir / pf_name),
+                media_type="video",
+                camera_model=camera_model,
+                reel=reel,
+                date=date,
+                file_count=_count_files_in_tree(str(pf), count_cache),
             ))
 
     # --- Unclassified-media safety net (finding #15) ---
@@ -2607,7 +2745,8 @@ def build_reorganize_plan(
             f"({reason}). Review manually."
         )
 
-    walkup_exclude = video_card_paths + [uf for uf, _r in unclassified]
+    walkup_exclude = (video_card_paths + proxy_companion_sources
+                      + [uf for uf, _r in unclassified])
 
     # --- Audio folders (exclude video card + unclassified media paths) ---
     # blocked_out collects audio folders whose subtree is not pure audio
@@ -2832,6 +2971,12 @@ def build_reorganize_plan(
                 )
         else:
             seen_dests[key] = i
+
+    # A companion (report / in-camera proxy folder) whose card move is blocked
+    # stays with the card: block it too rather than move it away on its own.
+    for comp_idx, card_idx in companion_of.items():
+        if card_idx in blocked_indices:
+            blocked_indices.add(comp_idx)
 
     # Record blocked moves and exclude them from the executable plan so
     # execute_reorganize can never move a collided/needs-review card.

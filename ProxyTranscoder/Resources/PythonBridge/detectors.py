@@ -2417,6 +2417,70 @@ _DETECTOR_MAP: Dict[str, BaseDetector] = {
 }
 
 
+# ============================================================================
+# IN-CAMERA PROXIES
+# ============================================================================
+# Bodies that record a low-res proxy alongside the original write it as an
+# ordinary .MP4/.MOV carrying the SAME make/model metadata as the original, so
+# every detector above happily claims it as camera media. The app transcodes
+# camera ORIGINALS only, so these are recognized here and kept out of the clip
+# list (scan) — they are not "unclassified" either (reorg).
+#
+#   Canon C400 / C80 / C50 (verified on real cards): `<clip>_CANON_Proxy.MP4`
+#     (+ .XML / .CPF). The original's NewsML sidecar lists it as
+#     rendition="rnd:lowRes". DITs offload the proxy SD card into a sibling
+#     folder such as `CanonF_0001_InCamProxy`, often flattened.
+#   Sony XAVC (FX3/FX6/FX9/FX30, A7S III…): `M4ROOT/SUB/C0001S03.MP4`;
+#     XDCAM: `XDROOT/Sub/`. These have no `/M4ROOT/CLIP/` marker but sit under
+#     the card's MEDIAPRO.XML, so SonyDetector's fallback would claim them.
+#   Blackmagic bodies / DIT offloads: a folder named `Proxy`, `Proxies`, or
+#     `…InCamProxy` / `… Proxy` holding the proxies beside the originals.
+#
+# `*_Proxy` folders are the app's OWN output and are pruned by every walk
+# before files are ever looked at, so they never reach this predicate.
+
+_PROXY_STEM_RE = re.compile(r'_proxy$', re.IGNORECASE)
+_SONY_PROXY_DIR_MARKERS = ('/m4root/sub/', '/xdroot/sub/')
+_SONY_PROXY_STEM_RE = re.compile(r'^(.+?)S\d{2}$', re.IGNORECASE)
+# A folder whose name ENDS in a proxy word: "Proxy", "Proxies",
+# "CanonF_0001_InCamProxy", "A001 Proxy", "B-cam_in-camera-proxies".
+# Requires a word boundary (or the in-cam prefix) so "NoProxy"-style names
+# and words merely containing "proxy" don't qualify.
+_PROXY_DIR_RE = re.compile(
+    r'(?:^|[\W_])(?:in[\W_]?cam(?:era)?[\W_]?)?prox(?:y|ies)$'
+    r'|incam(?:era)?prox(?:y|ies)$',
+    re.IGNORECASE,
+)
+
+
+def in_camera_proxy_reason(file_path) -> Optional[str]:
+    """Why ``file_path`` is a camera-written proxy rather than an original, or
+    None when it is not one. Pure path inspection — no disk access."""
+    p = Path(file_path)
+    if _PROXY_STEM_RE.search(p.stem):
+        return "camera proxy filename (*_Proxy)"
+    posix = p.as_posix().casefold()
+    for marker in _SONY_PROXY_DIR_MARKERS:
+        if marker in posix:
+            return f"Sony proxy folder ({marker.strip('/').upper()})"
+    if _PROXY_DIR_RE.search(p.parent.name):
+        return f"proxy folder ({p.parent.name})"
+    return None
+
+
+def in_camera_proxy_source_stem(file_path) -> str:
+    """Best-effort stem of the ORIGINAL clip an in-camera proxy mirrors:
+    `X_CANON_Proxy` → `X_CANON`, Sony `C0001S03` → `C0001`; a proxy in a
+    `Proxy/` folder keeps the original's stem as-is."""
+    p = Path(file_path)
+    stem = _PROXY_STEM_RE.sub('', p.stem)
+    if any(m in p.as_posix().casefold() for m in _SONY_PROXY_DIR_MARKERS):
+        m = _SONY_PROXY_STEM_RE.match(stem)
+        if m:
+            stem = m.group(1)
+    return stem
+
+
 def _best_labeled(evidence_list: List[DetectionEvidence]) -> Optional[str]:
     """Return the camera_label from the HIGHEST-confidence labeled evidence item,
     breaking ties by first-seen (stable) order (finding #50).

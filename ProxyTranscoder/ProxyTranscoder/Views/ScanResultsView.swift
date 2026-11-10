@@ -20,6 +20,15 @@ struct ScanResultsView: View {
         appState.cards.reduce(0) { $0 + $1.clipCount }
     }
 
+    /// Tooltip listing which folders' camera-written proxies were left out.
+    private var inCameraProxyHelp: String {
+        let lines = appState.skippedInCameraProxies.map {
+            "\(URL(fileURLWithPath: $0.folder).lastPathComponent): \($0.count)"
+        }
+        return (["Only camera originals are transcoded. Skipped proxies:"] + lines)
+            .joined(separator: "\n")
+    }
+
     private var selectedCard: CardInfo? {
         guard let id = selectedCardId else { return nil }
         return appState.cards.first { $0.id == id }
@@ -134,6 +143,12 @@ struct ScanResultsView: View {
                 Text("\(totalClips) clips total")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                if appState.skippedInCameraProxyCount > 0 {
+                    Text("\(appState.skippedInCameraProxyCount) in-camera proxies skipped")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .help(inCameraProxyHelp)
+                }
             }
             Spacer()
             if appState.needsReviewCardCount > 0 {

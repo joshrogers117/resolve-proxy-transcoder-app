@@ -99,6 +99,15 @@ classify_media_file(path, context)
 
 **Confidence levels:** `definitive` > `strong` > `inferred` > `unresolved`. Conflicts (multiple camera types at same confidence) produce `conflicting` with candidates list.
 
+### In-Camera Proxies (never transcoded)
+
+Bodies that record a proxy alongside the original stamp it with the same make/model, so every detector would claim it as a second set of originals. `in_camera_proxy_reason(path)` in `detectors.py` (pure path check) recognizes them:
+- **Canon** C400/C80/C50: `<clip>_CANON_Proxy.MP4` (+ .XML/.CPF) — verified on real cards; the original's NewsML XML lists it as `rendition="rnd:lowRes"`. DITs offload the proxy SD card into a flattened sibling such as `CanonF_0001_InCamProxy`.
+- **Sony** XAVC `M4ROOT/SUB/C0001S03.MP4`, XDCAM `XDROOT/Sub/` (no `/M4ROOT/CLIP/` marker, but MEDIAPRO.XML would otherwise claim them).
+- A file directly in a folder whose name ENDS in a proxy word (`Proxy`, `Proxies`, `…InCamProxy`, `A001 Proxy`) — Blackmagic's `Proxy/` layout and DIT offload folders.
+
+`scan_input_folder` skips them before classification and records the skip (`get_scan_in_camera_proxies()` → bridge `scan` result `in_camera_proxies` → "N in-camera proxies skipped" in the scan sidebar), so leaving them out is never silent. `in_camera_proxy_source_stem()` maps a proxy back to its original's stem (used by the reorg companion check).
+
 ### Needs-Review Confidence Gate
 
 The engine no longer blindly trusts `detection.camera_label`. `_evaluate_card_review(card)` (called during scan after grouping) flags a card `needs_review` — **and the planner EXCLUDES needs-review cards from auto-moves** — when ANY of:
@@ -155,6 +164,8 @@ Proxy folders are derived through **one shared helper** — `derive_proxy_dir` /
 **Photo folder detection** — `_find_photo_folders()` finds folders containing photo files (`.cr2`, `.arw`, `.heic`, `.jpg`, etc.) in known structures (DCIM) or standalone. Photos are reorganized under `Photos/` but never proxied. The photo `card_root` is scoped to the DCIM/photo subtree (not an over-broad parent), and a `.dng` only counts as a photo when it sits under a `/DCIM/` ancestor (otherwise it's treated as foreign media, not a photo).
 
 **Report folder detection** — only moves card-level `_Reports` siblings (e.g., `CanonA_0003_Reports`), not DIT wrapper-level reports (e.g., `B001_jobname_date_Reports`). The wrapper reports belong to the offload job, not the camera card.
+
+**In-camera proxy folders travel with their card** — `_in_camera_proxy_companions()` adds a move for any SIBLING folder of the card that holds ONLY in-camera proxies of THIS card's clips (+ sidecars), e.g. `CanonF_0001_InCamProxy` → `{date}/Videos/C400/CanonF_0001_InCamProxy`. A DIT suffix is kept on the cleaned card name; a generic name (`Proxy`) becomes `{card}_InCamProxy` — never `{card}_Proxy`, which is the app's render-output convention. A proxy folder that matches no card (or holds anything else) is left in place. In-camera proxies are never "unclassified media", but purity checks still count them as VIDEO so audio/photo walk-ups can't engulf them. Companion moves (`_Reports` and proxy folders) are blocked together with their card when the card's move hits the duplicate-destination net.
 
 **Audio/photo subtree-purity safety** — the recorder model is derived ONLY from the card's own name + immediate-child names (+ on-card marker files like MHL/CSV sound reports), NEVER from ancestors / job / volume. Audio and photo walk-ups never adopt a subtree that contains video or unclassified media — `_check_subtree_purity()` descends into `*_Proxy` and hidden dirs so an impure subtree can't sneak past. Impure ancestors/roots are surfaced as `plan.blocked` rather than engulfed.
 
@@ -229,10 +240,10 @@ echo '{"id":1,"method":"scan","params":{"path":"/path/to/cards"}}' | python3 Pro
 A synthetic-fixture test harness lives in `tests/` (stdlib `unittest`). Tests build temp dirs with tiny stub media via `fixtures.py` — they **never touch real footage**. Run:
 
 ```bash
-python3 -m unittest discover -s tests   # currently 208 tests
+python3 -m unittest discover -s tests   # currently 220 tests
 ```
 
-Suites: `test_detection`, `test_misidentification`, `test_assignments`, `test_dates`, `test_proxy_scan`, `test_reorg_safety`, `test_safety`, `test_longtail`, `test_iphone`, `test_canon_cinema`. The audit findings, implementation plan, and coverage map live in `docs/audit/` (`AUDIT-FINDINGS.md`, `IMPLEMENTATION-PLAN.md`).
+Suites: `test_detection`, `test_misidentification`, `test_assignments`, `test_dates`, `test_proxy_scan`, `test_reorg_safety`, `test_safety`, `test_longtail`, `test_iphone`, `test_canon_cinema`, `test_in_camera_proxies`. The audit findings, implementation plan, and coverage map live in `docs/audit/` (`AUDIT-FINDINGS.md`, `IMPLEMENTATION-PLAN.md`).
 
 ## Distribution (Phase 3 — not yet implemented)
 

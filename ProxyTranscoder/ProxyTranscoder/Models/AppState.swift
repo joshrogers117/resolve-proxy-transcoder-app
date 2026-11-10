@@ -137,8 +137,23 @@ struct CardInfo: Codable, Identifiable {
     }
 }
 
+/// A folder of camera-written proxies (e.g. Canon `*_CANON_Proxy.MP4`) the
+/// scan recognized and left out — only camera originals are transcoded.
+struct InCameraProxyFolder: Codable, Hashable {
+    let folder: String
+    let count: Int
+    let reason: String
+}
+
 struct ScanResult: Codable {
     let cards: [CardInfo]
+    /// Optional so an older bridge that doesn't send it still decodes.
+    let inCameraProxies: [InCameraProxyFolder]?
+
+    enum CodingKeys: String, CodingKey {
+        case cards
+        case inCameraProxies = "in_camera_proxies"
+    }
 }
 
 // MARK: - Preflight Models
@@ -385,6 +400,12 @@ final class AppState {
 
     // Scan
     var cards: [CardInfo] = []
+    /// In-camera proxy folders the last scan skipped (shown, never silent).
+    var skippedInCameraProxies: [InCameraProxyFolder] = []
+
+    var skippedInCameraProxyCount: Int {
+        skippedInCameraProxies.reduce(0) { $0 + $1.count }
+    }
 
     // Preflight
     var preflightResult: PreflightResult?
@@ -476,9 +497,15 @@ final class AppState {
 
         do {
             let result: ScanResult = try await bridge.send(method: "scan", params: ["path": folder.path])
+            skippedInCameraProxies = result.inCameraProxies ?? []
 
             if result.cards.isEmpty {
-                errorMessage = "No camera cards found in the selected folder."
+                if skippedInCameraProxyCount > 0 {
+                    errorMessage = "Only in-camera proxies were found in the selected folder "
+                        + "(\(skippedInCameraProxyCount) files). Pick the folder with the camera originals."
+                } else {
+                    errorMessage = "No camera cards found in the selected folder."
+                }
                 step = .error
             } else {
                 cards = result.cards

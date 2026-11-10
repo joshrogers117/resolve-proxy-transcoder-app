@@ -261,7 +261,12 @@ def handle_scan(params):
 
     cards = scan_input_folder(path)
     _state["cards_raw"] = cards
-    return {"cards": [serialize_card(c) for c in cards]}
+    return {
+        "cards": [serialize_card(c) for c in cards],
+        # Camera-written proxies the scan recognized and left out (only
+        # originals are transcoded) — shown so the skip is never silent.
+        "in_camera_proxies": proxy_mod.get_scan_in_camera_proxies(),
+    }
 
 
 def handle_check_resolve(params):

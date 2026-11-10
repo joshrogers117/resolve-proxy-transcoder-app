@@ -534,9 +534,47 @@ def make_canon_cinema_card(root, model="C400", letter="D", reel=1,
     return card
 
 
+def make_canon_in_camera_proxies(card, model="C400", dest=None,
+                                 only_stems=None):
+    """In-camera proxies for every clip on a Canon cinema ``card``, as the
+    body writes them to its proxy SD card: ``<clip>_Proxy.MP4`` (+ .XML/.CPF),
+    carrying the same 'Canon EOS <model>' header as the original.
+
+    ``dest`` defaults to a FLATTENED sibling ``{card}_InCamProxy`` — the real
+    DIT offload layout on the MAX job (2026-11-10). ``only_stems`` limits
+    which clips get a proxy. Returns the folder holding the proxies."""
+    dest = dest or card.rstrip(os.sep) + "_InCamProxy"
+    _mkdir(dest)
+    for root, _dirs, files in os.walk(card):
+        for f in sorted(files):
+            stem, ext = os.path.splitext(f)
+            if ext.upper() not in (".MP4", ".CRM", ".MXF"):
+                continue
+            if only_stems is not None and stem not in only_stems:
+                continue
+            base = os.path.join(dest, stem + "_Proxy")
+            _write_bytes(base + ".MP4", canon_xfvc_mp4_header(model))
+            _write_text(base + ".XML", _canon_newsml_xml())
+            _write_bytes(base + ".CPF", b"\x00" * 64)
+    return dest
+
+
 # ---------------------------------------------------------------------------
 # Sony
 # ---------------------------------------------------------------------------
+
+
+def add_sony_sub_proxies(card):
+    """Sony XAVC in-camera proxies: ``M4ROOT/SUB/<clip>S03.MP4`` for every
+    ``M4ROOT/CLIP`` original. Returns the SUB folder."""
+    clip_dir = os.path.join(card, "M4ROOT", "CLIP")
+    sub = _mkdir(os.path.join(card, "M4ROOT", "SUB"))
+    for f in sorted(os.listdir(clip_dir)):
+        stem, ext = os.path.splitext(f)
+        if ext.upper() == ".MP4":
+            _write_bytes(os.path.join(sub, f"{stem}S03.MP4"),
+                         b"\x00\x00\x00\x18ftypmp42" + _FILLER)
+    return sub
 
 def make_sony_m4root_card(root, reel="C001", model="ILME-FX3",
                           folder_name=None, with_mediapro=True):
