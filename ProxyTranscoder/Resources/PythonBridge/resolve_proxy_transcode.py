@@ -1120,6 +1120,11 @@ _DATE_DASHED = re.compile(r'(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)')       # 2025-
 #   A001C001_260203N5_CANON.CRM        → 260203
 #   B_0001C001X260203_143122CO_CANON   → 260203
 #   C001C001_260203PU.MP4              → 260203
+# Current Canon bodies (C400 / C80 / C50) put a one-letter format code before
+# the date: X = Cinema RAW Light, A = XF-AVC MXF, H = XFVC MP4. Only X is
+# matched, deliberately: on a real C400 B-cam (clock reset to 2024-01-02,
+# A_/B_…A240102 names) widening to A/H let the bad camera clock override the
+# DIT's dated folder. Those formats date from the ancestor folder, then mtime.
 _CLIP_DATE_PATTERN = re.compile(
     r'[A-Z]_?\d{3,4}C\d{3,4}[_X](\d{6})', re.IGNORECASE
 )

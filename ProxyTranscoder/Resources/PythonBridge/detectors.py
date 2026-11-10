@@ -115,7 +115,7 @@ class BaseDetector(ABC):
         name_norm = re.sub(r'[\s \-]+', ' ', name_upper)
         for keyword, label in _sorted_model_map(model_map):
             ku = keyword.upper()
-            if ku in name_upper or ku in name_norm:
+            if _model_key_in(ku, name_upper) or _model_key_in(ku, name_norm):
                 ev = DetectionEvidence(
                     method="resolve_metadata",
                     source=f"Camera Type={camera_str}",
@@ -250,6 +250,23 @@ def _sorted_model_map(model_map: dict):
     never lets a shorter keyword shadow a longer one (e.g. 'ILME-FX3' must not
     win over 'ILME-FX30') — finding #9."""
     return sorted(model_map.items(), key=lambda kv: -len(kv[0]))
+
+
+def _model_key_in(key: str, text: str) -> bool:
+    """True if model-map ``key`` occurs in ``text`` as a whole model number.
+
+    Longest-first ordering stops a shorter KEY shadowing a longer key, but not
+    a key matching inside a longer model that isn't in the map at all:
+    'EOS C70' is a substring of 'EOS C700', 'EOS C50' of 'EOS C500', 'EOS R5'
+    of 'EOS R50'. When the key ends in a digit, a digit straight after it means
+    a different model, so that occurrence doesn't count. A trailing LETTER is
+    still the same body family (Sony 'ILME-FX6V', Canon 'C200B'), so it does.
+    """
+    if not key:
+        return False
+    if not key[-1].isdigit():
+        return key in text
+    return re.search(re.escape(key) + r'(?!\d)', text) is not None
 
 
 # Shape a well-formed (but unmapped) camera model token must have to be trusted
@@ -711,7 +728,9 @@ class CanonDetector(BaseDetector):
         "EOS C300 Mark II": "C300Mk2",
         "EOS C400": "C400",
         "EOS C200": "C200",
+        "EOS C80": "C80",
         "EOS C70": "C70",
+        "EOS C50": "C50",
         "EOS R5 Mark II": "R5Mk2",
         "EOS R5m2": "R5Mk2",
         "EOS R5 C": "R5C",
@@ -762,12 +781,12 @@ class CanonDetector(BaseDetector):
                     confidence=confidence,
                     camera_type="Canon_MXF",
                 ))
-                # Try XML sidecar for model (Canon writes one per clip)
-                model = self._detect_model_from_xml(str(file_path), context)
+                # Model: XML sidecar → INDEX.MIF → MXF header (first hit wins).
+                model, model_source = self._detect_mxf_model(str(file_path), context)
                 if model:
                     evidence.append(DetectionEvidence(
-                        method="sidecar",
-                        source=f"XML sidecar: {model}",
+                        method="header_bytes" if model_source == "MXF header" else "sidecar",
+                        source=f"{model_source}: {model}",
                         confidence="definitive",
                         camera_type="Canon_MXF",
                         camera_label=model,
@@ -825,7 +844,10 @@ class CanonDetector(BaseDetector):
         # --- MP4 in XF-AVC reel structure: /XFVC/REEL_xxxx/ ---
         # Hybrid EOS bodies (R5 Mark II, R1) record video into XFVC/ reels
         # with a per-clip .CPF sidecar, keeping DCIM/ for stills only — so a
-        # mixed stills+video card never has its video under DCIM. A flattened
+        # mixed stills+video card never has its video under DCIM. Current
+        # cinema bodies (C400, C80, C50) use the same XFVC/REEL_xxxx layout
+        # for XF-AVC S / XF-HEVC S .MP4 (XF-AVC .MXF stays in CONTENTS/CLIPS,
+        # Cinema RAW Light in CRM/REEL_xxxx). A flattened
         # offload (XFVC wrapper stripped) still carries the _CANON clip name
         # and the CPF sidecar, which together are strong Canon evidence.
         if ext == '.mp4':
@@ -857,8 +879,14 @@ class CanonDetector(BaseDetector):
 
         return evidence
 
+    # How much of a .CRM to read for the model string. Real C400 Cinema RAW
+    # Light clips carry 'Canon EOS C400' in the CMT1 (TIFF) box at byte ~412,
+    # right after a variable-length CNCV firmware-version box, so a 512-byte
+    # read had almost no headroom. 64 KB covers the whole moov/uuid preamble.
+    _CRM_HEADER_READ_BYTES = 65536
+
     def _detect_model_from_crm(self, crm_path: str) -> Optional[str]:
-        """Read Canon model from CRM file header (first 512 bytes).
+        """Read Canon model from the CRM file header (CMT1 box, first 64 KB).
 
         The captured 'Canon EOS ...' string is bounded and stops at the first
         NUL/control byte so we never grab hundreds of trailing serial/firmware
@@ -869,7 +897,7 @@ class CanonDetector(BaseDetector):
         """
         try:
             with open(crm_path, 'rb') as f:
-                data = f.read(512)
+                data = f.read(self._CRM_HEADER_READ_BYTES)
             # Non-greedy, length-bounded, and stop at the first non-printable
             # byte (NUL/control) — printable ASCII excluding space is [\x21-\x7e]
             # for the trailing run, but allow internal spaces explicitly via a
@@ -913,7 +941,7 @@ class CanonDetector(BaseDetector):
         hay_norm = re.sub(r'[\s \-]+', ' ', f"EOS {bare}".upper())
         for keyword, label in _sorted_model_map(self.MODEL_MAP):
             ku = keyword.upper()
-            if ku in hay or ku in hay_norm:
+            if _model_key_in(ku, hay) or _model_key_in(ku, hay_norm):
                 return label
         # 3. cleanly-shaped unmapped token — cut at first space (model tokens
         # have no internal spaces except the mapped 'Mark' variants, already
@@ -925,13 +953,38 @@ class CanonDetector(BaseDetector):
         # 4. garbage → generic ecosystem (gate will review)
         return None
 
-    def _detect_model_from_xml(self, mxf_path: str, context: dict) -> Optional[str]:
-        """Read Canon model from XML sidecar alongside MXF file."""
+    def _detect_mxf_model(self, mxf_path: str, context: dict) -> Tuple[Optional[str], str]:
+        """Model for a Canon .MXF plus where it came from, for the evidence
+        trail: per-clip XML sidecar <ModelName>, then the card's INDEX.MIF,
+        then the MXF header itself.
+
+        Each source is tried independently. The MIF lookup caches per folder,
+        and that cache used to short-circuit the header fallback: with no
+        INDEX.MIF, clip 1 got its model from the header but clips 2+ hit the
+        cached miss and came back generic, so the card's clips disagreed and it
+        was gated for review. Real C400 XF-AVC sidecars are NewsML with no
+        ModelName, so a card missing INDEX.MIF depends on the header for every
+        clip.
+        """
+        model = self._detect_model_from_xml(mxf_path)
+        if model:
+            return model, "XML sidecar"
+        model = self._detect_model_from_mif(mxf_path, context)
+        if model:
+            return model, "INDEX.MIF"
+        model = self._detect_model_from_mxf_header(mxf_path, context)
+        if model:
+            return model, "MXF header"
+        return None, ""
+
+    def _detect_model_from_xml(self, mxf_path: str) -> Optional[str]:
+        """Read Canon model from a <ModelName> in the XML sidecar alongside
+        the MXF file. None when there's no sidecar or it names no model."""
         xml_path = Path(mxf_path).with_suffix('.XML')
         if not xml_path.exists():
             xml_path = Path(mxf_path).with_suffix('.xml')
         if not xml_path.exists():
-            return self._detect_model_from_mif(mxf_path, context)
+            return None
 
         try:
             import xml.etree.ElementTree as ET
@@ -957,7 +1010,7 @@ class CanonDetector(BaseDetector):
         except Exception:
             pass
 
-        return self._detect_model_from_mif(mxf_path, context)
+        return None
 
     def _detect_model_from_mxf_header(self, mxf_path: str, context: dict) -> Optional[str]:
         """Read Canon model from MXF file header metadata.
@@ -1003,7 +1056,7 @@ class CanonDetector(BaseDetector):
             # longest-first "EOS R5 C" key matches before "EOS R5".
             norm = re.sub(r'[\s \-]+', ' ', text)
             for model_name, label in models_sorted:
-                if model_name in text or model_name in norm:
+                if _model_key_in(model_name, text) or _model_key_in(model_name, norm):
                     mxf_cache[folder_key] = label
                     log.info(f"MXF header detection: '{model_name}' → '{label}' from {mxf_path}")
                     return label
@@ -1070,7 +1123,11 @@ class CanonDetector(BaseDetector):
         return result
 
     def _detect_model_from_mif(self, mxf_path: str, context: dict) -> Optional[str]:
-        """Read Canon model from INDEX.MIF binary in CLIPS folder."""
+        """Read Canon model from INDEX.MIF binary in CLIPS folder.
+
+        Cached per folder, misses included: a miss only means "no model from
+        the MIF" — the caller (_detect_mxf_model) still tries the MXF header
+        for every clip."""
         clips_dir = Path(mxf_path).parent
         cache_key = str(clips_dir)
         mif_cache = context.get('mif_cache', {})
@@ -1081,7 +1138,7 @@ class CanonDetector(BaseDetector):
         if not mif_path.exists():
             mif_cache[cache_key] = None
             context['mif_cache'] = mif_cache
-            return self._detect_model_from_mxf_header(mxf_path, context)
+            return None
 
         try:
             with open(mif_path, 'rb') as f:
@@ -1113,7 +1170,7 @@ class CanonDetector(BaseDetector):
 
         mif_cache[cache_key] = None
         context['mif_cache'] = mif_cache
-        return self._detect_model_from_mxf_header(mxf_path, context)
+        return None
 
     _CANON_GENERIC_LABELS = ("Canon_MXF", "Canon_CRM", "Canon_MP4", "Canon")
 

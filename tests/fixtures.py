@@ -422,6 +422,119 @@ def make_canon_xfvc_card(root, folder_name=None, with_photos=False,
 
 
 # ---------------------------------------------------------------------------
+# Canon current cinema bodies (C400 / C80 / C50) — real-card layouts
+# ---------------------------------------------------------------------------
+#
+# Mirrors cards recorded in-camera (checked against real C400 + C50 offloads,
+# 2025-10 .. 2026-11). One card root holds every format the body can write:
+#
+#   CanonD_0001/
+#     CONTENTS/CLIPS001/   XF-AVC .MXF + .XML (NewsML, no ModelName) + .CPF
+#                          + INDEX.MIF ("EOS C400" padded with spaces)
+#     CRM/REEL_0001/       Cinema RAW Light .CRM
+#     CRM/CANONMSC/M10001.CTG
+#     XFVC/REEL_0001/      XF-AVC S / XF-HEVC S .MP4 + .XML + .CPF
+#     XFVC/CANONMSC/M10001.CTG
+#     DCIM/CANONMSC/  MISC/
+#
+# Clip names: {L}_{reel4}C{clip3}{fmt}{YYMMDD}_{HHMMSS}{2}_CANON, where fmt is
+# A (XF-AVC MXF), X (Cinema RAW Light), H (XF-AVC S / XF-HEVC S MP4).
+
+_CANON_UUID = (b"\x85\xc0\xb6\x87\x82\x0f\x11\xe0"
+               b"\x81\x11\xf4\xce\x46\x2b\x6a\x48")
+
+
+def canon_crm_header(model, model_offset=412):
+    """First bytes of a real Cinema RAW Light clip: ftyp 'crx ', moov, Canon
+    uuid, CNCV firmware box, then the CMT1 TIFF box whose Model string
+    ('Canon EOS C400') starts at byte 412 on a real C400 clip.
+    ``model_offset`` moves it (e.g. past 512) to test the read window."""
+    head = (b"\x00\x00\x00\x18ftypcrx \x00\x00\x00\x01crx isom"
+            b"\x00\x01\x45\x40moov\x00\x00\x46\xd0uuid" + _CANON_UUID
+            + b"\x00\x00\x00\x26CNCVCanonCRM0001/02.10.00/00.00.00"
+            + b"CMT1II*\x00")
+    make = b"Canon\x00"
+    pad = model_offset - len(head) - len(make)
+    assert pad >= 0, "model_offset too small for the CRM preamble"
+    return (head + b"\x00" * pad + make
+            + b"Canon EOS " + model.encode("ascii") + b"\x00"
+            + b"2026:11:10 06:06:24\x00" + _FILLER)
+
+
+def canon_xfvc_mp4_header(model):
+    """First bytes of a real XFVC .MP4 (XF-AVC S / XF-HEVC S): ftyp 'XFVC',
+    moov, Canon uuid, then 'Canon\\0Canon EOS <model>' (~byte 260)."""
+    return (b"\x00\x00\x00\x1cftypXFVC\x00\x00\x00\x01XFVCmp42iso2"
+            b"\x00\x1f\xff\xe4moov\x00\x01\x01\x12uuid" + _CANON_UUID
+            + b"\x00" * 196 + b"Canon\x00Canon EOS " + model.encode("ascii")
+            + b"\x00" + _FILLER)
+
+
+def _canon_newsml_xml():
+    """Real C400/C50 per-clip XML is NewsML-G2 with NO ModelName element."""
+    return ('<?xml version="1.0"?><newsMessage '
+            'xmlns="http://iptc.org/std/nar/2006-10-01/"><header><sent>'
+            '2026-11-10T06:06:24Z</sent></header><itemSet><packageItem>'
+            '<itemMeta><itemClass qcode="ninat:video"></itemClass>'
+            '<profile>DPP_metadata_news_af</profile></itemMeta>'
+            '</packageItem></itemSet></newsMessage>')
+
+
+def make_canon_cinema_card(root, model="C400", letter="D", reel=1,
+                           folder_name=None, crm=0, xfvc=0, mxf=0,
+                           date="261110", with_mif=True,
+                           crm_model_offset=412):
+    """A current Canon cinema card (C400 / C80 / C50) in its real in-camera
+    layout, with ``crm`` Cinema RAW Light clips, ``xfvc`` XF-AVC S/XF-HEVC S
+    MP4 clips and ``mxf`` XF-AVC MXF clips. Clip numbers run on across
+    formats like they do in-camera. The MXF carries 'Canon EOS <model>' in
+    its header; INDEX.MIF carries it too unless ``with_mif=False``.
+    Returns the card folder path."""
+    reel4 = f"{reel:04d}"
+    card = _mkdir(os.path.join(root, folder_name or f"Canon{letter}_{reel4}"))
+    for sub in ("MISC", os.path.join("DCIM", "CANONMSC"),
+                os.path.join("CONTENTS", "CLIPS001")):
+        _mkdir(os.path.join(card, sub))
+    n = 0
+
+    def stem(fmt):
+        return f"{letter}_{reel4}C{n:03d}{fmt}{date}_0606{n:02d}WE_CANON"
+
+    if crm:
+        _write_bytes(os.path.join(card, "CRM", "CANONMSC", "M10001.CTG"),
+                     b"\x00" * 64)
+        for _ in range(crm):
+            n += 1
+            _write_bytes(os.path.join(card, "CRM", f"REEL_{reel4}",
+                                      stem("X") + ".CRM"),
+                         canon_crm_header(model, crm_model_offset))
+    if xfvc:
+        _write_bytes(os.path.join(card, "XFVC", "CANONMSC", "M10001.CTG"),
+                     b"\x00" * 64)
+        for _ in range(xfvc):
+            n += 1
+            base = os.path.join(card, "XFVC", f"REEL_{reel4}", stem("H"))
+            _write_bytes(base + ".MP4", canon_xfvc_mp4_header(model))
+            _write_text(base + ".XML", _canon_newsml_xml())
+            _write_bytes(base + ".CPF", b"\x00" * 64)
+    if mxf:
+        clips = os.path.join(card, "CONTENTS", "CLIPS001")
+        for _ in range(mxf):
+            n += 1
+            base = os.path.join(clips, stem("A"))
+            _write_bytes(base + ".MXF",
+                         b"\x06\x0e\x2b\x34" + _FILLER + b"Canon EOS "
+                         + model.encode("ascii") + b"\x00" + _FILLER)
+            _write_text(base + ".XML", _canon_newsml_xml())
+            _write_bytes(base + ".CPF", b"\x00" * 64)
+        if with_mif:
+            _write_bytes(os.path.join(clips, "INDEX.MIF"),
+                         b"\x00" * 64 + b"EOS " + model.encode("ascii")
+                         + b" " * 12 + b"\x00" + b"\x00" * 256)
+    return card
+
+
+# ---------------------------------------------------------------------------
 # Sony
 # ---------------------------------------------------------------------------
 

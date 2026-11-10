@@ -68,7 +68,7 @@ Requires: Xcode, macOS 14+, Python 3 (for the bridge subprocess), DaVinci Resolv
 **Detector modules:**
 - `REDDetector` — `.r3d` extension (definitive), Resolve metadata for model
 - `BlackmagicDetector` — `.braw` extension (definitive), MOV header check for Video Assist
-- `CanonDetector` — path structure (`/CONTENTS/CLIPS`, `/DCIM/`, `/XFVC/` XF-AVC reels on R5 Mk II/R1 hybrids — CPF sidecar + `_CANON` name when flattened), XML sidecar, MIF binary, CRM header
+- `CanonDetector` — path structure (`/CONTENTS/CLIPS`, `/DCIM/`, `/XFVC/` XF-AVC reels on R5 Mk II/R1 hybrids — CPF sidecar + `_CANON` name when flattened), XML sidecar, MIF binary, CRM header. Current cinema bodies (C400, C80, C50) write ONE card root holding every format: XF-AVC `.MXF` in `CONTENTS/CLIPS001`, Cinema RAW Light `.CRM` in `CRM/REEL_xxxx`, XF-AVC S / XF-HEVC S `.MP4` in `XFVC/REEL_xxxx` (all three become one card). Verified against real C400 (CRM, MXF) and C50 (XFVC MP4) cards; no real C50 CRM sample yet. MXF model order is XML `<ModelName>` → `INDEX.MIF` → MXF header, each tried independently, and the evidence names the source that hit. Real C400/C50 XML sidecars are NewsML with NO model, so `INDEX.MIF` is what names the body. The CRM model sits in the CMT1 box (byte ~412 on a C400), read from the first 64 KB.
 - `SonyDetector` — path structure (`/M4ROOT/CLIP/`, `/XDROOT/Clip/`), `MEDIAPRO.XML` sidecar, per-clip Non-Real Time Meta XML sidecar (fallback when M4ROOT stripped)
 - `ARRIDetector` — `.ari` extension (definitive), cinema naming + ALE sidecar for `.mxf`/`.mov`
 - `AppleDetector` — "cardless" iPhone/iPad footage: `.mov`/`.mp4` whose QuickTime `moov/meta` keys name an Apple device (strong): Camera app writes `make=Apple` + `model=iPhone 15 Pro`; the Blackmagic Camera iOS app writes NO make key, `model=Apple iPhone 18 Pro Max 24mm`, `com.apple.proapps.manufacturer=Apple Inc.` and `com.blackmagic-design.*` keys — so the family is matched as a word anywhere in the model and `BlackmagicDetector` stands down on any Apple-device file (`_is_apple_device_file`), never claiming a phone clip as a Blackmagic camera. Walks the atom tree with a few header seeks (no multi-MB tail read). Ecosystem `camera_type` is `Apple`; label is the device FAMILY (`iPhone`/`iPad`, which are real routing labels — a bare `Apple` label is generic → review). Card = the clip's parent folder; card_id falls back to the folder name.
@@ -115,7 +115,7 @@ Each flagged card carries `review_reason`, `suggested_label`, and `candidates` f
 
 **Detector caches** are stored in a shared `context` dict passed through the scan, not module-level globals. This includes ALE file cache, ALE directory cache, MIF cache, and Blackmagic MOV cache.
 
-**Model maps must be ordered longest-first** to prevent substring shadowing (e.g., "ALEXA Mini LF" before "ALEXA Mini", "V-RAPTOR XL" before "V-RAPTOR"). Model maps live inside each detector class as `MODEL_MAP`.
+**Model maps must be ordered longest-first** to prevent substring shadowing (e.g., "ALEXA Mini LF" before "ALEXA Mini", "V-RAPTOR XL" before "V-RAPTOR"). Model maps live inside each detector class as `MODEL_MAP`. Longest-first only protects against keys that ARE in the map, so Canon matching and the shared Resolve matcher also go through `_model_key_in`: a key ending in a digit can't match when another digit follows (`EOS C50` ≠ `EOS C500`, `EOS C70` ≠ `EOS C700`, `EOS R5` ≠ `EOS R50`). A trailing letter still matches (`ILME-FX6V`).
 
 ### Card Identity
 
@@ -229,10 +229,10 @@ echo '{"id":1,"method":"scan","params":{"path":"/path/to/cards"}}' | python3 Pro
 A synthetic-fixture test harness lives in `tests/` (stdlib `unittest`). Tests build temp dirs with tiny stub media via `fixtures.py` — they **never touch real footage**. Run:
 
 ```bash
-python3 -m unittest discover -s tests   # currently 193 tests
+python3 -m unittest discover -s tests   # currently 208 tests
 ```
 
-Suites: `test_detection`, `test_misidentification`, `test_assignments`, `test_dates`, `test_proxy_scan`, `test_reorg_safety`, `test_safety`, `test_longtail`, `test_iphone`. The audit findings, implementation plan, and coverage map live in `docs/audit/` (`AUDIT-FINDINGS.md`, `IMPLEMENTATION-PLAN.md`).
+Suites: `test_detection`, `test_misidentification`, `test_assignments`, `test_dates`, `test_proxy_scan`, `test_reorg_safety`, `test_safety`, `test_longtail`, `test_iphone`, `test_canon_cinema`. The audit findings, implementation plan, and coverage map live in `docs/audit/` (`AUDIT-FINDINGS.md`, `IMPLEMENTATION-PLAN.md`).
 
 ## Distribution (Phase 3 — not yet implemented)
 
