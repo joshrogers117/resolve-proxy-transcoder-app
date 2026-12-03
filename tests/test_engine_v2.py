@@ -2644,3 +2644,397 @@ class NewsmlHrefProxyPruneTests(unittest.TestCase):
             self.assertEqual((m.width, m.height, m.audio_channels), (3840, 2160, 4))
         finally:
             shutil.rmtree(d, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Speed work: caches and fast paths must not change any result
+# ---------------------------------------------------------------------------
+
+class ProbeProxyCacheTests(unittest.TestCase):
+    """probe_proxy caches by (path, mtime_ns, size); any rewrite re-probes."""
+
+    def setUp(self):
+        import proxy_verify
+        self.pv = proxy_verify
+        proxy_verify.clear_probe_cache()
+        self.d = Path(tempfile.mkdtemp(prefix="ptx_probe_cache_"))
+
+    def tearDown(self):
+        self.pv.clear_probe_cache()
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def test_unchanged_file_is_answered_from_cache(self):
+        from unittest import mock
+        p = fx.write_proxy_file(str(self.d), "A001C001", duration_sec=10.0)
+        first = self.pv.probe_proxy(p)
+        self.assertTrue(first.complete)
+        with mock.patch.object(self.pv, "_probe_quicktime",
+                               side_effect=AssertionError("re-probed")):
+            again = self.pv.probe_proxy(p)
+        self.assertIs(again, first)
+
+    def test_rewrite_with_new_size_reprobes(self):
+        p = fx.write_proxy_file(str(self.d), "A001C001", duration_sec=10.0)
+        self.assertTrue(self.pv.probe_proxy(p).complete)
+        fx.write_proxy_file(str(self.d), "A001C001", broken="no_moov")
+        self.assertFalse(self.pv.probe_proxy(p).complete)
+
+    def test_same_size_new_mtime_reprobes(self):
+        p = fx.write_proxy_file(str(self.d), "A001C001", duration_sec=10.0)
+        self.assertAlmostEqual(self.pv.probe_proxy(p).duration_sec, 10.0, places=2)
+        st = os.stat(p)
+        # Same byte count, different content (shorter duration) and mtime.
+        fx.write_proxy_file(str(self.d), "A001C001", duration_sec=4.0)
+        self.assertEqual(os.stat(p).st_size, st.st_size)
+        os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
+        self.assertAlmostEqual(self.pv.probe_proxy(p).duration_sec, 4.0, places=2)
+
+    def test_missing_file_message_unchanged_and_not_cached(self):
+        p = str(self.d / "gone.mov")
+        probe = self.pv.probe_proxy(p)
+        self.assertFalse(probe.complete)
+        self.assertIn("couldn't be read", probe.problem)
+        self.assertEqual(len(self.pv._PROXY_PROBE_CACHE), 0)
+        self.assertIn("isn't a proxy type",
+                      self.pv.probe_proxy(str(self.d / "x.txt")).problem)
+
+    def test_cache_is_bounded(self):
+        from unittest import mock
+        p = fx.write_proxy_file(str(self.d), "A001C001")
+        with mock.patch.object(self.pv, "_PROXY_PROBE_CACHE_MAX", 2):
+            for i in range(4):
+                os.utime(p, ns=(0, 10_000_000_000 + i))
+                self.pv.probe_proxy(p)
+            self.assertEqual(len(self.pv._PROXY_PROBE_CACHE), 2)
+
+
+class HeaderFastPathTests(unittest.TestCase):
+    """The bytes pre-check skips decoding only when no decoding could match."""
+
+    def setUp(self):
+        import detectors
+        self.det = detectors
+        self.root = tempfile.mkdtemp(prefix="ptx_fastpath_")
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def _decoded_has(self, data, tokens):
+        texts = (data.decode("ascii", "ignore"), data.decode("utf-16-be", "ignore"),
+                 data.decode("utf-16-le", "ignore"))
+        return any(t in x for t in tokens for x in texts)
+
+    def test_trigger_tokens_cover_every_model_key(self):
+        for key in self.det.ARRIDetector.MODEL_MAP:
+            self.assertTrue(any(t in key for t in self.det.ARRIDetector._MODEL_TRIGGER_TOKENS), key)
+        for key in self.det.CanonDetector.MODEL_MAP:
+            self.assertIn("EOS", key)
+
+    def test_precheck_is_sound_against_the_decoders(self):
+        import random
+        rng = random.Random(7)
+        alpha = [b"\x00", b"A", b"L", b"E", b"X", b"R", b"I", b"M", b"\xd8", b"\xdc",
+                 b"\xff", b"\x00A", b"A\x00", b"\x00R", b"R\x00", b"\x00I", b"I\x00"]
+        tokens = ("ALEXA", "AMIRA", "ARRI")
+        hits = 0
+        for _ in range(40000):
+            s = b"".join(rng.choice(alpha) for _ in range(rng.randint(0, 20)))
+            if self._decoded_has(s, tokens):
+                hits += 1
+                self.assertTrue(self.det._head_may_contain(s, tokens), s)
+        self.assertGreater(hits, 10)
+        # A lone surrogate between letters joins them in utf-16 'ignore'.
+        joined = "AL".encode("utf-16-be") + b"\xd8\x00" + "EXA".encode("utf-16-be")
+        self.assertTrue(self._decoded_has(joined, ("ALEXA",)))
+        self.assertTrue(self.det._head_may_contain(joined, ("ALEXA",)))
+        self.assertFalse(self.det._head_may_contain(os.urandom(0) + b"\x00" * 4096, tokens))
+
+    def _arri_file(self, encode, name="A001C001_240612_R1XY.mxf", extra=b""):
+        sub = os.path.join(self.root, encode.__name__ if hasattr(encode, "__name__") else "x")
+        os.makedirs(sub, exist_ok=True)
+        path = os.path.join(sub, name)
+        with open(path, "wb") as f:
+            f.write(b"\x06\x0e\x2b\x34" + b"\x00" * 4096 + extra
+                    + encode("ARRI MXF") + b"\x00\x00" + encode("ALEXA Mini LF")
+                    + b"\x00" * 4096)
+        return path
+
+    def test_arri_header_found_in_every_encoding(self):
+        for enc in ("ascii", "utf-16-be", "utf-16-le"):
+            def encode(s, _e=enc):
+                return s.encode(_e)
+            encode.__name__ = enc.replace("-", "")
+            r = self.det.classify_media_file(self._arri_file(encode), {})
+            self.assertEqual((r.camera_type, r.camera_label, r.confidence),
+                             ("ARRI", "Alexa Mini LF", "strong"), enc)
+
+    def test_canon_header_found_in_every_encoding(self):
+        for enc in ("ascii", "utf-16-be", "utf-16-le"):
+            card = os.path.join(self.root, "canon_" + enc)
+            os.makedirs(card)
+            path = os.path.join(card, "A003C012_240612.mxf")
+            with open(path, "wb") as f:
+                f.write(b"\x06\x0e\x2b\x34" + b"\x00" * 4096
+                        + "Canon EOS C400".encode(enc) + b"\x00\x00" + b"\x00" * 4096)
+            r = self.det.classify_media_file(path, {})
+            self.assertEqual((r.camera_type, r.camera_label), ("Canon_MXF", "C400"), enc)
+
+    def test_blackmagic_utf16_model_found(self):
+        for enc in ("utf-16-be", "utf-16-le"):
+            card = os.path.join(self.root, "bmd_" + enc)
+            os.makedirs(card)
+            path = os.path.join(card, "clip.mov")
+            with open(path, "wb") as f:
+                # Even-length prefix so the UTF-16 text is aligned.
+                f.write(b"\x00\x00\x00\x18ftypqt  blackmagic-design\x00"
+                        + "URSA Cine 12K LF".encode(enc) + b"\x00" * 8192)
+            r = self.det.classify_media_file(path, {})
+            self.assertEqual((r.camera_type, r.camera_label),
+                             ("Blackmagic", self.det.BlackmagicDetector.MODEL_MAP["URSA Cine 12K LF"]), enc)
+
+    def test_header_without_tokens_stays_unclaimed_by_header(self):
+        card = fx.make_fake_alexa_token_card(self.root, folder_name="fake")
+        mxf = next(Path(card).rglob("*.mxf"))
+        r = self.det.classify_media_file(str(mxf), {})
+        self.assertEqual((r.camera_type, r.confidence), ("ARRI", "inferred"))
+        plain = os.path.join(self.root, "plain")
+        os.makedirs(plain)
+        p = os.path.join(plain, "A001C001_240612_R1XY.mxf")
+        with open(p, "wb") as f:
+            f.write(b"\x06\x0e\x2b\x34" + b"\x00" * 9000)
+        self.assertEqual(self.det._arri_detector._detect_model_from_file_header(p, {}),
+                         (None, False))
+
+    def test_genuine_conflict_still_flagged(self):
+        """BMD marker + trustworthy ARRI header in one cinema-named .mov."""
+        card = os.path.join(self.root, "conflict")
+        os.makedirs(card)
+        path = os.path.join(card, "A001C001_240612_R1XY.mov")
+        with open(path, "wb") as f:
+            f.write(b"\x00\x00\x00\x18ftypqt  blackmagic-design\x00"
+                    + "com.arri".encode("utf-16-le") + b"\x00\x00"
+                    + "ALEXA 35".encode("utf-16-le") + b"\x00" * 8192)
+        r = self.det.classify_media_file(path, {})
+        self.assertEqual(r.confidence, "conflicting")
+        self.assertEqual({c[0] for c in r.candidates}, {"ARRI", "Blackmagic"})
+
+    def test_file_head_is_read_once_and_extended(self):
+        from unittest import mock
+        import builtins
+        path = os.path.join(self.root, "head.bin")
+        blob = os.urandom(600 * 1024)
+        with open(path, "wb") as f:
+            f.write(blob)
+        ctx = {}
+        real_open = builtins.open
+        opens = []
+
+        def counting_open(p, *a, **kw):
+            if p == path:
+                opens.append(p)
+            return real_open(p, *a, **kw)
+        with mock.patch("builtins.open", counting_open):
+            self.assertEqual(self.det._read_file_head(path, 131072, ctx), blob[:131072])
+            self.assertEqual(self.det._read_file_head(path, 524288, ctx), blob[:524288])
+            self.assertEqual(self.det._read_file_head(path, 131072, ctx), blob[:131072])
+            self.assertEqual(self.det._read_file_head(path, 524288, ctx), blob[:524288])
+        self.assertEqual(len(opens), 2)  # head, then only the remainder
+
+
+
+class BridgeResolveCacheTests(unittest.TestCase):
+
+    class FakeProj:
+        def __init__(self, name="P1"):
+            self.name = name
+            self.calls = {"formats": 0, "codecs": 0}
+
+        def GetName(self):
+            return self.name
+
+        def GetRenderFormats(self):
+            self.calls["formats"] += 1
+            return dict(FORMATS)
+
+        def GetRenderCodecs(self, fmt):
+            self.calls["codecs"] += 1
+            return dict(CODECS.get(fmt, {}))
+
+    class FakeResolve:
+        def __init__(self, project, version="21.2", alive=True):
+            self.project = project
+            self.version = version
+            self.alive = alive
+
+        def GetVersionString(self):
+            if not self.alive:
+                raise RuntimeError("Resolve went away")
+            return self.version
+
+        def GetProjectManager(self):
+            outer = self
+
+            class PM:
+                def GetCurrentProject(self):
+                    return outer.project
+            return PM()
+
+    def setUp(self):
+        import bridge
+        self.bridge = bridge
+        self.saved = dict(bridge._state)
+        bridge._state.clear()
+        bridge._state.update(cards_raw=[], output_path="", resolve=None)
+
+    def tearDown(self):
+        self.bridge._state.clear()
+        self.bridge._state.update(self.saved)
+
+    def test_check_resolve_reuses_live_connection(self):
+        from unittest import mock
+        self.bridge._state["resolve"] = self.FakeResolve(self.FakeProj())
+        with mock.patch.object(self.bridge, "setup_resolve_env",
+                               side_effect=AssertionError("env")), \
+                mock.patch.object(self.bridge, "connect_to_resolve",
+                                  side_effect=AssertionError("reconnect")):
+            out = self.bridge.handle_check_resolve({})
+        self.assertEqual(out, {"connected": True, "version": "21.2"})
+
+    def test_check_resolve_reconnects_when_connection_dies(self):
+        from unittest import mock
+        dead = self.FakeResolve(self.FakeProj(), alive=False)
+        fresh = self.FakeResolve(self.FakeProj(), version="21.3")
+        self.bridge._state["resolve"] = dead
+        with mock.patch.object(self.bridge, "setup_resolve_env", lambda: None), \
+                mock.patch.object(self.bridge, "connect_to_resolve", lambda: fresh):
+            out = self.bridge.handle_check_resolve({})
+        self.assertEqual(out, {"connected": True, "version": "21.3"})
+        self.assertIs(self.bridge._state["resolve"], fresh)
+
+    def test_disconnect_clears_render_options_cache(self):
+        from unittest import mock
+        proj = self.FakeProj()
+        res = self.FakeResolve(proj)
+        self.bridge._state["resolve"] = res
+        p = op.default_profile()
+        self.assertEqual(op.check_profile(self.bridge._render_options_project(res), p)["status"], "ok")
+        self.assertIn("render_options_cache", self.bridge._state)
+        res.alive = False
+        with mock.patch.object(self.bridge, "setup_resolve_env", lambda: None), \
+                mock.patch.object(self.bridge, "connect_to_resolve", lambda: None):
+            out = self.bridge.handle_check_resolve({})
+        self.assertEqual(out, {"connected": False, "version": None})
+        self.assertNotIn("render_options_cache", self.bridge._state)
+        self.assertIsNone(self.bridge._state["resolve"])
+
+    def test_render_options_cached_per_project(self):
+        from unittest import mock
+        proj = self.FakeProj("P1")
+        res = self.FakeResolve(proj)
+        self.bridge._state["resolve"] = res
+        with mock.patch.object(self.bridge, "connect_to_resolve",
+                               side_effect=AssertionError("reconnect")):
+            first = self.bridge.handle_render_options({})
+            n_formats, n_codecs = proj.calls["formats"], proj.calls["codecs"]
+            second = self.bridge.handle_render_options({})
+            p = op.default_profile()
+            check = op.check_profile(self.bridge._render_options_project(res), p)
+        self.assertEqual(first, second)
+        self.assertEqual(check["status"], "ok")
+        self.assertEqual(proj.calls, {"formats": n_formats, "codecs": n_codecs})
+        # Another project open in the same Resolve: fetched again.
+        other = self.FakeProj("P2")
+        res.project = other
+        self.bridge.handle_render_options({})
+        self.assertEqual(other.calls["formats"], 1)
+
+    def test_errors_and_empty_answers_are_not_cached(self):
+        proj = self.FakeProj()
+        res = self.FakeResolve(proj)
+        self.bridge._state["resolve"] = res
+        p = op.default_profile()
+        proj.GetRenderFormats = lambda: {}
+        self.assertEqual(op.check_profile(self.bridge._render_options_project(res), p)["status"],
+                         "unverified")
+
+        def boom():
+            raise RuntimeError("busy")
+        proj.GetRenderFormats = boom
+        self.assertEqual(op.check_profile(self.bridge._render_options_project(res), p)["status"],
+                         "unverified")
+        del proj.GetRenderFormats
+        self.assertEqual(op.check_profile(self.bridge._render_options_project(res), p)["status"],
+                         "ok")
+
+
+class SharedReorgWalkTests(unittest.TestCase):
+    """build_reorganize_plan's single walk gives each finder exactly what its
+    own os.walk gave."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="ptx_walk_")
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def _tree(self):
+        r = self.root
+        fx.make_audio_card(r)
+        fx.make_photo_card(r)
+        fx.make_unknown_video_card(os.path.join(r, "misc"))
+        fx.make_photo_card_with_hidden_video(os.path.join(r, "p2"))
+        fx.make_sony_m4root_card(os.path.join(r, "sony"))
+        fx.make_cinemadng_sequence(r)
+        for d in ("PRIVATE/DCIM/100X", "Reports/DCIM/100Y", ".hidden/DCIM/100Z",
+                  "A001_Proxy/sub", "x_Reports"):
+            os.makedirs(os.path.join(r, d), exist_ok=True)
+        for f in ("PRIVATE/DCIM/100X/IMG_1.JPG", "Reports/DCIM/100Y/IMG_2.JPG",
+                  ".hidden/DCIM/100Z/IMG_3.JPG", "A001_Proxy/sub/t.wav", "x_Reports/a.mov"):
+            with open(os.path.join(r, f), "wb") as fh:
+                fh.write(b"\x00" * 64)
+
+    def test_finders_match_live_walks(self):
+        self._tree()
+        cards = scan_input_folder(self.root)
+        vpaths = [str(Path(c.card_folder)) for c in cards]
+        for top in (self.root, self.root + os.sep):
+            entries = engine._walk_pruned_common(top)
+            self.assertEqual(engine._find_unclassified_media_folders(top, vpaths),
+                             engine._find_unclassified_media_folders(top, vpaths, walk_entries=entries))
+            for finder in (engine._find_audio_folders, engine._find_photo_folders):
+                b1, b2 = [], []
+                live = finder(top, exclude_paths=vpaths, blocked_out=b1)
+                shared = finder(top, exclude_paths=vpaths, blocked_out=b2, walk_entries=entries)
+                self.assertEqual(live, shared, finder.__name__)
+                self.assertEqual(b1, b2, finder.__name__)
+            self.assertTrue(engine._find_photo_folders(top, exclude_paths=vpaths))
+
+    def test_yyyymmdd_parse_matches_strptime(self):
+        from datetime import datetime
+        for s in ("20260203", "20261303", "20260230", "20240229", "00000101",
+                  "2026023", "2026 2 3", "2026-02-03", "２０２６０２０３", "20261512"):
+            try:
+                want = datetime.strptime(s, "%Y%m%d")
+            except ValueError:
+                want = ValueError
+            try:
+                got = engine._parse_yyyymmdd(s)
+            except ValueError:
+                got = ValueError
+            self.assertEqual(got, want, s)
+        with self.assertRaises(TypeError):
+            engine._parse_yyyymmdd(None)
+
+
+class RenderPollTests(unittest.TestCase):
+
+    def test_poll_is_half_second_and_windows_use_monotonic_clock(self):
+        import inspect
+        import resolve_backend
+        src = inspect.getsource(resolve_backend)
+        loop = src[src.index("max_wait = 28800"):src.index('log.info("Rendering complete!")')]
+        self.assertIn("poll_interval = 0.5", loop)
+        self.assertIn("time.sleep(poll_interval)", loop)
+        self.assertIn("stall_time = now_mono - stall_started", loop)
+        self.assertIn("elapsed = now_mono - wait_started", loop)
+        self.assertNotIn("+= 2", loop)

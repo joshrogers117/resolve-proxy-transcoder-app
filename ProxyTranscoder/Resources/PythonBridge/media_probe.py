@@ -96,6 +96,12 @@ def _be64(b: bytes, off: int = 0) -> int:
 def _atoms(f, start: int, end: int, limit: int) -> Iterator[Tuple[bytes, int, int]]:
     """Yield (type, body_start, atom_end) for sibling atoms in [start, end).
     Stops quietly at anything malformed (this is a best-effort reader)."""
+    for kind, _off, body, atom_end in _atoms_at(f, start, end, limit):
+        yield kind, body, atom_end
+
+
+def _atoms_at(f, start: int, end: int, limit: int) -> Iterator[Tuple[bytes, int, int, int]]:
+    """_atoms plus each atom's start offset: (type, atom_start, body_start, atom_end)."""
     off, count = start, 0
     while off + 8 <= end and count < limit:
         f.seek(off)
@@ -115,7 +121,7 @@ def _atoms(f, start: int, end: int, limit: int) -> Iterator[Tuple[bytes, int, in
         if size < body - off:
             return
         atom_end = min(off + size, end)
-        yield kind, body, atom_end
+        yield kind, off, body, atom_end
         off += size
         count += 1
 
@@ -213,7 +219,32 @@ def _stts_fps(stts: bytes, timescale: int) -> Optional[float]:
     return samples * timescale / total
 
 
-def _probe_quicktime(path: str) -> Optional[MediaMetadata]:
+def _locate_moov(f, path: str, file_size: int,
+                 moov_cache: Optional[dict]) -> Optional[Tuple[int, int]]:
+    """(body_start, atom_end) of the top-level ``moov``, or None.
+
+    ``moov_cache`` is the scan context's 'qt_moov_cache', shared with the
+    detectors' QuickTime readers: {path: (file_size, (offset, header_len,
+    size) | None)}. Both top-level walks stop and clamp identically, so a
+    location found by either one is the one the other would find."""
+    if moov_cache is not None:
+        hit = moov_cache.get(path)
+        if hit is not None and hit[0] == file_size and hit[1] is not None:
+            off, hlen, size = hit[1]
+            return off + hlen, off + size
+    moov = entry = None
+    for kind, off, body, a_end in _atoms_at(f, 0, file_size, _MAX_TOP_LEVEL_ATOMS):
+        if kind == b"moov":
+            moov = (body, a_end)
+            # Same shape the detectors store: (offset, header_len, size).
+            entry = (off, body - off, a_end - off)
+            break
+    if moov_cache is not None:
+        moov_cache[path] = (file_size, entry)
+    return moov
+
+
+def _probe_quicktime(path: str, moov_cache: Optional[dict] = None) -> Optional[MediaMetadata]:
     file_size = os.path.getsize(path)
     if file_size < 16:
         return None
@@ -221,11 +252,7 @@ def _probe_quicktime(path: str) -> Optional[MediaMetadata]:
     audio_channels = 0
     saw_audio = False
     with open(path, "rb") as f:
-        moov = None
-        for kind, body, a_end in _atoms(f, 0, file_size, _MAX_TOP_LEVEL_ATOMS):
-            if kind == b"moov":
-                moov = (body, a_end)
-                break
+        moov = _locate_moov(f, path, file_size, moov_cache)
         if moov is None:
             return None
         for kind, tbody, tend in _atoms(f, moov[0], moov[1], _MAX_CHILD_ATOMS):
@@ -283,14 +310,14 @@ def _probe_quicktime(path: str) -> Optional[MediaMetadata]:
     return None if meta.is_empty() else meta
 
 
-def probe_media_metadata(path) -> Optional[MediaMetadata]:
+def probe_media_metadata(path, moov_cache: Optional[dict] = None) -> Optional[MediaMetadata]:
     """Container metadata for a .mov/.mp4 file, or None when it can't be read.
     Never raises for a bad file."""
     ext = os.path.splitext(str(path))[1].lower()
     if ext not in PROBE_EXTENSIONS:
         return None
     try:
-        return _probe_quicktime(str(path))
+        return _probe_quicktime(str(path), moov_cache)
     except (OSError, ValueError, struct.error, IndexError):
         return None
 

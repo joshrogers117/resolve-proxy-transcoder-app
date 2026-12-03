@@ -20,6 +20,9 @@ Callers decide what to do with the answer; nothing here deletes anything.
 
 import os
 import struct
+import threading
+import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Dict, Iterator, Optional, Tuple
 
@@ -42,17 +45,64 @@ def _bad(problem: str) -> ProxyProbe:
     return ProxyProbe(False, None, problem)
 
 
+# Probe results keyed by (absolute path, st_mtime_ns, st_size). A re-rendered,
+# rewritten or truncated file changes mtime and/or size and so misses; an
+# unchanged file is answered without opening it, which keeps card toggles,
+# profile switches and destination refreshes from re-parsing every proxy.
+# ProxyProbe is frozen, so sharing a cached instance is safe.
+_PROXY_PROBE_CACHE_MAX = 65536
+_PROXY_PROBE_CACHE: "OrderedDict[Tuple[str, int, int], ProxyProbe]" = OrderedDict()
+_PROXY_PROBE_LOCK = threading.Lock()
+# Don't cache negative (incomplete) results for files modified within the last
+# 3 s so coarse-mtime filesystems (HFS+ 1 s, FAT/exFAT 2 s, SMB) can't pin a
+# stale "bad" result while a file finishes writing in the same tick.
+_COARSE_MTIME_WINDOW_SEC = 3.0
+
+
+def clear_probe_cache() -> None:
+    """Forget every cached probe (tests)."""
+    with _PROXY_PROBE_LOCK:
+        _PROXY_PROBE_CACHE.clear()
+
+
 def probe_proxy(path) -> ProxyProbe:
     """Inspect a proxy file's container. Never raises for a bad file."""
     ext = os.path.splitext(str(path))[1].lower()
+    if ext not in (".mov", ".mp4", ".mxf"):
+        return _bad(f"isn't a proxy type the app writes ({ext or 'no extension'})")
+    try:
+        st = os.stat(str(path))
+    except OSError:
+        # Unreadable / missing: let the uncached probe produce its message.
+        return _probe_uncached(path, ext)
+    key = (os.path.abspath(str(path)), st.st_mtime_ns, st.st_size)
+    with _PROXY_PROBE_LOCK:
+        hit = _PROXY_PROBE_CACHE.get(key)
+        if hit is not None:
+            _PROXY_PROBE_CACHE.move_to_end(key)
+            return hit
+    result, cacheable = _probe_uncached_flagged(path, ext)
+    if cacheable and (result.complete or abs(time.time() - st.st_mtime) >= _COARSE_MTIME_WINDOW_SEC):
+        with _PROXY_PROBE_LOCK:
+            _PROXY_PROBE_CACHE[key] = result
+            _PROXY_PROBE_CACHE.move_to_end(key)
+            while len(_PROXY_PROBE_CACHE) > _PROXY_PROBE_CACHE_MAX:
+                _PROXY_PROBE_CACHE.popitem(last=False)
+    return result
+
+
+def _probe_uncached(path, ext: str) -> ProxyProbe:
+    return _probe_uncached_flagged(path, ext)[0]
+
+
+def _probe_uncached_flagged(path, ext: str) -> Tuple[ProxyProbe, bool]:
+    """(probe, cacheable). Read errors (OSError) are transient and never cached."""
     try:
         if ext in (".mov", ".mp4"):
-            return _probe_quicktime(str(path))
-        if ext == ".mxf":
-            return _probe_mxf(str(path))
+            return _probe_quicktime(str(path)), True
+        return _probe_mxf(str(path)), True
     except OSError as e:
-        return _bad(f"couldn't be read ({e.strerror or e})")
-    return _bad(f"isn't a proxy type the app writes ({ext or 'no extension'})")
+        return _bad(f"couldn't be read ({e.strerror or e})"), False
 
 
 def duration_matches(proxy_sec: Optional[float], source_sec: Optional[float],

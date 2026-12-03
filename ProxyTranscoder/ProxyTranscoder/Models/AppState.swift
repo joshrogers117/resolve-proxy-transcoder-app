@@ -555,7 +555,17 @@ final class AppState {
     }
 
     /// Last few scanned folders (most recent first), persisted.
-    var recentFolders: [String] = []
+    var recentFolders: [String] = [] {
+        didSet {
+            if recentFolders != oldValue { refreshRecentFolderAvailability() }
+        }
+    }
+    /// Whether each recent folder exists, checked off the main thread
+    /// (an unplugged drive can stall a fileExists call). Missing entries
+    /// read as available until the first check lands.
+    var recentFolderAvailability: [String: Bool] = [:]
+    @ObservationIgnored private var recentAvailabilityGeneration = 0
+    @ObservationIgnored private var appObservers: [NSObjectProtocol] = []
     private static let recentFoldersKey = "recentFolders"
     private static let projectModeKey = "resolveProjectMode"
     private static let maxRecentFolders = 5
@@ -638,7 +648,12 @@ final class AppState {
     // Output routing
     var outputMode: String = "sibling" {  // "sibling" or "custom_root"
         didSet {
-            if outputMode != "custom_root" { customOutputError = nil }
+            if outputMode != "custom_root" {
+                customOutputValidationGeneration += 1
+                customOutputError = nil
+                isValidatingCustomOutput = false
+                customOutputValidationDirty = false
+            }
             if outputMode != oldValue { scheduleDestinationPreflightRefresh() }
         }
     }
@@ -649,7 +664,29 @@ final class AppState {
         }
     }
     var customOutputError: String?
+    /// A custom-destination check is running off the main thread; Start
+    /// stays disabled until it lands.
+    var isValidatingCustomOutput: Bool = false
+    @ObservationIgnored private var customOutputValidationGeneration = 0
+    /// Dedicated serial queues for blocking filesystem syscalls so a hung
+    /// network mount or sleeping drive can never starve Swift's cooperative pool.
+    @ObservationIgnored private let recentAvailabilityQueue = DispatchQueue(
+        label: "com.proxytranscoder.recent-availability", qos: .utility
+    )
+    @ObservationIgnored private var recentAvailabilityInFlight = false
+    @ObservationIgnored private var recentAvailabilityDirty = false
+    @ObservationIgnored private let customOutputValidationQueue = DispatchQueue(
+        label: "com.proxytranscoder.custom-output-validation", qos: .userInitiated
+    )
+    @ObservationIgnored private var customOutputValidationInFlight = false
+    @ObservationIgnored private var customOutputValidationDirty = false
+    /// Paths whose write test passed recently (path → when), so profile
+    /// switches and card toggles don't create/delete a probe file on an
+    /// external drive every time.
+    @ObservationIgnored private var customOutputWritableAt: [String: Date] = [:]
+    private static let writableCacheSeconds: TimeInterval = 10
     var isRefreshingPreflight: Bool = false
+    @ObservationIgnored private var preflightRefreshesInFlight = 0
     /// Inline message when a fast destination refresh fails (non-fatal).
     var refreshError: String?
     private var preflightRefreshTask: Task<Void, Never>?
@@ -677,7 +714,10 @@ final class AppState {
     var resolveConnected: Bool = false {
         didSet {
             // Resolve was opened while a folder is loaded: read its clips now.
-            if resolveConnected, !oldValue { startResolveSyncIfNeeded() }
+            if resolveConnected, !oldValue {
+                startResolveSyncIfNeeded()
+                prefetchRenderOptionsIfNeeded()
+            }
         }
     }
     var resolveVersion: String?
@@ -698,6 +738,25 @@ final class AppState {
         }
         startResolveMonitor()
         Task { [weak self] in await self?.loadOutputProfiles() }
+        observeAppActivation()
+        refreshRecentFolderAvailability()
+    }
+
+    /// Re-check recent folders when the app comes forward or a drive is
+    /// mounted / unmounted. (AppState lives as long as the app, so the
+    /// observers are never removed.)
+    private func observeAppActivation() {
+        let refresh: @Sendable (Notification) -> Void = { [weak self] _ in
+            Task { @MainActor in self?.refreshRecentFolderAvailability() }
+        }
+        appObservers.append(NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil,
+            queue: .main, using: refresh))
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
+            appObservers.append(workspaceCenter.addObserver(
+                forName: name, object: nil, queue: .main, using: refresh))
+        }
     }
 
     // MARK: - Card Selection
@@ -750,6 +809,45 @@ final class AppState {
         list.insert(url.path, at: 0)
         recentFolders = Array(list.prefix(Self.maxRecentFolders))
         UserDefaults.standard.set(recentFolders, forKey: Self.recentFoldersKey)
+    }
+
+    /// Whether a recent folder is reachable (true until checked, and always
+    /// in preview mode). Reads cached state only, never the disk.
+    func isRecentFolderAvailable(_ path: String) -> Bool {
+        previewMode || recentFolderAvailability[path] ?? true
+    }
+
+    /// Check which recent folders exist, single-flight on a dedicated serial
+    /// queue so a stalled network/external mount can never pin Swift's
+    /// cooperative concurrency pool.
+    func refreshRecentFolderAvailability() {
+        guard !previewMode else { return }
+        if recentAvailabilityInFlight {
+            recentAvailabilityDirty = true
+            return
+        }
+        recentAvailabilityInFlight = true
+        recentAvailabilityDirty = false
+        recentAvailabilityGeneration += 1
+        let generation = recentAvailabilityGeneration
+        let paths = recentFolders
+        recentAvailabilityQueue.async { [weak self] in
+            let fm = FileManager()
+            var out: [String: Bool] = [:]
+            for path in paths { out[path] = fm.fileExists(atPath: path) }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.recentAvailabilityInFlight = false
+                if generation == self.recentAvailabilityGeneration,
+                   self.recentFolderAvailability != out {
+                    self.recentFolderAvailability = out
+                }
+                if self.recentAvailabilityDirty {
+                    self.recentAvailabilityDirty = false
+                    self.refreshRecentFolderAvailability()
+                }
+            }
+        }
     }
 
     func removeRecentFolder(_ path: String) {
@@ -874,11 +972,14 @@ final class AppState {
             resetJobState()
             cards = result.cards
             selectedCardSources = Set(result.cards.map(\.assignmentKey))
-            await detectReorgLog()
             step = .ready
 
-            // Automatic preflight: instant local numbers first...
+            // The undo-log lookup and the automatic preflight (instant local
+            // numbers) run side by side; neither holds up the card list.
+            let generation = scanGeneration
+            async let reorgLog: Void = detectReorgLog(generation: generation)
             await refreshPreflightForDestination()
+            await reorgLog
             // ...then Resolve's metadata read, without blocking the UI.
             startResolveSyncIfNeeded()
         } catch {
@@ -943,7 +1044,7 @@ final class AppState {
         if outputMode == "custom_root" && customOutputPath == nil { return }
         preflightRefreshTask?.cancel()
         preflightRefreshTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 150_000_000)  // 150ms debounce
+            try? await Task.sleep(nanoseconds: 75_000_000)  // 75ms debounce
             if Task.isCancelled { return }
             await self?.refreshPreflightForDestination()
         }
@@ -956,9 +1057,13 @@ final class AppState {
         guard !previewMode, !cards.isEmpty else { return }
         if outputMode == "custom_root" && customOutputPath == nil { return }
         let generation = scanGeneration
+        preflightRefreshesInFlight += 1
         isRefreshingPreflight = true
         refreshError = nil
-        defer { isRefreshingPreflight = false }
+        defer {
+            preflightRefreshesInFlight = max(0, preflightRefreshesInFlight - 1)
+            isRefreshingPreflight = preflightRefreshesInFlight > 0
+        }
         do {
             var params: [String: Any] = [:]
             addDestinationParams(to: &params)
@@ -1062,16 +1167,24 @@ final class AppState {
     // MARK: - Reorganize Actions
 
     func detectReorgLog() async {
+        await detectReorgLog(generation: nil)
+    }
+
+    /// `generation`: drop the answer if a newer scan started meanwhile.
+    private func detectReorgLog(generation: Int?) async {
         guard !previewMode, let folder = selectedFolder else { return }
+        let found: ReorgLogInfo?
         do {
             let result: ReorgLogInfo = try await bridge.send(
                 method: "detect_reorg_log",
                 params: ["path": folder.path]
             )
-            detectedReorgLog = result.found ? result : nil
+            found = result.found ? result : nil
         } catch {
-            detectedReorgLog = nil
+            found = nil
         }
+        if let generation, generation != scanGeneration { return }
+        detectedReorgLog = found
     }
 
     func detectJobName() async {
@@ -1301,6 +1414,14 @@ final class AppState {
         await refreshProfileCheck()
     }
 
+    /// Resolve just connected: fetch its formats/codecs in the background so
+    /// the profile editor opens with them already loaded.
+    private func prefetchRenderOptionsIfNeeded() {
+        guard !previewMode, step == .idle || step == .ready,
+              renderOptions == nil, !isLoadingRenderOptions else { return }
+        Task { [weak self] in await self?.loadRenderOptions() }
+    }
+
     /// Ask Resolve which formats and codecs it can render (profile editor).
     func loadRenderOptions() async {
         guard !previewMode, !isLoadingRenderOptions else { return }
@@ -1374,41 +1495,96 @@ final class AppState {
         }
     }
 
+    /// Check the custom destination (exists, writable, enough free space for
+    /// the estimate) off the main thread on a dedicated serial queue (single-
+    /// flight, so a stalled mount can never starve Swift's cooperative pool).
+    /// A newer call supersedes an older one still running; Start waits for
+    /// the check (isValidatingCustomOutput).
     func validateCustomOutput() {
+        customOutputValidationGeneration += 1
         guard let path = customOutputPath else {
             customOutputError = nil
+            isValidatingCustomOutput = false
+            customOutputValidationDirty = false
             return
         }
         guard !previewMode else { return }
 
+        isValidatingCustomOutput = true
+        if customOutputValidationInFlight {
+            customOutputValidationDirty = true
+            return
+        }
+        customOutputValidationInFlight = true
+        customOutputValidationDirty = false
+
+        let generation = customOutputValidationGeneration
+        let estimateGb = preflightResult?.estimatedSizeGb
+        let recentlyWritable = customOutputWritableAt[path].map {
+            Date().timeIntervalSince($0) < Self.writableCacheSeconds
+        } ?? false
+
+        customOutputValidationQueue.async { [weak self] in
+            let outcome = Self.checkCustomOutput(
+                path: path, estimateGb: estimateGb, skipWriteTest: recentlyWritable
+            )
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.customOutputValidationInFlight = false
+                if self.customOutputValidationDirty {
+                    self.customOutputValidationDirty = false
+                    self.validateCustomOutput()
+                    return
+                }
+                guard generation == self.customOutputValidationGeneration else { return }
+                if outcome.writable {
+                    if !recentlyWritable { self.customOutputWritableAt[path] = Date() }
+                } else {
+                    self.customOutputWritableAt[path] = nil
+                }
+                self.customOutputError = outcome.error
+                self.isValidatingCustomOutput = false
+            }
+        }
+    }
+
+    private struct CustomOutputCheck: Sendable {
+        var error: String?
+        var writable: Bool
+    }
+
+    /// The destination checks themselves (runs on a background thread).
+    private nonisolated static func checkCustomOutput(
+        path: String, estimateGb: Double?, skipWriteTest: Bool
+    ) -> CustomOutputCheck {
         let url = URL(fileURLWithPath: path)
-        let fm = FileManager.default
+        let fm = FileManager()
 
         // Check directory exists and is writable (isWritableFile is unreliable on dirs)
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else {
-            customOutputError = "Folder does not exist"
-            return
+            return CustomOutputCheck(error: "Folder does not exist", writable: false)
         }
-        let testFile = url.appendingPathComponent(".proxy_write_test")
-        if !fm.createFile(atPath: testFile.path, contents: nil) {
-            customOutputError = "Folder is not writable"
-            return
+        if !skipWriteTest {
+            let testFile = url.appendingPathComponent(".proxy_write_test")
+            if !fm.createFile(atPath: testFile.path, contents: nil) {
+                return CustomOutputCheck(error: "Folder is not writable", writable: false)
+            }
+            try? fm.removeItem(at: testFile)
         }
-        try? fm.removeItem(at: testFile)
 
         // Check disk space against preflight estimate
-        if let pf = preflightResult,
+        if let estimateGb,
            let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
            let available = values.volumeAvailableCapacityForImportantUsage {
             let availableGb = Double(available) / 1_073_741_824
-            if availableGb < pf.estimatedSizeGb {
-                customOutputError = String(format: "Only %.1f GB available, need ~%.1f GB", availableGb, pf.estimatedSizeGb)
-                return
+            if availableGb < estimateGb {
+                return CustomOutputCheck(
+                    error: String(format: "Only %.1f GB available, need ~%.1f GB", availableGb, estimateGb),
+                    writable: true)
             }
         }
-
-        customOutputError = nil
+        return CustomOutputCheck(error: nil, writable: true)
     }
 
     /// Clips Start will render (nil until the first destination check).
@@ -1424,7 +1600,7 @@ final class AppState {
         if preflightResult?.clipsToRender == 0 { return false }
         if isRefreshingPreflight { return false }
         if outputMode == "custom_root" {
-            return customOutputPath != nil && customOutputError == nil
+            return customOutputPath != nil && customOutputError == nil && !isValidatingCustomOutput
         }
         return true
     }
@@ -1438,7 +1614,8 @@ final class AppState {
         if let pf = preflightResult, !pf.blockingErrors.isEmpty { return pf.blockingErrors[0] }
         if preflightResult?.clipsToRender == 0 { return "Every selected clip already has a proxy" }
         if !resolveConnected { return "Open DaVinci Resolve to render" }
-        if preflightResult == nil || isRefreshingPreflight || isCheckingProfile { return "Checking destination…" }
+        if preflightResult == nil || isRefreshingPreflight || isCheckingProfile
+            || (outputMode == "custom_root" && isValidatingCustomOutput) { return "Checking destination…" }
         return nil
     }
 

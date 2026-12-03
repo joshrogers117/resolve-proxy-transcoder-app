@@ -1241,13 +1241,21 @@ def _render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
         project.StartRendering(isInteractiveMode=False)
 
         max_wait = 28800  # 8 hour safety timeout
-        elapsed = 0
+        # Poll every 0.5 s so progress, FPS and completion show up quickly.
+        # The timeout and stall windows are measured on the monotonic clock,
+        # so they stay 8 h / 5 min whatever the poll interval.
+        poll_interval = 0.5
+        wait_started = time.monotonic()
+        elapsed = 0.0
         last_pct = -1
-        stall_time = 0
+        stall_started = wait_started
+        stall_time = 0.0
         total_jobs = len([r for r in results if r.success])
         render_start_time = time.time()
-        # Track per-job start times for completion duration
+        # Track per-job start times and already-finished jobs (avoids polling
+        # Resolve for completed timelines on every 0.5 s tick).
         job_start_times: Dict[str, float] = {}
+        completed_job_details: Dict[str, dict] = {}
 
         while project.IsRenderingInProgress():
             # Get overall progress across all jobs — single pass, cache status
@@ -1255,13 +1263,19 @@ def _render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
             current_pct = 0
             completed_jobs = 0
             active_timeline = ""
+            saw_rendering = False
             job_details = []
             all_done = True
 
             for job in (jobs or []):
                 job_id = job.get("JobId", "")
-                status = project.GetRenderJobStatus(job_id)
                 tl_name = job.get("TimelineName", "")
+                if job_id and job_id in completed_job_details:
+                    completed_jobs += 1
+                    job_details.append(completed_job_details[job_id])
+                    continue
+
+                status = project.GetRenderJobStatus(job_id)
                 if not status:
                     all_done = False
                     continue
@@ -1275,12 +1289,16 @@ def _render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
                     # Calculate time taken from tracked start time
                     started = job_start_times.get(tl_name, render_start_time)
                     time_taken = time.time() - started
-                    job_details.append({
+                    detail = {
                         "name": tl_name, "status": "complete",
                         "pct": 100, "time_taken_s": round(time_taken, 1),
-                    })
+                    }
+                    if job_id:
+                        completed_job_details[job_id] = detail
+                    job_details.append(detail)
                 elif state == "Rendering":
                     all_done = False
+                    saw_rendering = True
                     active_timeline = tl_name
 
                     # Track when this job started rendering
@@ -1321,6 +1339,9 @@ def _render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
                         "name": tl_name, "status": "queued", "pct": 0,
                     })
 
+            if not saw_rendering and total_jobs > 0 and completed_jobs > 0:
+                current_pct = int((completed_jobs / total_jobs) * 100)
+
             # Estimate time remaining (suppress until 5% to avoid wild swings)
             elapsed_render = time.time() - render_start_time
             eta_seconds = None
@@ -1345,10 +1366,12 @@ def _render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
                 break
 
             # Detect stall (same percentage for >5 minutes)
+            now_mono = time.monotonic()
             if current_pct == last_pct:
-                stall_time += 2
+                stall_time = now_mono - stall_started
             else:
-                stall_time = 0
+                stall_started = now_mono
+                stall_time = 0.0
                 last_pct = current_pct
 
             if stall_time > 300 and current_pct >= 95:
@@ -1358,12 +1381,12 @@ def _render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
                                       job_details=job_details, eta_seconds=0)
                 break
 
-            elapsed += 2
+            elapsed = now_mono - wait_started
             if elapsed > max_wait:
                 log.warning("Render timeout — check Resolve")
                 break
 
-            time.sleep(2)
+            time.sleep(poll_interval)
 
         log.info("Rendering complete!")
 

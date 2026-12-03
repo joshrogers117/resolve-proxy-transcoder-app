@@ -269,6 +269,87 @@ def _model_key_in(key: str, text: str) -> bool:
     return re.search(re.escape(key) + r'(?!\d)', text) is not None
 
 
+# ---------------------------------------------------------------------------
+# Shared file-head reads + C-speed token pre-checks
+# ---------------------------------------------------------------------------
+#
+# Several detectors (Blackmagic, Canon, Sony, ARRI) look at the first 128-512 KB
+# of the same .mov/.mxf. _read_file_head keeps ONE entry — the file currently
+# being classified — in the scan context so those detectors share a single
+# disk read (memory stays bounded to one 512 KB head).
+#
+# The header scanners decode that head three ways (ascii / utf-16-be /
+# utf-16-le, errors='ignore') before keyword matching. _head_may_contain is a
+# SOUND pre-check: it returns False only when no decoding could contain any of
+# the tokens, so callers can skip the decode entirely without ever changing a
+# result:
+#   * ascii + 'ignore' drops every byte >= 0x80, which is exactly
+#     ``data.translate(None, _NON_ASCII_BYTES)``.
+#   * utf-16 + 'ignore' drops invalid surrogate code units, which can JOIN the
+#     characters around them ('A', <lone D800>, 'L' decodes to 'AL'). The byte
+#     regexes allow any run of surrogate code units between token characters,
+#     and match at either alignment, so they over-approximate the decoder.
+
+_NON_ASCII_BYTES = bytes(range(0x80, 0x100))
+_FILE_HEAD_KEY = "_current_file_head"
+_HEAD_TOKEN_RE_CACHE: Dict[Tuple[str, ...], Tuple["re.Pattern", "re.Pattern"]] = {}
+
+
+def _read_file_head(file_path: str, size: int, context: Optional[dict]) -> bytes:
+    """First ``size`` bytes of ``file_path``, shared across detectors through a
+    single-entry cache in ``context`` (the file currently being classified).
+
+    A smaller request is served from a larger cached head; a larger one reads
+    only the missing remainder. Raises OSError like ``open``/``read`` would, so
+    callers keep their own exception handling."""
+    if context is None:
+        with open(file_path, 'rb') as f:
+            return f.read(size)
+    entry = context.get(_FILE_HEAD_KEY)
+    if entry is not None and entry[0] == file_path:
+        _, data, at_eof = entry
+        if len(data) >= size:
+            return data[:size] if len(data) > size else data
+        if at_eof:
+            return data
+        with open(file_path, 'rb') as f:
+            f.seek(len(data))
+            more = f.read(size - len(data))
+        data = data + more
+    else:
+        with open(file_path, 'rb') as f:
+            data = f.read(size)
+    context[_FILE_HEAD_KEY] = (file_path, data, len(data) < size)
+    return data
+
+
+def _utf16_token_patterns(tokens: Tuple[str, ...]) -> Tuple["re.Pattern", "re.Pattern"]:
+    cached = _HEAD_TOKEN_RE_CACHE.get(tokens)
+    if cached is not None:
+        return cached
+    sep_be = rb'(?:[\xd8-\xdf][\x00-\xff])*'
+    sep_le = rb'(?:[\x00-\xff][\xd8-\xdf])*'
+    be_alts, le_alts = [], []
+    for tok in tokens:
+        chars = [re.escape(c.encode('ascii')) for c in tok]
+        be_alts.append(sep_be.join(b'\x00' + c for c in chars))
+        le_alts.append(sep_le.join(c + b'\x00' for c in chars))
+    pats = (re.compile(b'|'.join(be_alts)), re.compile(b'|'.join(le_alts)))
+    _HEAD_TOKEN_RE_CACHE[tokens] = pats
+    return pats
+
+
+def _head_may_contain(data: bytes, tokens: Tuple[str, ...]) -> bool:
+    """False only when NONE of the ascii ``tokens`` can appear in any of
+    ``data``'s ascii / utf-16-be / utf-16-le ('ignore') decodings."""
+    ascii_view = data.translate(None, _NON_ASCII_BYTES)
+    for tok in tokens:
+        if tok.encode('ascii') in ascii_view:
+            return True
+    be_re, le_re = _utf16_token_patterns(tokens)
+    return be_re.search(data) is not None or le_re.search(data) is not None
+
+
 # Shape a well-formed (but unmapped) camera model token must have to be trusted
 # as a folder-name component. Anything else falls back to the generic ecosystem
 # label so the safety gate can route it to review (findings #6, #55, #62).
@@ -637,20 +718,21 @@ class BlackmagicDetector(BaseDetector):
         regions: List[bytes] = []
         try:
             file_size = os.path.getsize(file_path)
-            with open(file_path, 'rb') as f:
-                head = f.read(head_size)
-                regions.append(head)
-                # Decide whether the expensive tail read is worth it (finding
-                # #53). For .braw the model lives in the END moov, so always
-                # read. For .mov, read the tail only when the head shows a
-                # plausible Blackmagic signal: a 'blackmagic' fragment anywhere,
-                # OR a partial prefix of the marker at the very end of the head
-                # (the seam case). A real ARRI/other ProRes .mov has neither, so
-                # its tail is skipped without changing the result.
-                want_tail = is_braw or self._head_has_bmd_signal(head, marker)
-                if want_tail and file_size > head_size:
-                    overlap = len(marker) - 1
-                    seek_back = min(tail_size, file_size - head_size + overlap)
+            # The head is shared with the other header detectors (one read).
+            head = _read_file_head(file_path, head_size, context)
+            regions.append(head)
+            # Decide whether the expensive tail read is worth it (finding
+            # #53). For .braw the model lives in the END moov, so always
+            # read. For .mov, read the tail only when the head shows a
+            # plausible Blackmagic signal: a 'blackmagic' fragment anywhere,
+            # OR a partial prefix of the marker at the very end of the head
+            # (the seam case). A real ARRI/other ProRes .mov has neither, so
+            # its tail is skipped without changing the result.
+            want_tail = is_braw or self._head_has_bmd_signal(head, marker)
+            if want_tail and file_size > head_size:
+                overlap = len(marker) - 1
+                seek_back = min(tail_size, file_size - head_size + overlap)
+                with open(file_path, 'rb') as f:
                     f.seek(-seek_back, 2)
                     regions.append(f.read())
         except (OSError, IOError):
@@ -1029,10 +1111,16 @@ class CanonDetector(BaseDetector):
             return cached
 
         try:
-            with open(mxf_path, 'rb') as f:
-                data = f.read(524288)  # 512KB — MXF header partition
+            data = _read_file_head(mxf_path, 524288, context)  # 512KB — MXF header partition
         except Exception as e:
             log.debug(f"MXF header read failed for {mxf_path}: {e}")
+            mxf_cache[folder_key] = None
+            return None
+
+        # Every MODEL_MAP key and the unmapped 'Canon EOS ...' pattern contain
+        # the literal 'EOS' (separator normalization never creates it), so a
+        # head without 'EOS' in any decoding can't match.
+        if not _head_may_contain(data, ("EOS",)):
             mxf_cache[folder_key] = None
             return None
 
@@ -1097,11 +1185,16 @@ class CanonDetector(BaseDetector):
             return cached
 
         try:
-            with open(mxf_path, 'rb') as f:
-                data = f.read(524288)
+            data = _read_file_head(mxf_path, 524288, context)
         except Exception:
             cache[folder_key] = (False, None)
             return (False, None)
+
+        # is_canon needs 'Canon EOS' / 'Canon Cinema' in some decoding.
+        if not _head_may_contain(data, ("Canon",)):
+            result = (False, None)
+            cache[folder_key] = result
+            return result
 
         texts = [
             data.decode('utf-16-be', errors='ignore'),
@@ -1380,8 +1473,7 @@ class SonyDetector(BaseDetector):
             return cached
 
         try:
-            with open(file_path, 'rb') as f:
-                data = f.read(524288)
+            data = _read_file_head(file_path, 524288, context)
         except Exception:
             cache[folder_key] = None
             return None
@@ -1774,6 +1866,10 @@ class ARRIDetector(BaseDetector):
         re.IGNORECASE,
     )
 
+    # Every ARRIDetector.MODEL_MAP key contains one of these (checked by
+    # test_engine_v2), so a header without any of them can't name a model.
+    _MODEL_TRIGGER_TOKENS = ("ALEXA", "AMIRA", "ARRI")
+
     def _detect_model_from_file_header(
         self, file_path: str, context: dict
     ) -> Tuple[Optional[str], bool]:
@@ -1802,11 +1898,19 @@ class ARRIDetector(BaseDetector):
             return cached
 
         try:
-            with open(file_path, 'rb') as f:
-                data = f.read(524288)
+            data = _read_file_head(file_path, 524288, context)
         except Exception:
             cache[folder_key] = (None, False)
             return (None, False)
+
+        # Every MODEL_MAP key contains ALEXA, AMIRA or ARRI, and without a
+        # model keyword the result is (None, False) whatever else the header
+        # holds, so a head with none of those tokens in any decoding can skip
+        # the three decodes.
+        if not _head_may_contain(data, self._MODEL_TRIGGER_TOKENS):
+            result = (None, False)
+            cache[folder_key] = result
+            return result
 
         models_sorted = _sorted_model_map(self.MODEL_MAP)
         texts = [
@@ -1818,7 +1922,6 @@ class ARRIDetector(BaseDetector):
         has_brand_anchor = any(
             anchor in text for text in texts for anchor in self._ARRI_BRAND_ANCHORS
         )
-        has_look_context = any(self._LOOK_CONTEXT_RE.search(text) for text in texts)
 
         model = None
         for text in texts:
@@ -1838,6 +1941,9 @@ class ARRIDetector(BaseDetector):
         # diagnostics only.
         trustworthy = bool(model) and has_brand_anchor
         if model:
+            # Diagnostics only — the regex over 1.5 MB of decoded text was the
+            # scan's hottest line, so it only runs when there is a model to log.
+            has_look_context = any(self._LOOK_CONTEXT_RE.search(text) for text in texts)
             log.info(
                 f"ARRI header detection: '{model}' "
                 f"(brand_anchor={has_brand_anchor}, look_context={has_look_context}, "
@@ -2035,7 +2141,7 @@ class ARRIDetector(BaseDetector):
 # multi-MB head/tail, so it stays cheap on slow DIT shuttle drives and on the
 # Canon/Sony/ARRI MP4/MOV clips it is run against for nothing (finding #53).
 
-_QT_MAX_TOP_ATOMS = 64
+_QT_MAX_TOP_ATOMS = 256
 _QT_MAX_CHILD_ATOMS = 256
 _QT_MAX_KEYS = 512
 _QT_META_READ_CAP = 2 * 1024 * 1024   # a real meta atom is a few KB
@@ -2188,7 +2294,29 @@ def _qt_parse_meta_body(body: bytes) -> Optional[Dict[str, str]]:
     return None
 
 
-def _parse_quicktime_keys(file_path: str) -> Optional[Dict[str, str]]:
+def _qt_locate_moov(f, file_path: str, file_size: int,
+                    moov_cache: Optional[dict]) -> Optional[Tuple[int, int, int]]:
+    """(offset, header_len, size) of the top-level ``moov`` atom, or None.
+
+    ``moov_cache`` (the scan context's 'qt_moov_cache') remembers the answer
+    per path + file size, so the keys reader and the brand reader walk the
+    top-level atoms of a file once between them."""
+    if moov_cache is not None:
+        hit = moov_cache.get(file_path)
+        if hit is not None and hit[0] == file_size:
+            return hit[1]
+    moov = None
+    for atype, off, hlen, size in _qt_iter_atoms_file(f, 0, file_size, _QT_MAX_TOP_ATOMS):
+        if atype == b"moov":
+            moov = (off, hlen, size)
+            break
+    if moov_cache is not None:
+        moov_cache[file_path] = (file_size, moov)
+    return moov
+
+
+def _parse_quicktime_keys(file_path: str,
+                          moov_cache: Optional[dict] = None) -> Optional[Dict[str, str]]:
     """Return the ``com.apple.quicktime.*`` keys/values of a QuickTime/MP4
     file, or None when the file carries none (or is not an atom-structured
     file at all). Cheap: a handful of header reads plus the small meta atom."""
@@ -2196,11 +2324,7 @@ def _parse_quicktime_keys(file_path: str) -> Optional[Dict[str, str]]:
     if file_size < 16:
         return None
     with open(file_path, "rb") as f:
-        moov = None
-        for atype, off, hlen, size in _qt_iter_atoms_file(f, 0, file_size, _QT_MAX_TOP_ATOMS):
-            if atype == b"moov":
-                moov = (off, hlen, size)
-                break
+        moov = _qt_locate_moov(f, file_path, file_size, moov_cache)
         if moov is None:
             return None
         moff, mhlen, msize = moov
@@ -2226,7 +2350,8 @@ def _read_quicktime_keys_metadata(file_path: str, context: dict) -> Optional[Dic
     if file_path in cache:
         return cache[file_path]
     try:
-        result = _parse_quicktime_keys(file_path)
+        result = _parse_quicktime_keys(
+            file_path, context.setdefault("qt_moov_cache", {}))
     except (OSError, IOError, ValueError, struct.error):
         result = None
     cache[file_path] = result
@@ -2423,7 +2548,8 @@ def _brand_meta_chunks(body: bytes) -> List[bytes]:
     return []
 
 
-def _parse_quicktime_brand_info(file_path: str) -> Optional[dict]:
+def _parse_quicktime_brand_info(file_path: str,
+                                moov_cache: Optional[dict] = None) -> Optional[dict]:
     """{"text": str, "udta": {fourcc: bytes}} for a QuickTime/MP4 file, or
     None when it has no ``moov``. ``text`` is the latin-1 decoded camera
     text of udta/meta (user titles, comments and XMP left out, see
@@ -2435,11 +2561,7 @@ def _parse_quicktime_brand_info(file_path: str) -> Optional[dict]:
     chunks: List[bytes] = []
     udta_children: Dict[str, bytes] = {}
     with open(file_path, "rb") as f:
-        moov = None
-        for atype, off, hlen, size in _qt_iter_atoms_file(f, 0, file_size, _QT_MAX_TOP_ATOMS):
-            if atype == b"moov":
-                moov = (off, hlen, size)
-                break
+        moov = _qt_locate_moov(f, file_path, file_size, moov_cache)
         if moov is None:
             return None
         moff, mhlen, msize = moov
@@ -2501,7 +2623,8 @@ def _read_quicktime_brand_info(file_path: str, context: dict) -> Optional[dict]:
     if file_path in cache:
         return cache[file_path]
     try:
-        result = _parse_quicktime_brand_info(file_path)
+        result = _parse_quicktime_brand_info(
+            file_path, context.setdefault("qt_moov_cache", {}))
     except (OSError, IOError, ValueError, struct.error):
         result = None
     cache[file_path] = result

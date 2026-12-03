@@ -512,7 +512,8 @@ def _apply_probe_metadata(clip: "MediaClip", context: Optional[dict] = None) -> 
     camera's XML sidecars (Sony M01 / MEDIAPRO, Canon NewsML; MEDIAPRO parsed
     once per card through `context`). Fields nothing can read stay None;
     preflight's Resolve read may still fill or refine them."""
-    meta = probe_media_metadata(clip.path)
+    moov_cache = context.get("qt_moov_cache") if context is not None else None
+    meta = probe_media_metadata(clip.path, moov_cache=moov_cache)
     if meta is None and clip.extension in SIDECAR_PROBE_EXTENSIONS:
         meta = probe_sidecar_metadata(clip.path, context=context)
     if meta is None:
@@ -1750,6 +1751,17 @@ def _collect_valid_clip_dates(clips: list) -> List[str]:
     return dates
 
 
+def _parse_yyyymmdd(d) -> datetime:
+    """``datetime.strptime(d, "%Y%m%d")``, fast for the 8-ASCII-digit strings
+    the date helpers pass. For exactly 8 ASCII digits strptime can only accept
+    the YYYY/MM/DD split (a 1-digit month or day leaves unconverted data), and
+    datetime() raises ValueError on the same invalid dates. Anything else goes
+    through strptime unchanged (same result / same exception)."""
+    if type(d) is str and len(d) == 8 and d.isascii() and d.isdigit():
+        return datetime(int(d[0:4]), int(d[4:6]), int(d[6:8]))
+    return datetime.strptime(d, "%Y%m%d")
+
+
 def _select_date_after_outlier_removal(dates: List[str]) -> Optional[str]:
     """
     From a list of valid "YYYYMMDD" dates, drop outliers then return the
@@ -1768,7 +1780,7 @@ def _select_date_after_outlier_removal(dates: List[str]) -> Optional[str]:
     if len(dates) == 1:
         return dates[0]
 
-    parsed = sorted(datetime.strptime(d, "%Y%m%d") for d in dates)
+    parsed = sorted(_parse_yyyymmdd(d) for d in dates)
     n = len(parsed)
     median = parsed[n // 2] if n % 2 == 1 else parsed[(n // 2) - 1]
 
@@ -1912,14 +1924,77 @@ def _detect_recorder_model(audio_folder: Path) -> str:
     return "Unknown_Recorder"
 
 
+_COMMON_PRUNE_SUFFIXES = ('_Proxy', '_Reports')
+
+
+def _keep_walk_dir(d: str) -> bool:
+    """The pruning every reorganize finder shares: hidden, ``*_Proxy`` and
+    ``*_Reports`` dirs are never descended into."""
+    return not d.startswith('.') and not d.endswith(_COMMON_PRUNE_SUFFIXES)
+
+
+def _walk_pruned_common(input_path: str) -> List[Tuple[Tuple[str, ...], List[str], List[str]]]:
+    """ONE os.walk of ``input_path`` with the shared pruning, recorded as
+    (names below input_path, kept child dirs, files) in walk order.
+
+    _find_audio_folders / _find_photo_folders / _find_unclassified_media_folders
+    each used to walk the whole tree themselves; build_reorganize_plan now walks
+    once and hands them this list. Each finder replays its own extra pruning
+    over it (_replay_walk), so the roots it sees, and their order, are exactly
+    what its own os.walk produced."""
+    out: List[Tuple[Tuple[str, ...], List[str], List[str]]] = []
+    names_of: Dict[str, Tuple[str, ...]] = {}
+    for root, dirs, files in os.walk(input_path):
+        dirs[:] = [d for d in dirs if _keep_walk_dir(d)]
+        names: Tuple[str, ...] = names_of.pop(root, ()) if out else ()
+        # os.walk builds each child root as os.path.join(root, name).
+        for d in dirs:
+            names_of[os.path.join(root, d)] = names + (d,)
+        out.append((names, list(dirs), files))
+    return out
+
+
+def _replay_walk(top, walk_entries, prune_names=()):
+    """Yield (root, dirs, files, prune) exactly like ``os.walk(top)`` with the
+    shared pruning plus ``prune_names`` (extra child-dir names to skip) —
+    replayed from a _walk_pruned_common list of the same directory when one is
+    given, else a live walk. ``prune()`` stops descent below the current root
+    (a live walk's ``dirs[:] = []``)."""
+    top_str = os.fspath(top)
+    if walk_entries is None:
+        for root, dirs, files in os.walk(top_str):
+            dirs[:] = [d for d in dirs if _keep_walk_dir(d) and d not in prune_names]
+
+            def _prune(_d=dirs):
+                _d[:] = []
+            yield root, dirs, files, _prune
+        return
+    # Entries come parent-before-child, so a root is skipped exactly when its
+    # parent was skipped or pruned, or its own name is an extra pruned name.
+    no_descend: set = set()
+    for names, dirs, files in walk_entries:
+        if names and (names[:-1] in no_descend or names[-1] in prune_names):
+            no_descend.add(names)
+            continue
+        root = os.path.join(top_str, *names) if names else top_str
+        kept = [d for d in dirs if d not in prune_names]
+
+        def _prune(_n=names):
+            no_descend.add(_n)
+        yield root, kept, files, _prune
+
+
 def _find_audio_folders(
     input_path: str,
     exclude_paths: Optional[List[str]] = None,
     blocked_out: Optional[List[dict]] = None,
     count_cache: Optional[dict] = None,
+    walk_entries: Optional[list] = None,
 ) -> List[dict]:
     """
     Scan for audio folders containing WAV/BWF files.
+    walk_entries: an optional _walk_pruned_common(input_path) list, so the
+      plan builder walks the tree once for all finders.
     exclude_paths: list of absolute paths to skip (e.g., video card folders).
     blocked_out: if provided, receives {source, reason, ...} dicts for audio
       folders whose subtree is NOT pure audio (contains video or unclassified
@@ -1935,19 +2010,14 @@ def _find_audio_folders(
     # Walk the tree looking for directories that contain audio files
     audio_dirs: set = set()
 
-    for root, dirs, files in os.walk(input_path):
+    # Hidden, proxy and report dirs are pruned by _replay_walk.
+    for root, dirs, files, prune in _replay_walk(input_path, walk_entries):
         root_path = Path(root).resolve()
-
-        # Skip hidden dirs, proxy dirs, report dirs
-        dirs[:] = [d for d in dirs
-                   if not d.startswith('.')
-                   and not d.endswith('_Proxy')
-                   and not d.endswith('_Reports')]
 
         # Skip directories inside excluded paths (video card trees)
         if any(root_path == ep or root_path.is_relative_to(ep)
                for ep in exclude_resolved):
-            dirs[:] = []
+            prune()
             continue
 
         has_audio = any(
@@ -2140,6 +2210,7 @@ def _find_photo_folders(
     blocked_out: Optional[List[dict]] = None,
     count_cache: Optional[dict] = None,
     video_card_paths: Optional[List[str]] = None,
+    walk_entries: Optional[list] = None,
 ) -> List[dict]:
     """
     Find folders containing photos under the input path.
@@ -2178,18 +2249,17 @@ def _find_photo_folders(
     results = []
     seen_roots: set = set()
 
-    for root, dirs, files in os.walk(input_dir):
-        # Skip directories that contain non-photo images:
-        # - Reports/Report Data: OffShoot/ShotPut report thumbnails
-        # - THMBNL: Sony camera thumbnail directory (inside M4ROOT)
-        # - Transfer Logs: OffShoot transfer logs
-        # - PRIVATE: Sony camera system directory
-        dirs[:] = [d for d in dirs if not d.startswith('.')
-                   and not d.endswith('_Proxy')
-                   and not d.endswith('_Reports')
-                   and d not in ('Reports', 'Report Data',
-                                 'Transfer Logs', 'THMBNL',
-                                 'PRIVATE')]
+    # Besides hidden / _Proxy / _Reports, skip directories that contain
+    # non-photo images:
+    # - Reports/Report Data: OffShoot/ShotPut report thumbnails
+    # - THMBNL: Sony camera thumbnail directory (inside M4ROOT)
+    # - Transfer Logs: OffShoot transfer logs
+    # - PRIVATE: Sony camera system directory
+    # walk_entries (optional) is a _walk_pruned_common(input_path) list.
+    for root, dirs, files, _prune in _replay_walk(
+            input_dir, walk_entries,
+            prune_names=('Reports', 'Report Data', 'Transfer Logs',
+                         'THMBNL', 'PRIVATE')):
 
         root_path = Path(root)
         in_dcim = root_path.name == "DCIM" or any(
@@ -2489,6 +2559,7 @@ def _make_review_item(card: CardInfo) -> dict:
 def _find_unclassified_media_folders(
     input_path: str,
     card_paths: List[str],
+    walk_entries: Optional[list] = None,
 ) -> List[Tuple[str, str]]:
     """Unclassified-media safety net (finding #15).
 
@@ -2520,13 +2591,10 @@ def _find_unclassified_media_folders(
     allowed = (AUDIO_EXTENSIONS | PHOTO_EXTENSIONS) - {'.dng'}
     flagged: Dict[str, str] = {}
 
-    for root, dirs, files in os.walk(input_path):
+    # _replay_walk mirrors the finders' pruning of non-media housekeeping dirs
+    # (walk_entries: optional _walk_pruned_common(input_path) list).
+    for root, dirs, files, prune in _replay_walk(input_path, walk_entries):
         root_path = Path(root).resolve()
-        # Mirror the finders' pruning of non-media housekeeping dirs.
-        dirs[:] = [d for d in dirs
-                   if not d.startswith('.')
-                   and not d.endswith('_Proxy')
-                   and not d.endswith('_Reports')]
 
         # Skip anything inside a detected video card tree — that media is
         # already accounted for and will be moved as a video card.
@@ -2538,7 +2606,7 @@ def _find_unclassified_media_folders(
         # CONTENTS/VIDEO is flagged on its own, and the icons / audio essence
         # are not separate unclassified media.
         if _is_p2_companion_dir(root_path):
-            dirs[:] = []
+            prune()
             continue
 
         in_dcim = root_path.name == "DCIM" or any(
@@ -2714,8 +2782,8 @@ _CLOCK_RESET_THRESHOLD_DAYS = 90
 def _date_gap_days(a: str, b: str) -> Optional[int]:
     """Absolute day difference between two YYYYMMDD strings (None if invalid)."""
     try:
-        da = datetime.strptime(a, "%Y%m%d")
-        db = datetime.strptime(b, "%Y%m%d")
+        da = _parse_yyyymmdd(a)
+        db = _parse_yyyymmdd(b)
     except (TypeError, ValueError):
         return None
     return abs((da - db).days)
@@ -3281,9 +3349,12 @@ def build_reorganize_plan(
         for c in cards if getattr(c, "assignment_confirmed", False)
     }
     video_card_paths = [str(Path(c.card_folder)) for c in cards]
+    # One directory walk shared by the unclassified / audio / photo finders.
+    walk_entries = _walk_pruned_common(input_path)
     unclassified = [
         (uf, reason)
-        for uf, reason in _find_unclassified_media_folders(input_path, video_card_paths)
+        for uf, reason in _find_unclassified_media_folders(
+            input_path, video_card_paths, walk_entries=walk_entries)
         if os.path.normpath(uf) not in _confirmed_sources
     ]
     for uf, reason in unclassified:
@@ -3310,7 +3381,7 @@ def build_reorganize_plan(
     audio_blocked: List[dict] = []
     audio_folders = _find_audio_folders(
         input_path, exclude_paths=walkup_exclude, blocked_out=audio_blocked,
-        count_cache=count_cache,
+        count_cache=count_cache, walk_entries=walk_entries,
     )
     for ab in audio_blocked:
         plan.blocked.append(ab)
@@ -3338,7 +3409,7 @@ def build_reorganize_plan(
 
     def _adjacent_days(d: str) -> List[str]:
         try:
-            day = datetime.strptime(d, '%Y%m%d')
+            day = _parse_yyyymmdd(d)
         except ValueError:
             return []
         return [(day + timedelta(days=k)).strftime('%Y%m%d') for k in (-1, 1)]
@@ -3502,6 +3573,7 @@ def build_reorganize_plan(
         input_path, exclude_paths=walkup_exclude, blocked_out=photo_blocked,
         count_cache=count_cache,
         video_card_paths=video_card_paths + proxy_companion_sources,
+        walk_entries=walk_entries,
     )
     for pb in photo_blocked:
         plan.blocked.append(pb)

@@ -149,7 +149,7 @@ struct SourceCardsSection: View {
                 ForEach(groups, id: \.camera) { group in
                     Section {
                         ForEach(group.cards) { card in
-                            CardRow(card: card) { inspectedCard = card }
+                            CardRow(card: card, spec: card.specDisplay) { inspectedCard = card }
                                 .frame(height: Self.rowHeight)
                         }
                     } header: {
@@ -248,6 +248,9 @@ struct SourceCardsSection: View {
 private struct CardRow: View {
     @Environment(AppState.self) private var appState
     let card: CardInfo
+    /// Computed once when the list builds the row, so hover redraws don't
+    /// re-aggregate every clip's specs.
+    let spec: CardSpecSummary?
     let inspect: () -> Void
     @State private var isHovering = false
 
@@ -290,13 +293,13 @@ private struct CardRow: View {
                     .font(.body.weight(.medium))
                     .lineLimit(1)
                     .truncationMode(.middle)
-                if let spec = card.specSummary {
-                    Text(spec)
+                if let spec {
+                    Text(spec.summary)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
                         .lineLimit(1)
-                        .help(card.specHelp ?? spec)
+                        .help(spec.help)
                 }
             }
             .layoutPriority(1)
@@ -589,6 +592,13 @@ extension CardInfo {
         Self.distinct(specResolutions).count > 1 || Self.distinct(specFrameRates).count > 1
     }
 
+    /// specSummary + its tooltip in one value (nil when there's no summary),
+    /// for rows that compute it once instead of on every redraw.
+    var specDisplay: CardSpecSummary? {
+        guard let summary = specSummary else { return nil }
+        return CardSpecSummary(summary: summary, help: specHelp ?? summary)
+    }
+
     /// The card's most common clip spec, e.g. "8.6K · 23.976 · 4ch", with
     /// "+ mixed" when its clips differ in size or rate (nil when the scan
     /// couldn't read any of size, frame rate or audio).
@@ -635,6 +645,12 @@ extension CardInfo {
         }
         return lines.joined(separator: "\n")
     }
+}
+
+/// A card's compact clip spec line and its full tooltip.
+struct CardSpecSummary: Equatable {
+    let summary: String
+    let help: String
 }
 
 // MARK: - Group box style

@@ -176,8 +176,10 @@ private struct RecentFolderRow: View {
     let path: String
     @State private var isHovering = false
 
+    /// Cached by AppState (checked off the main thread), never read from
+    /// disk while drawing.
     private var isAvailable: Bool {
-        appState.previewMode || FileManager.default.fileExists(atPath: path)
+        appState.isRecentFolderAvailable(path)
     }
 
     private var isExternal: Bool { path.hasPrefix("/Volumes/") }

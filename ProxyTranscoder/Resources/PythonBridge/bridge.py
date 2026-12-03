@@ -317,20 +317,63 @@ def handle_scan(params):
     }
 
 
+def _cached_resolve_version():
+    """Version string of the already-connected Resolve, or None when there is
+    no connection or it no longer answers (Resolve quit / restarted)."""
+    resolve = _state.get("resolve")
+    if not resolve:
+        return None
+    try:
+        version = resolve.GetVersionString()
+    except Exception as e:
+        log.info(f"Cached Resolve connection stopped answering: {e}")
+        return None
+    return version or None
+
+
+def _set_resolve(resolve):
+    """Remember the Resolve connection. Losing or replacing it drops the cached
+    render formats/codecs and cached version string."""
+    if resolve is None or resolve is not _state.get("resolve"):
+        _state.pop("render_options_cache", None)
+        _state.pop("resolve_version", None)
+    _state["resolve"] = resolve
+
+
 def handle_check_resolve(params):
-    """Check if DaVinci Resolve is running and connectable."""
+    """Check if DaVinci Resolve is running and connectable.
+
+    Polled every 5 s by the app: when a connection is already held and still
+    answers GetVersionString(), that is the whole check (no env setup, no
+    reconnect). Otherwise reconnect from scratch."""
     if proxy_mod is None:
         raise RuntimeError("Transcode module not loaded")
+
+    version = _cached_resolve_version()
+    if version:
+        _state["resolve_version"] = version
+        return {"connected": True, "version": version}
 
     setup_resolve_env()
     resolve = connect_to_resolve()
     if resolve:
-        _state["resolve"] = resolve
+        _set_resolve(resolve)
         version = resolve.GetVersionString()
         return {"connected": True, "version": version}
     else:
-        _state["resolve"] = None
+        _set_resolve(None)
         return {"connected": False, "version": None}
+
+
+def _live_resolve():
+    """The held Resolve connection when it still answers, else a fresh
+    connect_to_resolve() (remembered), else None."""
+    if _cached_resolve_version():
+        return _state["resolve"]
+    setup_resolve_env()
+    resolve = connect_to_resolve()
+    _set_resolve(resolve or None)
+    return resolve
 
 
 def _current_project(resolve):
@@ -342,6 +385,64 @@ def _current_project(resolve):
     except Exception as e:
         log.warning(f"Could not get Resolve's current project: {e}")
         return None
+
+
+class _CachedRenderOptions:
+    """Stands in for a Resolve project in the codec checks: GetRenderFormats()
+    and GetRenderCodecs(fmt) answers are kept in _state["render_options_cache"]
+    keyed by (Resolve version, project name), so a card toggle, profile switch
+    or the profile editor doesn't repeat that IPC. The cache is dropped when
+    the Resolve connection is lost or replaced, and misses when the version or
+    open project changes. Only non-empty answers are cached; an exception or an
+    empty answer (Resolve busy) is passed through exactly as the project gave
+    it, so check_profile reports the same unverified/error status."""
+
+    def __init__(self, project, key):
+        self._project = project
+        cache = _state.get("render_options_cache")
+        if not cache or cache.get("key") != key:
+            cache = {"key": key, "formats": None, "codecs": {}}
+            _state["render_options_cache"] = cache
+        self._cache = cache
+
+    def GetRenderFormats(self):
+        formats = self._cache["formats"]
+        if formats is None:
+            formats = self._project.GetRenderFormats()
+            if formats:
+                self._cache["formats"] = formats
+        return formats
+
+    def GetRenderCodecs(self, fmt):
+        codecs = self._cache["codecs"].get(fmt)
+        if codecs is None:
+            codecs = self._project.GetRenderCodecs(fmt)
+            if codecs:
+                self._cache["codecs"][fmt] = codecs
+        return codecs
+
+
+def _render_options_project(resolve):
+    """_current_project(resolve) wrapped in the render-options cache, or None
+    when there is no project (same None the plain lookup gives). Falls back to
+    the bare project if the cache key can't be read."""
+    project = _current_project(resolve)
+    if project is None:
+        return None
+    try:
+        held = resolve is _state.get("resolve")
+        version = _state.get("resolve_version") if held else None
+        if not version:
+            version = resolve.GetVersionString()
+            if held and version:
+                _state["resolve_version"] = version
+        key = (version, project.GetName())
+    except Exception as e:
+        log.info(f"Render options cache skipped: {e}")
+        return project
+    if not key[0] or not key[1]:
+        return project
+    return _CachedRenderOptions(project, key)
 
 
 def _profile_param(params):
@@ -443,7 +544,7 @@ def _profile_check_and_estimate(profile, resolve):
     estimated = profiles_mod.estimate_output_gb(profile, clips)
     available = _state.get("available_gb", 0.0)
     space_error = proxy_mod.disk_space_error(estimated, available)
-    check = profiles_mod.check_profile(_current_project(resolve), profile)
+    check = profiles_mod.check_profile(_render_options_project(resolve), profile)
     return check, estimated, space_error
 
 
@@ -668,7 +769,7 @@ def handle_preflight(params):
     resolve = connect_to_resolve()
     if not resolve:
         raise ConnectionError("Cannot connect to DaVinci Resolve. Is it running?")
-    _state["resolve"] = resolve
+    _set_resolve(resolve)
 
     # Read clip properties via Resolve (cached per path/mtime/size, so clips
     # already read by an earlier preflight aren't imported again)
@@ -708,7 +809,7 @@ def handle_preflight(params):
     _remember_preflight(pf, source_path, output_mode, output_base,
                         selected_sources, force_rerender)
 
-    profile_check = profiles_mod.check_profile(_current_project(resolve), profile)
+    profile_check = profiles_mod.check_profile(_render_options_project(resolve), profile)
     if profile_error:
         profile_check["status"] = "error"
         profile_check["message"] = profile_error
@@ -756,7 +857,8 @@ def handle_refresh_destination(params):
     _remember_preflight(pf, source_path, output_mode, output_base,
                         selected_sources, force_rerender)
 
-    profile_check = profiles_mod.check_profile(_current_project(_state.get("resolve")), profile)
+    profile_check = profiles_mod.check_profile(
+        _render_options_project(_state.get("resolve")), profile)
     if profile_error:
         profile_check["status"] = "error"
         profile_check["message"] = profile_error
@@ -1177,7 +1279,7 @@ def handle_check_output_profile(params):
     if not resolve:
         setup_resolve_env()
         resolve = connect_to_resolve()
-        _state["resolve"] = resolve
+        _set_resolve(resolve)
     check, estimated, space_error = _profile_check_and_estimate(profile, resolve)
     cards = _state.get("cards_raw", [])
     selected, force = _selection_from_state()
@@ -1212,12 +1314,10 @@ def handle_render_options(params):
     straight from Resolve, for the profile editor."""
     if proxy_mod is None or profiles_mod is None:
         raise RuntimeError("Transcode module not loaded")
-    setup_resolve_env()
-    resolve = connect_to_resolve()
+    resolve = _live_resolve()
     if not resolve:
         raise ConnectionError("Open DaVinci Resolve to list its codecs.")
-    _state["resolve"] = resolve
-    project = _current_project(resolve)
+    project = _render_options_project(resolve)
     if project is None:
         raise ConnectionError("Open a project in DaVinci Resolve to list its codecs.")
     formats = profiles_mod.list_render_options(
