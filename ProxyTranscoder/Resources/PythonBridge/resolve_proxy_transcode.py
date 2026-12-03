@@ -36,7 +36,6 @@ import logging
 import time
 from pathlib import Path
 from collections import defaultdict
-from dataclasses import dataclass, field
 from typing import Optional, List, Tuple, Dict
 from datetime import datetime, timedelta
 
@@ -89,6 +88,27 @@ from output_profiles import (
 # Is a proxy file finished, and how long is it? (see proxy_verify.py)
 from proxy_verify import probe_proxy, duration_matches, fps_matches
 
+# Shared constants, sanitize_label and the dataclasses (see models.py), and the
+# Resolve connection / render loop (see resolve_backend.py). Everything is
+# re-exported here so existing ``resolve_proxy_transcode.X`` users keep working.
+import models as _models
+import resolve_backend as _resolve_backend
+from models import *  # noqa: F401,F403
+from models import (  # private names * doesn't carry
+    _CATCH_ALL_EXCLUDED_EXTENSIONS, _SANITIZE_ALLOWED, _SANITIZE_WS_RUN,
+    _SANITIZE_CTRL, _SANITIZE_MAX_LEN,
+)
+from resolve_backend import *  # noqa: F401,F403
+from resolve_backend import (  # private names * doesn't carry
+    _current_project_name, _reopen_project, _NTSC_BASES, _format_resolve_fps,
+    _set_setting, _TIMELINE_FPS_TOLERANCE, _read_timeline_fps,
+    _apply_timeline_settings, _create_source_timeline, _select_premiere_preset,
+    _staging_dir_name, _clear_staging, _item_name, _embedded_audio_channels,
+    _apply_audio_mapping, _timeline_item_path, _set_item_lut, _names_text,
+    _apply_luts, _aspect_differs, _apply_pad_scaling, _open_render_project,
+    _media_by_stem, _delete_xml, _post_render_cleanup,
+)
+
 # ============================================================================
 # LOGGING
 # ============================================================================
@@ -96,85 +116,7 @@ from proxy_verify import probe_proxy, duration_matches, fps_matches
 log = logging.getLogger("proxy-transcode")
 
 
-# ============================================================================
-# CAMERA DETECTION (delegated to detectors.py)
-# ============================================================================
 
-# Legacy CAMERA_STRUCTURES dict preserved for reference and backward compatibility
-# with any code that checks `cam_type in CAMERA_STRUCTURES` to identify generic types.
-CAMERA_STRUCTURES = {
-    "Canon_MXF": {"extensions": {".mxf"}},
-    "Canon_CRM": {"extensions": {".crm"}},
-    "Canon_MP4": {"extensions": {".mp4"}},
-    "ARRI": {"extensions": {".mxf", ".ari", ".mov"}},
-    "Sony": {"extensions": {".mp4", ".mxf"}},
-    "RED": {"extensions": {".r3d"}},
-    "Blackmagic": {"extensions": {".braw"}},
-}
-
-# Video extensions we process
-VIDEO_EXTENSIONS = {
-    ".mxf", ".mp4", ".mov", ".r3d", ".braw", ".ari",
-    ".crm", ".rmf", ".dng", ".nev",
-}
-
-# Catch-all for real video no camera detector claims (scan_input_folder): the
-# clip still gets proxied, but its card is "Unidentified" and always needs the
-# user to name the camera before reorganize will move it. .dng is NOT caught
-# here — a bare .dng is a still or a CinemaDNG frame, handled by the photo
-# rules and the unclassified-media net, never as a clip.
-UNIDENTIFIED_CAMERA_TYPE = "Unknown"
-UNIDENTIFIED_LABEL = "Unidentified"
-UNIDENTIFIED_REVIEW_REASON = "unidentified-camera"
-_CATCH_ALL_EXCLUDED_EXTENSIONS = frozenset({".dng"})
-
-# Extensions to skip (audio-only, sidecar, system files)
-# Note: Photo extensions removed — now handled by PhotoDetector in detectors.py
-SKIP_EXTENSIONS = {
-    ".wav", ".bwf", ".xml", ".xmp", ".srt", ".ale",
-    ".bin", ".cif", ".mif", ".thm", ".ds_store",
-}
-
-# Minimum clip duration in seconds to not be considered a phantom clip
-MIN_CLIP_DURATION_SEC = 1.0
-
-
-# ============================================================================
-# LABEL SAFETY (Phase 0 — findings #6 #7 #16 #60)
-# ============================================================================
-
-# Generic ecosystem / brand tokens that the detectors emit when they cannot
-# resolve a specific camera model. These are NOT safe to use as a model-folder
-# name (we don't actually know the body), so a card whose label is one of these
-# must be routed to user review rather than auto-moved into Videos/{model}/.
-#
-# Enumerated from detectors.py: every camera_type the detectors set, plus the
-# bare "Canon" token used in the Canon raw-string fallback gates, and "Photo".
-GENERIC_ECOSYSTEM_LABELS = frozenset({
-    "RED",
-    "Blackmagic",
-    "Canon",
-    "Canon_MXF",
-    "Canon_MP4",
-    "Canon_CRM",
-    "Sony",
-    "ARRI",
-    # Apple device recording whose model is neither iPhone nor iPad (a Mac
-    # screen capture, unknown device). "iPhone"/"iPad" themselves are REAL
-    # routing labels (Videos/iPhone, iPhone_Proxy), not generic tokens.
-    "Apple",
-    # Header-marker brands whose model wasn't found (Phase 2 detectors).
-    "DJI",
-    "Panasonic",
-    "GoPro",
-    "Nikon",
-    "Atomos",
-    "Photo",
-    "Unknown",
-    "Unknown_Recorder",
-    # Catch-all video no detector claimed.
-    "Unidentified",
-})
 
 # Scan-time subtree-drop warnings (finding #47). os.walk swallows directory
 # listing errors (permission denied, I/O error on a flaky drive) and silently
@@ -205,240 +147,6 @@ def get_scan_in_camera_proxies() -> List[dict]:
         for folder, info in sorted(_LAST_SCAN_IN_CAMERA_PROXIES.items())
     ]
 
-
-# Characters allowed in a sanitized path-component label.
-_SANITIZE_ALLOWED = re.compile(r'[^A-Za-z0-9 _.+\-]')
-_SANITIZE_WS_RUN = re.compile(r'\s+')
-_SANITIZE_CTRL = re.compile(r'[\x00-\x1f\x7f]')
-_SANITIZE_MAX_LEN = 40
-
-
-def sanitize_label(label: Optional[str], fallback: str) -> str:
-    """Sanitize a camera/recorder model label for use as a filesystem path
-    component. Header/metadata/Resolve-derived labels are untrusted and must
-    never become a literal folder name without passing through here.
-
-    Rules (findings #6 #7 #16 #60):
-      - None/empty (after processing) → return fallback.
-      - Remove path separators / traversal: '/', '\\', ':', and any '..'.
-      - Strip ASCII control chars; collapse internal whitespace runs to '_'.
-      - Restrict to charset [A-Za-z0-9 _.+-]; drop anything else.
-      - Convert remaining spaces to '_'. Trim leading/trailing '._- '.
-      - Cap length to 40 chars.
-      - Empty result → return fallback.
-    """
-    if label is None:
-        return fallback
-
-    s = str(label)
-
-    # Strip ASCII control characters first.
-    s = _SANITIZE_CTRL.sub('', s)
-
-    # Remove path separators and traversal sequences. Order matters: drop the
-    # separators, then collapse any '..' runs so e.g. "a/../b" cannot escape.
-    s = s.replace('/', '').replace('\\', '').replace(':', '')
-    while '..' in s:
-        s = s.replace('..', '')
-
-    # Collapse internal whitespace runs to a single '_'.
-    s = _SANITIZE_WS_RUN.sub('_', s)
-
-    # Restrict to the safe charset (drop anything else).
-    s = _SANITIZE_ALLOWED.sub('', s)
-
-    # Any remaining spaces (none should survive the WS collapse, but be safe).
-    s = s.replace(' ', '_')
-
-    # Trim leading/trailing dot/underscore/hyphen/space.
-    s = s.strip('._- ')
-
-    # Cap length, then re-trim in case the cut landed on a trim char.
-    if len(s) > _SANITIZE_MAX_LEN:
-        s = s[:_SANITIZE_MAX_LEN].strip('._- ')
-
-    if not s:
-        return fallback
-    return s
-
-
-# ============================================================================
-# DATA CLASSES
-# ============================================================================
-
-@dataclass
-class MediaClip:
-    """A single media file discovered on a card."""
-    path: str
-    filename: str
-    extension: str
-    card_id: str           # e.g., "A001", "B005" (extracted from filename)
-    camera_type: str       # e.g., "ARRI", "Sony", "Canon_MXF"
-    card_folder: str       # the folder this was found in
-    # Detection evidence from evidence-fusion architecture
-    detection: Optional[CameraDetectionResult] = None
-    # Detection-confidence propagation (Phase 0 — findings #1 #15 #16 #23 #31)
-    detection_confidence: str = "inferred"
-    detection_candidates: List[Tuple[str, str]] = field(default_factory=list)
-    conflict_reason: Optional[str] = None
-    # Populated after Resolve import:
-    width: Optional[int] = None
-    height: Optional[int] = None
-    fps: Optional[float] = None
-    audio_channels: Optional[int] = None
-    codec: Optional[str] = None
-    duration_sec: Optional[float] = None
-    is_phantom: bool = False
-    # Existing-proxy state for this clip, set by _detect_existing_proxies:
-    # "ok" (a finished proxy of the right length), "bad" (a same-name file
-    # that's unfinished, too short, too small or stale; replaced at render
-    # start) or "missing". Only clips that aren't "ok" are rendered.
-    proxy_state: str = "missing"
-    proxy_problem: Optional[str] = None
-    # True once preflight's Resolve import matched and read this clip (the
-    # bridge caches those reads per (path, mtime, size)).
-    resolve_props_read: bool = False
-
-
-@dataclass
-class CardInfo:
-    """A detected camera card with all its clips."""
-    card_id: str           # e.g., "A001"
-    camera_type: str       # e.g., "ARRI", "Canon_MXF"
-    camera_label: str      # user-friendly: "AlexaMini", "C300Mk3"
-    card_folder: str       # path to the card folder
-    clips: List[MediaClip] = field(default_factory=list)
-    already_proxied: bool = False   # True if all clips have existing proxies
-    proxied_count: int = 0          # Number of clips with a usable proxy
-    proxy_bad_count: int = 0        # Clips whose same-name proxy is unusable
-    # Detection evidence aggregated from clips
-    detection: Optional[CameraDetectionResult] = None
-    # Card identity collision tracking (Phase 2)
-    offload_index: Optional[int] = None
-    collision_warning: Optional[str] = None
-    # Proxy status (Phase 3): "none", "partial", "complete"
-    proxy_status: str = "none"
-    proxy_folder: Optional[str] = None
-    # Per-card proxy disambiguation (Phase 4 — findings #24 #46 #49).
-    # When two distinct cards would otherwise resolve to the SAME camera-type
-    # "_Proxy" folder, each is assigned a unique subfolder name here so their
-    # proxies cannot overwrite each other and a partial cleanup of one cannot
-    # delete another card's proxies. None = the base "_Proxy" folder is already
-    # unique to this card (the common case) and no subfolder is used.
-    proxy_subfolder: Optional[str] = None
-    # Needs-review gate (Phase 0 — findings #1 #15 #16 #17 #23 #31)
-    # When True the engine refuses to auto-route this card during reorganize;
-    # it is surfaced for user assignment instead of moving irreplaceable media.
-    needs_review: bool = False
-    review_reason: str = ""
-    suggested_label: str = ""
-    candidates: List[Tuple[str, str]] = field(default_factory=list)
-    # User-assignment override (Phase 5). Set True when the user explicitly
-    # confirmed routing a card that was blocked for a NON-identity safety reason
-    # (e.g. unclassified-media). Lets the planner honor an explicit override of
-    # a content-hazard block while still defaulting to fail-safe.
-    assignment_confirmed: bool = False
-    # Per-card shoot-date override from a user assignment ("YYYYMMDD"), or the
-    # reason the supplied date was rejected (the card is then blocked rather
-    # than filed under a date the user didn't ask for).
-    date_override: Optional[str] = None
-    date_override_error: Optional[str] = None
-    # Scan-time (or post-preflight) identity, before any user assignment:
-    # every apply_card_assignments call restores it first, so withdrawing a
-    # label or date puts the card back exactly as detection left it.
-    _orig_identity: Optional[dict] = field(default=None, repr=False)
-    # The folder the user scanned. Proxy routing never walks above it
-    # (_find_camera_type_folder), whichever caller derives the proxy dir.
-    scan_root: Optional[str] = None
-
-    @property
-    def clip_count(self) -> int:
-        return len(self.clips)
-
-
-@dataclass
-class TimelineSpec:
-    """A group of clips with identical specs for one timeline."""
-    card_id: str
-    camera_label: str
-    width: int
-    height: int
-    fps: float
-    audio_channels: int
-    clips: List[MediaClip] = field(default_factory=list)
-    is_mixed: bool = False  # True if card had multiple specs
-    camera_folder: str = ""  # Path to the camera type folder for output routing
-    # Card identity carried through so render derives the SAME card-scoped proxy
-    # dir as detection/cleanup (findings #24 #46 #49).
-    card_folder: str = ""    # the card/offload folder this spec came from
-    offload_index: Optional[int] = None  # set when this card_id collided
-    # Pre-assigned proxy-disambiguation subfolder (mirrors CardInfo.proxy_subfolder).
-    proxy_subfolder: Optional[str] = None
-    # Final resolved proxy directory for the chosen output_mode/output_base,
-    # set by _finalize_spec_proxy_dirs() at render time so render uses exactly
-    # the directory detection/cleanup target.
-    proxy_dir: str = ""
-    # True when proxy_dir came from prepare_render(), i.e. from the card's own
-    # derive_proxy_dir() over the FULL card set for the chosen mode. Render
-    # then keeps it: re-deciding subfolders from only the clips being
-    # rendered could drop a subfolder and write into another card's folder.
-    proxy_dir_final: bool = False
-
-    @property
-    def timeline_name(self) -> str:
-        # Include camera label to avoid collisions (e.g., Alexa Mini C001 vs C500Mk2 C001)
-        label = self.camera_label.replace(' ', '_') if self.camera_label else "Unknown"
-        if self.is_mixed:
-            return f"{label}_{self.card_id}_{self.width}x{self.height}_{self.fps}fps_{self.audio_channels}ch"
-        return f"{label}_{self.card_id}"
-
-    @property
-    def suggested_bitrate(self) -> int:
-        """Auto-suggest bitrate based on resolution and frame rate."""
-        return auto_bitrate_kbps(self.width, self.height, self.fps)
-
-
-@dataclass
-class RenderResult:
-    """Result of a single render job."""
-    timeline_name: str
-    card_id: str
-    camera_label: str
-    output_dir: str
-    source_clip_count: int
-    output_clip_count: int = 0
-    success: bool = False
-    error: Optional[str] = None
-    duration_sec: float = 0
-    xml_files_cleaned: int = 0
-    # Render settings Resolve refused for this job (audio codec, bitrate...).
-    # The job still rendered; these are surfaced so it isn't silent.
-    warnings: List[str] = field(default_factory=list)
-    # Clips whose proxy is missing or failed verification after the render,
-    # as "filename: problem". The next run renders exactly these again.
-    failed_clips: List[str] = field(default_factory=list)
-    _expected_stems: Optional[set] = field(default=None, repr=False)
-    # The clips this job rendered; post-render verification checks each one's
-    # proxy (finished container, right length).
-    _expected_clips: Optional[List["MediaClip"]] = field(default=None, repr=False)
-    # Extension(s) this job's profile writes. Post-render verification counts
-    # only these, so a leftover file from another profile can't pass as output.
-    _output_extensions: Optional[frozenset] = field(default=None, repr=False)
-    # The output profile this job rendered with (file name prefix/suffix).
-    _profile: Optional[OutputProfile] = field(default=None, repr=False)
-    # Set when the profile renames proxies: Resolve wrote source-named files
-    # into this private staging folder inside output_dir, and post-render
-    # verification moves each verified one to {prefix}{stem}{suffix}{ext}.
-    _staging_dir: Optional[str] = field(default=None, repr=False)
-    # True when the job exported audio, so a proxy of a clip with audio that
-    # came out with no sound track is flagged. False (unknown) skips the check.
-    _export_audio: bool = field(default=False, repr=False)
-    # force_rerender job: an existing proxy must not count as this render's
-    # output. With staging (the norm) only staged files are looked at; without
-    # it, files older than _render_started_at are rejected.
-    _force_rerender: bool = field(default=False, repr=False)
-    # time.time() right before StartRendering.
-    _render_started_at: Optional[float] = field(default=None, repr=False)
 
 
 # ============================================================================
@@ -473,13 +181,6 @@ def extract_card_id_from_filename(filename: str) -> Optional[str]:
     if match:
         return match.group(1).upper().replace('_', '')
     return None
-
-
-# Panasonic P2: CONTENTS/ subfolders that hold the card's non-video parts.
-# They belong to the P2 card (VIDEO is the only one transcoded): AUDIO holds
-# per-channel audio MXF essence (never a video card), CLIP the clip XML, ICON
-# thumbnails (.BMP), PROXY in-camera proxies and VOICE voice memos.
-P2_COMPANION_DIRS = frozenset({"AUDIO", "CLIP", "ICON", "PROXY", "VOICE"})
 
 
 def _p2_card_root(file_path: Path) -> Optional[Path]:
@@ -570,6 +271,15 @@ def _find_card_folder(file_path: str, cam_type: str) -> str:
         # / R1 XF-AVC video reels) — either marks the card folder.
         for parent in fp.parents:
             if (parent / "DCIM").exists() or (parent / "XFVC").exists():
+                return str(parent)
+        return str(fp.parent)
+
+    if cam_type == "Nikon":
+        # Nikon Z bodies write .MOV/.NEV into DCIM/1xxNZ…/ beside the NEF/JPG
+        # stills and a NIKON/ folder: the card root (the folder holding DCIM/)
+        # is the card, so stills, video and the card's _Reports move as one.
+        for parent in fp.parents:
+            if (parent / "DCIM").exists():
                 return str(parent)
         return str(fp.parent)
 
@@ -868,6 +578,14 @@ def scan_input_folder(input_path: str) -> List[CardInfo]:
                 if canon_match:
                     card_id = canon_match.group(1).upper().replace('_', '')
                     break
+        if (card_id is None and detection.camera_type == "Nikon"
+                and Path(card_folder) != fp.parent
+                and (Path(card_folder) / "DCIM").is_dir()):
+            # Nikon DCIM card: every DCIM/1xxNZ…/ counter folder belongs to
+            # the one card root, so key the card on the root's name (a card
+            # with 100NZ8 + 101NZ8 stays ONE card, not two on one folder).
+            cleaned = re.sub(r'[^A-Za-z0-9]+', '', Path(card_folder).name).upper()
+            card_id = (cleaned or Path(card_folder).name.upper())[:32] or None
         if card_id is None:
             # Last resort: derive the card_id from the immediate parent folder
             # name. Do NOT truncate to 4 chars (finding #76) — distinct parents
@@ -1666,80 +1384,6 @@ def _check_subtree_purity(root: str, allowed_media: frozenset) -> Optional[str]:
 
 # Log schema version for the durable transactional reorganize log.
 REORG_LOG_VERSION = 2
-
-
-class ReorgCancelled(Exception):
-    """Raised internally when a reorganize is cancelled between moves."""
-    pass
-
-
-@dataclass
-class ReorgMove:
-    """A single move operation in a reorganization plan."""
-    source: str          # absolute path to source folder (card folder or audio folder)
-    destination: str     # absolute path to destination folder
-    media_type: str      # "video" or "audio"
-    camera_model: str    # e.g., "C400", "833"
-    reel: str            # e.g., "B001", "Sound Roll 001"
-    date: str            # YYYYMMDD
-    file_count: int      # number of files in the folder tree
-
-
-@dataclass
-class ReorgConflict:
-    """A destination collision in a reorganization plan."""
-    move_indices: List[int]      # Indices of moves that collide
-    destination: str             # The contested destination path
-    conflict_type: str           # "duplicate_card", "duplicate_report", "cross_type"
-
-
-@dataclass
-class ReorgPlan:
-    """Complete reorganization plan."""
-    job_name: str
-    root_path: str       # where the reorganized structure will be created
-    scan_path: str = ""  # original input path — used for cleanup walk root
-    moves: List[ReorgMove] = field(default_factory=list)
-    warnings: List[str] = field(default_factory=list)
-    conflicts: List[ReorgConflict] = field(default_factory=list)
-    # Cards the engine refuses to auto-route (Phase 0 — findings #1 #15 #16
-    # #17 #23 #31). Each item is a dict (see _make_review_item). Swift surfaces
-    # these and requires explicit user assignment before they can be moved.
-    needs_review: List[dict] = field(default_factory=list)
-    # Destination collisions blocked from execution (duplicate_card / cross_type).
-    # The colliding moves are excluded from .moves; entries describe what was
-    # blocked so the UI can ask the user to disambiguate (finding #23).
-    blocked: List[dict] = field(default_factory=list)
-
-    def to_dict(self) -> dict:
-        return {
-            "job_name": self.job_name,
-            "root_path": self.root_path,
-            "scan_path": self.scan_path,
-            "moves": [
-                {
-                    "source": m.source,
-                    "destination": m.destination,
-                    "media_type": m.media_type,
-                    "camera_model": m.camera_model,
-                    "reel": m.reel,
-                    "date": m.date,
-                    "file_count": m.file_count,
-                }
-                for m in self.moves
-            ],
-            "warnings": self.warnings,
-            "conflicts": [
-                {
-                    "move_indices": c.move_indices,
-                    "destination": c.destination,
-                    "conflict_type": c.conflict_type,
-                }
-                for c in self.conflicts
-            ],
-            "needs_review": self.needs_review,
-            "blocked": self.blocked,
-        }
 
 
 def _looks_like_job_name(name: str) -> bool:
@@ -2914,6 +2558,94 @@ def _unidentified_card_layout(cards: List[CardInfo]):
     return riders, ancestors
 
 
+# A clip-filename date this far from the card's dated ancestor folder is not a
+# plausible "shot just after midnight" drift: it is a camera whose clock was
+# never set or was reset (Sony Venice 2 bodies boot at 2022-01-01).
+_CLOCK_RESET_THRESHOLD_DAYS = 90
+
+
+def _date_gap_days(a: str, b: str) -> Optional[int]:
+    """Absolute day difference between two YYYYMMDD strings (None if invalid)."""
+    try:
+        da = datetime.strptime(a, "%Y%m%d")
+        db = datetime.strptime(b, "%Y%m%d")
+    except (TypeError, ValueError):
+        return None
+    return abs((da - db).days)
+
+
+def _select_card_date(card: CardInfo, card_path: Path
+                      ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """The card's AUTOMATIC shoot date (ignores a user date override), plus the
+    two signals it came from: ``(date, clip_date, ancestor_date)``.
+
+    DATE SELECTION PRIORITY (findings #18 #19 #32 #33 #34 #39 #43 #63 #64).
+    Clips are the authoritative signal (many corroborating data points), so
+    they win over ancestor folder names:
+      (a) earliest VALID clip-filename date after outlier removal
+      (b) else a VALID ancestor folder-name date (nearest wins)
+      (c) else the EARLIEST file mtime across ALL clips on the card
+    A clip/ancestor disagreement is reported by build_reorganize_plan (a
+    clock-reset warning past _CLOCK_RESET_THRESHOLD_DAYS), never acted on.
+    """
+    clip_date = _extract_date_from_clip_filenames(card.clips)
+    ancestor_date = _extract_date_from_ancestors(card_path)
+    date = clip_date or ancestor_date
+    if clip_date and ancestor_date and ancestor_date != clip_date:
+        log.info("Date disagreement for card %s: clip=%s ancestor=%s "
+                 "(using clip date)", card.card_id, clip_date, ancestor_date)
+    if not date:
+        # Last resort: earliest file modification time across ALL clips
+        # (not clips[0], which is traversal-order-dependent — finding #34).
+        mtimes = []
+        for _clip in card.clips:
+            try:
+                mtimes.append(os.path.getmtime(_clip.path))
+            except OSError:
+                pass
+        if mtimes:
+            date = datetime.fromtimestamp(min(mtimes)).strftime('%Y%m%d')
+    return date, clip_date, ancestor_date
+
+
+# DCIM folder names are camera-generated counters + a brand/model tag
+# (100CANON, 100MSDCF, 118NZ7_2, 100GOPRO, 100MEDIA) and restart on every
+# card, so two DCIM cards sharing one is NOT evidence of two offloads of the
+# same card (unlike a cinema reel such as A001).
+_DCIM_STYLE_CARD_ID = re.compile(r'^\d{3}[A-Z0-9_]{3,8}$')
+
+
+def _is_dcim_style_card(card: CardInfo) -> bool:
+    """True when the card's identity comes from a generic DCIM folder name, or
+    its clips live under a ``DCIM/`` folder."""
+    cid = (card.card_id or "").upper()
+    if cid == "DCIM" or _DCIM_STYLE_CARD_ID.match(cid):
+        return True
+    for clip in card.clips:
+        if any(part.upper() == "DCIM" for part in Path(clip.path).parent.parts):
+            return True
+    return False
+
+
+def _dcim_offloads_on_distinct_dates(group: List[CardInfo]) -> bool:
+    """True when every card in a same-identity group is DCIM-style and each has
+    its own (known, user-or-automatic) shoot date: their destinations land in
+    different date folders, so they are distinct days, not duplicate offloads.
+    Any same date, unknown date, or cinema-style card keeps the block."""
+    if len(group) < 2 or not all(_is_dcim_style_card(c) for c in group):
+        return False
+    dates = []
+    for c in group:
+        if getattr(c, "date_override_error", None):
+            return False
+        d = getattr(c, "date_override", None) or \
+            _select_card_date(c, Path(c.card_folder))[0]
+        if not d:
+            return False
+        dates.append(d)
+    return len(set(dates)) == len(dates)
+
+
 def build_reorganize_plan(
     input_path: str,
     cards: List[CardInfo],
@@ -3000,9 +2732,17 @@ def build_reorganize_plan(
     unid_riders, unid_ancestors = _unidentified_card_layout(cards)
 
     _identity_groups: Dict[Tuple[str, str], int] = defaultdict(int)
+    _identity_members: Dict[Tuple[str, str], List[CardInfo]] = defaultdict(list)
     for _c in cards:
         if not getattr(_c, "needs_review", False) and id(_c) not in unid_riders:
             _identity_groups[(_c.camera_type, _c.card_id)] += 1
+            _identity_members[(_c.camera_type, _c.card_id)].append(_c)
+    # DCIM cards that share only a generic DCIM folder name (100CANON,
+    # 118NZ7_2...) but were shot on different days route normally; a true
+    # destination collision is still caught by the duplicate-destination net.
+    for _key, _members in _identity_members.items():
+        if _identity_groups[_key] > 1 and _dcim_offloads_on_distinct_dates(_members):
+            _identity_groups[_key] = 1
 
     # --- Video cards ---
     for card in cards:
@@ -3080,45 +2820,35 @@ def build_reorganize_plan(
         # The card ID is authoritative because it comes from the camera itself.
         reel = card.card_id
 
-        # DATE SELECTION PRIORITY (findings #18 #19 #32 #33 #34 #39 #43 #63 #64).
-        # Compute the card's date ONCE here; it is reused for BOTH the video
-        # move and the card's report move below so they never split across
-        # different /YYYYMMDD/ folders (finding #39).
-        #
-        # Clips are the authoritative signal (many corroborating data points),
-        # so they win over ancestor folder names:
-        #   (a) earliest VALID clip-filename date after outlier removal
-        #   (b) else a VALID ancestor folder-name date (nearest wins)
-        #   (c) else the EARLIEST file mtime across ALL clips on the card
-        clip_date = _extract_date_from_clip_filenames(card.clips)
-        ancestor_date = _extract_date_from_ancestors(card_path)
+        # Shoot date, computed ONCE here and reused for BOTH the video move
+        # and the card's report move so they never split across different
+        # /YYYYMMDD/ folders (finding #39). See _select_card_date.
+        date, clip_date, ancestor_date = _select_card_date(card, card_path)
 
-        if clip_date:
-            date = clip_date
-            # Surface (but do not act on) a clip/ancestor disagreement — the
-            # clip date is preferred because it is camera-authoritative.
-            if ancestor_date and ancestor_date != clip_date:
-                log.info(
-                    "Date disagreement for card %s: clip=%s ancestor=%s "
-                    "(using clip date)",
-                    card.card_id, clip_date, ancestor_date,
-                )
-        elif ancestor_date:
-            date = ancestor_date
-        else:
-            date = None
-
-        if not date:
-            # Last resort: earliest file modification time across ALL clips
-            # (not clips[0], which is traversal-order-dependent — finding #34).
-            mtimes = []
-            for _clip in card.clips:
-                try:
-                    mtimes.append(os.path.getmtime(_clip.path))
-                except OSError:
-                    pass
-            if mtimes:
-                date = datetime.fromtimestamp(min(mtimes)).strftime('%Y%m%d')
+        # Camera clock-reset check: a clip-filename date far from the dated
+        # shoot-day folder the card sits in (Venice 2 cards stamped 220101
+        # inside 20261028/) is surfaced with the folder date as a suggestion.
+        # The clip date still wins unless the user sets a date override.
+        if (clip_date and ancestor_date and not getattr(card, "date_override", None)
+                and not getattr(card, "date_override_error", None)):
+            gap = _date_gap_days(clip_date, ancestor_date)
+            if gap is not None and gap > _CLOCK_RESET_THRESHOLD_DAYS:
+                def _fmt(d):
+                    return f"{d[:4]}-{d[4:6]}-{d[6:]}"
+                plan.date_warnings.append({
+                    "source": card.card_folder,
+                    "card_id": card.card_id,
+                    "camera_label": card.camera_label,
+                    "detected_date": clip_date,
+                    "suggested_date": ancestor_date,
+                    "reason": (f"Camera clock may be reset ({_fmt(clip_date)}) "
+                               f"— folder date is {_fmt(ancestor_date)}"),
+                })
+                plan.warnings.append(
+                    f"Card '{card.card_id}' ({card.camera_label}): clip dates "
+                    f"say {_fmt(clip_date)} but it sits in a {_fmt(ancestor_date)} "
+                    f"folder — camera clock may be reset. Set the date to "
+                    f"{_fmt(ancestor_date)} if that is the shoot day.")
 
         if getattr(card, "date_override_error", None):
             plan.blocked.append({
@@ -3161,13 +2891,20 @@ def build_reorganize_plan(
         camera_dir = _template_dir(root, folder_template, "Videos", camera_model, date)
         dest = camera_dir / folder_name
 
+        # Already where it belongs (a re-run on an organized tree): nothing to
+        # move. Counted so the UI can say "N already organized" instead of
+        # reporting it as a self-nested block. Companions still get checked.
+        card_in_place = os.path.normpath(str(card_path)) == os.path.normpath(str(dest))
+        if card_in_place:
+            plan.already_organized_count += 1
+
         # SAFETY GATE (finding #67): never plan a move whose destination is
         # nested inside the source (or vice versa). This happens when the scanned
         # input IS a single flat card folder and anti-nesting sets root ==
         # input_dir == card_path, making dest = card_path/date/Videos/... — an
         # os.rename of a folder into its own subtree fails with EINVAL mid-run
         # and pollutes the card with empty scaffold dirs. Block it for the user.
-        if _is_self_nested_move(card_path, dest):
+        if not card_in_place and _is_self_nested_move(card_path, dest):
             plan.blocked.append({
                 "source": str(card_path),
                 "destination": str(dest),
@@ -3187,18 +2924,33 @@ def build_reorganize_plan(
             )
             continue
 
-        file_count = _count_files_in_tree(str(card_path), count_cache)
+        card_move_idx: Optional[int] = None
+        if not card_in_place:
+            card_move_idx = len(plan.moves)
+            plan.moves.append(ReorgMove(
+                source=str(card_path),
+                destination=str(dest),
+                media_type="video",
+                camera_model=camera_model,
+                reel=reel,
+                date=date,
+                file_count=_count_files_in_tree(str(card_path), count_cache),
+            ))
 
-        card_move_idx = len(plan.moves)
-        plan.moves.append(ReorgMove(
-            source=str(card_path),
-            destination=str(dest),
-            media_type="video",
-            camera_model=camera_model,
-            reel=reel,
-            date=date,
-            file_count=file_count,
-        ))
+        def _add_companion(source: Path, destination: Path) -> None:
+            if os.path.normpath(str(source)) == os.path.normpath(str(destination)):
+                return  # already beside its card in the organized tree
+            if card_move_idx is not None:
+                companion_of[len(plan.moves)] = card_move_idx
+            plan.moves.append(ReorgMove(
+                source=str(source),
+                destination=str(destination),
+                media_type="video",
+                camera_model=camera_model,
+                reel=reel,
+                date=date,
+                file_count=_count_files_in_tree(str(source), count_cache),
+            ))
 
         # Look for associated report folders (ShotPut, Silverstack, etc.)
         # Only move the card-level report (sibling of the card folder itself).
@@ -3207,17 +2959,7 @@ def build_reorganize_plan(
         reports_folder = card_path.parent / f"{card_path.name}_Reports"
         if reports_folder.is_dir():
             # Rename report folder to match the cleaned card name
-            report_dest = camera_dir / f"{folder_name}_Reports"
-            companion_of[len(plan.moves)] = card_move_idx
-            plan.moves.append(ReorgMove(
-                source=str(reports_folder),
-                destination=str(report_dest),
-                media_type="video",
-                camera_model=camera_model,
-                reel=reel,
-                date=date,
-                file_count=_count_files_in_tree(str(reports_folder), count_cache),
-            ))
+            _add_companion(reports_folder, camera_dir / f"{folder_name}_Reports")
 
         # In-camera proxies offloaded beside the card (e.g. the proxy SD card
         # of a C400 in `CanonF_0001_InCamProxy`) ride along into the same
@@ -3230,17 +2972,8 @@ def build_reorganize_plan(
                 pf_name = folder_name + pf.name[len(card_path.name):]
             else:
                 pf_name = f"{folder_name}_InCamProxy"
-            companion_of[len(plan.moves)] = card_move_idx
             proxy_companion_sources.append(str(pf))
-            plan.moves.append(ReorgMove(
-                source=str(pf),
-                destination=str(camera_dir / pf_name),
-                media_type="video",
-                camera_model=camera_model,
-                reel=reel,
-                date=date,
-                file_count=_count_files_in_tree(str(pf), count_cache),
-            ))
+            _add_companion(pf, camera_dir / pf_name)
 
     # --- Unclassified-media safety net (finding #15) ---
     # Folders holding video / unknown media that no detected card covers must be
@@ -3425,20 +3158,25 @@ def build_reorganize_plan(
             reel = af["reel"]
         dest = audio_dir / dest_name
 
-        plan.moves.append(ReorgMove(
-            source=af["path"],
-            destination=str(dest),
-            media_type="audio",
-            camera_model=recorder_model,
-            reel=reel,
-            date=date,
-            file_count=af["file_count"],
-        ))
+        # Already in its organized spot (re-run): counted, not moved.
+        if os.path.normpath(af["path"]) == os.path.normpath(str(dest)):
+            plan.already_organized_count += 1
+        else:
+            plan.moves.append(ReorgMove(
+                source=af["path"],
+                destination=str(dest),
+                media_type="audio",
+                camera_model=recorder_model,
+                reel=reel,
+                date=date,
+                file_count=af["file_count"],
+            ))
 
         # Audio report folders — sibling of the audio card folder only
         reports_folder = audio_path.parent / f"{audio_path.name}_Reports"
-        if reports_folder.is_dir():
-            report_dest = audio_dir / reports_folder.name
+        report_dest = audio_dir / reports_folder.name
+        if (reports_folder.is_dir()
+                and os.path.normpath(str(reports_folder)) != os.path.normpath(str(report_dest))):
             plan.moves.append(ReorgMove(
                 source=str(reports_folder),
                 destination=str(report_dest),
@@ -3476,6 +3214,9 @@ def build_reorganize_plan(
         photo_dir = _template_dir(root, folder_template, "Photos", camera_model, date)
         dest = photo_dir / photo_path.name
 
+        if os.path.normpath(pf_info["path"]) == os.path.normpath(str(dest)):
+            plan.already_organized_count += 1
+            continue
         plan.moves.append(ReorgMove(
             source=pf_info["path"],
             destination=str(dest),
@@ -4141,29 +3882,6 @@ def _cleanup_undo_scaffolding(reversible: List[dict], reorg_root: str) -> None:
 # PRE-FLIGHT CHECKS
 # ============================================================================
 
-@dataclass
-class PreflightResult:
-    """Result of pre-flight validation."""
-    ok: bool = True
-    warnings: List[str] = field(default_factory=list)
-    errors: List[str] = field(default_factory=list)
-    disk_space_needed_gb: float = 0
-    disk_space_available_gb: float = 0
-    estimated_render_time_min: float = 0
-    skipped_cards: List[dict] = field(default_factory=list)  # Cards skipped due to complete proxies
-    # The insufficient-space error, also in `errors`. Kept separately so the app
-    # can recompute it when the output profile (and so the estimate) changes.
-    space_error: Optional[str] = None
-    clips_to_render: int = 0     # clips without a usable proxy
-    clips_proxied: int = 0       # clips that already have one
-
-    def add_warning(self, msg: str):
-        self.warnings.append(msg)
-
-    def add_error(self, msg: str):
-        self.errors.append(msg)
-        self.ok = False
-
 
 def disk_space_error(needed_gb: float, available_gb: float) -> Optional[str]:
     """The preflight insufficient-space error, or None. Keeps 10% headroom.
@@ -4383,203 +4101,6 @@ def run_preflight_checks(cards: List[CardInfo], output_path: str,
 # RESOLVE INTEGRATION
 # ============================================================================
 
-def setup_resolve_env():
-    """Set up Python path for Resolve scripting API."""
-    api_path = os.environ.get(
-        "RESOLVE_SCRIPT_API",
-        "/Library/Application Support/Blackmagic Design/DaVinci Resolve/Developer/Scripting"
-    )
-    modules = os.path.join(api_path, "Modules")
-    if modules not in sys.path:
-        sys.path.insert(0, modules)
-
-    lib_path = os.environ.get(
-        "RESOLVE_SCRIPT_LIB",
-        "/Applications/DaVinci Resolve/DaVinci Resolve.app/Contents/Libraries/Fusion/fusionscript.so"
-    )
-    lib_dir = os.path.dirname(lib_path)
-    if lib_dir not in sys.path:
-        sys.path.insert(0, lib_dir)
-
-
-def connect_to_resolve():
-    """Connect to running Resolve instance. Returns resolve object or None."""
-    setup_resolve_env()
-    try:
-        import DaVinciResolveScript as dvr
-    except ImportError:
-        log.error(
-            "Cannot import DaVinciResolveScript. "
-            "Ensure Resolve is installed and PYTHONPATH is set."
-        )
-        return None
-
-    resolve = dvr.scriptapp("Resolve")
-    if resolve is None:
-        log.error("Cannot connect to Resolve. Is it running?")
-        return None
-
-    log.info(f"Connected to DaVinci Resolve {resolve.GetVersionString()}")
-    return resolve
-
-
-def read_clip_properties(resolve, clips: List[MediaClip]) -> List[MediaClip]:
-    """
-    Import clips into a temp Resolve project to read their properties,
-    then clean up. Returns clips with populated metadata.
-    """
-    pm = resolve.GetProjectManager()
-    temp_name = f"_proxy_scan_{datetime.now().strftime('%H%M%S')}"
-    # Creating the temp project closes whatever the user had open; remember
-    # it so it can be reopened afterwards instead of leaving them in an empty
-    # project.
-    prev_name = _current_project_name(pm)
-
-    project = pm.CreateProject(temp_name)
-    if not project:
-        log.error("Could not create temp project to scan clips")
-        return clips
-
-    pool = project.GetMediaPool()
-    root = pool.GetRootFolder()
-    pool.SetCurrentFolder(root)
-
-    # Import all clips
-    paths = [c.path for c in clips]
-    imported = pool.ImportMedia(paths)
-
-    if not imported:
-        log.warning("No clips could be imported into Resolve")
-        pm.CloseProject(project)
-        pm.DeleteProject(temp_name)
-        _reopen_project(pm, prev_name, temp_name)
-        return clips
-
-    # Read properties from each imported clip
-    # Build a path → clip mapping for reliable matching (handles duplicate basenames)
-    path_map = {c.path: c for c in clips}
-    filename_map: Dict[str, List[MediaClip]] = defaultdict(list)
-    for c in clips:
-        filename_map[c.filename].append(c)
-
-    for mp_item in imported:
-        props = mp_item.GetClipProperty()
-        if not props:
-            continue
-
-        # Match by full file path first (handles duplicate basenames across offloads)
-        file_path = str(props.get("File Path", ""))
-        clip = path_map.get(file_path)
-        if not clip:
-            # Fall back to filename matching for compatibility
-            item_name = mp_item.GetName()
-            candidates = filename_map.get(item_name, [])
-            if len(candidates) == 1:
-                clip = candidates[0]
-            elif not candidates:
-                # Try stem matching as last resort
-                for key, group in filename_map.items():
-                    if Path(key).stem == Path(item_name).stem and len(group) == 1:
-                        clip = group[0]
-                        break
-        if not clip:
-            continue
-        clip.resolve_props_read = True
-
-        # Parse resolution
-        res = props.get("Resolution", "")
-        if "x" in str(res):
-            parts = str(res).split("x")
-            try:
-                clip.width = int(parts[0].strip())
-                clip.height = int(parts[1].strip())
-            except (ValueError, IndexError):
-                pass
-
-        # Parse frame rate
-        fps_str = str(props.get("FPS", props.get("Video FPS", "")))
-        fps_str = re.sub(r'[^0-9.]', '', fps_str)
-        try:
-            if fps_str:
-                clip.fps = float(fps_str)
-        except ValueError:
-            pass
-
-        # Parse audio channels (keep the scan-time probe value if Resolve
-        # reports none)
-        try:
-            ch = props.get("Audio Ch", props.get("Audio Channels", ""))
-            if ch not in (None, ""):
-                clip.audio_channels = int(str(ch).strip())
-        except (ValueError, TypeError):
-            pass
-
-        # Parse duration
-        try:
-            dur = props.get("Duration", "")
-            # Duration might be in frames or timecode — try frames first
-            frames = props.get("Frames", "")
-            if frames and clip.fps:
-                clip.duration_sec = int(str(frames)) / clip.fps
-            elif dur:
-                # Try parsing as seconds
-                clip.duration_sec = float(str(dur))
-        except (ValueError, TypeError):
-            pass
-
-        # Codec (keep the scan-time probe value if Resolve reports none)
-        codec = str(props.get("Video Codec", props.get("Codec", "")) or "").strip()
-        if codec:
-            clip.codec = codec
-
-        # Camera model from Resolve metadata — add as evidence to detection result.
-        # Use ONLY "Camera Type" (full model like "Canon EOS C400"). Do NOT fall
-        # back to "Camera #": it is a unit designation (often just the letter
-        # "A"/"B"), not a model, and would mislabel cards as A/B/C and route
-        # media into Videos/A/ (finding #16, engine half).
-        camera = props.get("Camera Type", "")
-        if camera:
-            camera_str = str(camera).strip()
-            if clip.detection:
-                # Add Resolve evidence to the detection result
-                improved = _add_resolve_evidence(camera_str, clip.detection)
-                if improved:
-                    clip.camera_type = clip.detection.camera_label
-            elif clip.camera_type in CAMERA_STRUCTURES:
-                # Legacy fallback for clips without detection result
-                clip.camera_type = camera_str
-
-    # Cleanup temp project
-    pool.DeleteClips(imported)
-    pm.CloseProject(project)
-    pm.DeleteProject(temp_name)
-    _reopen_project(pm, prev_name, temp_name)
-
-    return clips
-
-
-def _current_project_name(pm) -> Optional[str]:
-    """Name of Resolve's open project, or None."""
-    try:
-        current = pm.GetCurrentProject()
-        name = current.GetName() if current else None
-    except Exception as e:
-        log.debug(f"Could not read the open Resolve project: {e}")
-        return None
-    return str(name) if name else None
-
-
-def _reopen_project(pm, prev_name: Optional[str], temp_name: str) -> None:
-    """Reopen the project the user had open before a temp project replaced
-    it. Never raises: failing to reopen only leaves Resolve on its default."""
-    if not prev_name or prev_name == temp_name:
-        return
-    try:
-        if not pm.LoadProject(prev_name):
-            log.warning(f"Could not reopen Resolve project '{prev_name}'")
-    except Exception as e:
-        log.warning(f"Could not reopen Resolve project '{prev_name}': {e}")
-
 
 def _within(path: Path, root: str) -> bool:
     try:
@@ -4651,12 +4172,6 @@ def _find_camera_type_folder(card: CardInfo, scan_root: Optional[str] = None) ->
         current = parent
 
     return str(card_folder)
-
-
-# Ecosystem camera_type emitted by detectors.AppleDetector for iPhone/iPad
-# recordings. Such folders are "cardless" (no DCIM/reel structure), so their
-# proxy routing is keyed on the DEVICE label rather than on the folder name.
-APPLE_DEVICE_ECOSYSTEM = "Apple"
 
 
 def _is_unidentified_detection(clips: List[MediaClip]) -> bool:
@@ -5033,16 +4548,6 @@ def build_timeline_specs(cards: List[CardInfo], output_mode: str = "sibling",
     return specs
 
 
-@dataclass
-class RenderPlan:
-    """What a render will do, decided at render start (prepare_render)."""
-    specs: List[TimelineSpec]
-    clips_to_render: int
-    clips_already_done: int
-    unusable_removed: int
-    cards_complete: int
-
-
 def prepare_render(cards: List[CardInfo], scan_dir: str,
                    output_mode: str = "sibling", output_base: str = "",
                    profile: Optional[OutputProfile] = None,
@@ -5095,1027 +4600,9 @@ def prepare_render(cards: List[CardInfo], scan_dir: str,
     return RenderPlan(specs, to_render, done, removed, complete)
 
 
-# Project used by project_mode="reuse": one tidy project in Resolve's list
-# instead of a new Proxy_<timestamp> project per render.
-REUSE_PROJECT_NAME = "Proxy Transcoder"
-PROJECT_MODES = ("new", "reuse")
-# Staging folder (inside a proxy dir) for profiles that rename proxies.
-STAGING_PREFIX = ".ptx_staging_"
-
-_NTSC_BASES = (24, 30, 48, 60, 120)
-
-
-def _format_resolve_fps(fps: float) -> str:
-    """A frame rate as Resolve's timelineFrameRate setting spells it:
-    24.0 -> "24", 23.976 -> "23.976", 29.97 -> "29.97", 59.94 -> "59.94".
-    Returns "" when the rate is unknown."""
-    try:
-        fps = float(fps or 0)
-    except (TypeError, ValueError):
-        return ""
-    if fps <= 0:
-        return ""
-    if abs(fps - round(fps)) < 0.005:
-        return str(int(round(fps)))
-    for base in _NTSC_BASES:
-        ntsc = base * 1000 / 1001.0
-        if abs(fps - ntsc) < 0.01:
-            # 23.976, 29.97, 47.952, 59.94, 119.88
-            return f"{ntsc:.3f}".rstrip("0").rstrip(".") if base in (24, 48) \
-                else f"{ntsc:.2f}"
-    return f"{fps:.3f}".rstrip("0").rstrip(".")
-
-
-def _set_setting(obj, key: str, value: str) -> bool:
-    """Set one project/timeline setting: obj.SetSettings({key: value}) (the
-    Resolve 21 form) first, then obj.SetSetting(key, value). False if both
-    are refused, missing or raise."""
-    for name, args in (("SetSettings", ({key: value},)), ("SetSetting", (key, value))):
-        setter = getattr(obj, name, None)
-        if not callable(setter):
-            continue
-        try:
-            if setter(*args):
-                return True
-        except Exception as e:
-            log.debug(f"{name}({key!r}, {value!r}) raised {e}")
-    return False
-
-
-# How far Resolve's timeline frame rate may sit from the clips' before a job
-# is refused. Tight enough that 24 never passes for 23.976 (0.024 apart);
-# loose enough for 23.976 vs 24000/1001 rounding.
-_TIMELINE_FPS_TOLERANCE = 0.01
-
-
-def _read_timeline_fps(timeline) -> Optional[float]:
-    """timeline.GetSetting("timelineFrameRate") as a number ("29.97 DF" ->
-    29.97), or None when unavailable / empty / not numeric."""
-    getter = getattr(timeline, "GetSetting", None)
-    if not callable(getter):
-        return None
-    try:
-        raw = getter("timelineFrameRate")
-    except Exception as e:
-        log.debug(f"GetSetting('timelineFrameRate') raised {e}")
-        return None
-    m = re.match(r'\s*(\d+(?:\.\d+)?)', str(raw or ""))
-    if not m:
-        return None
-    value = float(m.group(1))
-    return value if value > 0 else None
-
-
-def _apply_timeline_settings(timeline, width: int, height: int, fps_str: str) -> bool:
-    """Custom settings + size + frame rate on a timeline. Returns whether the
-    frame rate was accepted (True when there was none to set)."""
-    _set_setting(timeline, "useCustomSettings", "1")
-    if width and height:
-        _set_setting(timeline, "timelineResolutionWidth", str(width))
-        _set_setting(timeline, "timelineResolutionHeight", str(height))
-    if not fps_str:
-        return True
-    return _set_setting(timeline, "timelineFrameRate", fps_str)
-
-
-def _create_source_timeline(pool, project, name: str, items, width: int,
-                            height: int, fps_str: str):
-    """Make the job's timeline: (timeline, name_used, fps_accepted, error).
-
-    Preferred: CreateEmptyTimeline, set size and frame rate while it is still
-    EMPTY (Resolve can lock a timeline's rate once it holds clips), make it
-    current, then AppendToTimeline. Falls back to CreateTimelineFromClips +
-    settings when this Resolve lacks the empty-timeline calls or won't make
-    one. A name already taken is retried once with a time suffix."""
-    names = [name, f"{name}_{datetime.now().strftime('%H%M%S')}"]
-    create_empty = getattr(pool, "CreateEmptyTimeline", None)
-    append = getattr(pool, "AppendToTimeline", None)
-    if callable(create_empty) and callable(append):
-        for tl_name in names:
-            try:
-                timeline = create_empty(tl_name)
-            except Exception as e:
-                log.debug(f"CreateEmptyTimeline({tl_name!r}) raised {e}")
-                timeline = None
-            if not timeline:
-                continue
-            fps_ok = _apply_timeline_settings(timeline, width, height, fps_str)
-            project.SetCurrentTimeline(timeline)
-            try:
-                appended = append(items)
-            except Exception as e:
-                log.warning(f"  AppendToTimeline failed for '{tl_name}': {e}")
-                appended = None
-            if not appended:
-                deleter = getattr(pool, "DeleteTimelines", None)
-                if callable(deleter):
-                    try:
-                        deleter([timeline])
-                    except Exception:
-                        pass
-                return None, tl_name, fps_ok, f"Failed to add the clips to timeline '{tl_name}'"
-            return timeline, tl_name, fps_ok, None
-    for tl_name in names:
-        timeline = pool.CreateTimelineFromClips(tl_name, items)
-        if timeline:
-            fps_ok = _apply_timeline_settings(timeline, width, height, fps_str)
-            return timeline, tl_name, fps_ok, None
-    return None, name, False, f"Failed to create timeline '{name}'"
-
-
-def _select_premiere_preset(presets) -> Optional[str]:
-    """The Premiere XML render preset: exact "Premiere XML", then any name
-    containing "premiere xml" (any case), then any containing "premiere"."""
-    names = [str(p) for p in (presets or [])]
-    if "Premiere XML" in names:
-        return "Premiere XML"
-    for needle in ("premiere xml", "premiere"):
-        for name in names:
-            if needle in name.casefold():
-                return name
-    return None
-
-
-def _staging_dir_name(timeline_name: str) -> str:
-    safe = re.sub(r"[^A-Za-z0-9._-]", "_", timeline_name or "job").strip("._") or "job"
-    return f"{STAGING_PREFIX}{safe[:80]}"
-
-
-def _clear_staging(staging: Path) -> None:
-    """Empty a job's staging folder of leftovers from a render that never
-    finished (those files were never verified, so they're not proxies)."""
-    try:
-        entries = list(staging.iterdir())
-    except OSError:
-        return
-    for f in entries:
-        try:
-            if f.is_file() and (f.suffix.lower() in PROXY_OUTPUT_EXTENSIONS
-                                or f.suffix.lower() == ".xml"):
-                f.unlink()
-        except OSError as e:
-            log.warning(f"Could not clear stale staging file {f}: {e}")
-
-
-def _item_name(item) -> str:
-    try:
-        return str(item.GetName())
-    except Exception:
-        return "clip"
-
-
-def _embedded_audio_channels(item, fallback: int) -> int:
-    """embedded_audio_channels from MediaPoolItem.GetAudioMapping() (a JSON
-    string), else `fallback` (the timeline spec's channel count)."""
-    getter = getattr(item, "GetAudioMapping", None)
-    if getter is not None:
-        try:
-            raw = getter()
-            data = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
-            if isinstance(data, dict):
-                n = int(data.get("embedded_audio_channels") or 0)
-                if n > 0:
-                    return n
-        except Exception as e:
-            log.debug(f"GetAudioMapping failed for {_item_name(item)}: {e}")
-    return int(fallback or 0)
-
-
-def _apply_audio_mapping(items, mode: str, fallback_channels: int) -> List[str]:
-    """Set each imported clip's audio mapping for the profile's channel mode,
-    BEFORE its timeline is made (the timeline's tracks follow the mapping).
-    Only for mono_tracks / ch1_2_mono / stereo; same_as_source leaves
-    Resolve's mapping alone. Returns warnings; never raises."""
-    if mode not in MAPPED_AUDIO_CHANNEL_MODES:
-        return []
-    unsupported = 0
-    refused: List[str] = []
-    for item in items or []:
-        setter = getattr(item, "SetAudioMapping", None)
-        if setter is None:
-            unsupported += 1
-            continue
-        mapping = build_audio_mapping(mode, _embedded_audio_channels(item, fallback_channels))
-        if mapping is None:
-            continue   # no audio on this clip
-        try:
-            ok = bool(setter(json.dumps(mapping)))
-        except Exception as e:
-            log.warning(f"  SetAudioMapping failed for {_item_name(item)}: {e}")
-            ok = False
-        if not ok:
-            refused.append(_item_name(item))
-    label = {"mono_tracks": "mono tracks", "ch1_2_mono": "ch 1-2 mono tracks"}.get(
-        mode, "stereo")
-    warnings = []
-    if unsupported:
-        warnings.append(f"This Resolve can't set clip audio mapping from a script, so "
-                        f"{unsupported} clip(s) kept their source audio layout instead "
-                        f"of {label}.")
-    if refused:
-        more = f" (and {len(refused) - 3} more)" if len(refused) > 3 else ""
-        warnings.append(f"Resolve refused the {label} audio mapping for "
-                        f"{', '.join(refused[:3])}{more}; those kept their source layout.")
-    return warnings
-
-
-def _timeline_item_path(item) -> Optional[str]:
-    """Source file path of a timeline item (its media pool clip's
-    'File Path'), or None."""
-    try:
-        mpi = item.GetMediaPoolItem()
-        path = mpi.GetClipProperty("File Path") if mpi else None
-    except Exception:
-        return None
-    if isinstance(path, dict):   # some Resolve builds return {prop: value}
-        path = path.get("File Path")
-    return str(path) if path else None
-
-
-def _set_item_lut(item, lut_path: str) -> bool:
-    """LUT on node 1 of a timeline item's grade. Resolve 21's canonical call
-    is Graph.SetLUT(nodeIndex, lutPath) via TimelineItem.GetNodeGraph();
-    TimelineItem.SetLUT(nodeIndex, lutPath) is the deprecated form, tried as
-    a fallback for older Resolves. Never raises."""
-    getter = getattr(item, "GetNodeGraph", None)
-    if callable(getter):
-        try:
-            graph = getter()
-            if graph is not None and graph.SetLUT(1, lut_path):
-                return True
-        except Exception as e:
-            log.debug(f"Graph.SetLUT failed for {_item_name(item)}: {e}")
-    setter = getattr(item, "SetLUT", None)
-    if callable(setter):
-        try:
-            return bool(setter(1, lut_path))
-        except Exception as e:
-            log.debug(f"TimelineItem.SetLUT failed for {_item_name(item)}: {e}")
-    return False
-
-
-def _names_text(names: List[str]) -> str:
-    more = f" (and {len(names) - 3} more)" if len(names) > 3 else ""
-    return f"{', '.join(names[:3])}{more}"
-
-
-def _apply_luts(project, timeline, profile: OutputProfile) -> List[str]:
-    """Put the profile's viewing LUT on every clip of the timeline's first
-    video track: the per-clip camera .cube beside each source (sidecar) or
-    one user-chosen file (custom). Returns warnings; never raises, and a LUT
-    problem never stops the job (the proxy renders without that LUT)."""
-    if not profile.applies_lut:
-        return []
-    warnings: List[str] = []
-    custom = None
-    if profile.lut_mode == "custom":
-        custom = profile.lut_path
-        if not custom or not os.path.isfile(custom):
-            return [f"The custom LUT {custom or '(none)'} wasn't found, so these "
-                    "proxies were rendered without a LUT."]
-    # Resolve only applies LUTs it has discovered; harmless when it has.
-    refresher = getattr(project, "RefreshLUTList", None)
-    if callable(refresher):
-        try:
-            refresher()
-        except Exception as e:
-            log.debug(f"RefreshLUTList failed: {e}")
-    try:
-        items = list(timeline.GetItemListInTrack("video", 1) or [])
-    except Exception as e:
-        return [f"Couldn't read the timeline's clips to apply the LUT ({e}); "
-                "rendered without a LUT."]
-    no_sidecar: List[str] = []
-    refused: List[str] = []
-    for item in items:
-        lut = custom
-        if lut is None:
-            src = _timeline_item_path(item)
-            found = find_sidecar_lut(src) if src else None
-            if found is None:
-                no_sidecar.append(Path(src).name if src else _item_name(item))
-                continue
-            lut = str(found)
-        if not _set_item_lut(item, lut):
-            refused.append(f"{_item_name(item)} ({os.path.basename(lut)})")
-    if no_sidecar:
-        warnings.append(f"No sidecar .cube LUT beside {_names_text(no_sidecar)}; "
-                        "rendered without a LUT.")
-    if refused:
-        warnings.append(f"Resolve refused the LUT for {_names_text(refused)}; "
-                        "rendered without it.")
-    return warnings
-
-
-def _aspect_differs(a_w: int, a_h: int, b_w: int, b_h: int) -> bool:
-    if not (a_w and a_h and b_w and b_h):
-        return True    # unknown: assume it does, so bars beat a stretch
-    return abs(a_w / a_h - b_w / b_h) > 0.005
-
-
-def _apply_pad_scaling(project, timeline, profile: OutputProfile,
-                       width: int, height: int) -> List[str]:
-    """scale_mode 'pad': the proxy is the exact box size with the whole
-    picture fit inside it (letterbox/pillarbox, no crop, no stretch). The
-    timeline is the source size and the render is the box size, so Resolve's
-    mismatched-resolution behaviour decides how the picture lands in the
-    frame: 'scaleToFit' ("Scale entire image to fit") for both input and
-    output scaling. Only when the box's aspect differs from the source's.
-    Returns warnings; never raises."""
-    if not profile.pads_to_box:
-        return []
-    out_w, out_h = output_dimensions(profile, width, height)
-    if not _aspect_differs(width, height, out_w, out_h):
-        return []
-    ok = True
-    for key in ("timelineInputResMismatchBehavior", "timelineOutputResMismatchBehavior"):
-        if not (_set_setting(timeline, key, "scaleToFit")
-                or _set_setting(project, key, "scaleToFit")):
-            ok = False
-    if ok:
-        return []
-    return [f"Resolve didn't take 'scale entire image to fit' for the {out_w}x{out_h} "
-            "padded frame; check the proxies for cropping or stretching."]
-
-
-def _open_render_project(pm, project_mode: str):
-    """(project, name, created_now) for render_proxies; project None on failure.
-
-    new: a fresh Proxy_<timestamp> project. reuse: the "Proxy Transcoder"
-    project (already open, loaded, or created if it doesn't exist yet)."""
-    if project_mode == "reuse":
-        name = REUSE_PROJECT_NAME
-        if _current_project_name(pm) == name:
-            return pm.GetCurrentProject(), name, False
-        loader = getattr(pm, "LoadProject", None)
-        project = None
-        if loader is not None:
-            try:
-                project = loader(name)
-            except Exception as e:
-                log.debug(f"LoadProject({name!r}) raised {e}")
-        if project:
-            return project, name, False
-        project = pm.CreateProject(name)
-        return project, name, bool(project)
-
-    name = f"Proxy_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-    project = pm.CreateProject(name)
-    if not project:
-        # Project name might already exist — try with a suffix
-        name = f"{name}_{os.getpid()}"
-        project = pm.CreateProject(name)
-    return project, name, bool(project)
-
-
-def render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
-                   bitrate: int = 0, auto_render: bool = False,
-                   progress_callback=None,
-                   output_mode: str = "sibling",
-                   profile: Optional[OutputProfile] = None,
-                   project_mode: str = "new",
-                   force_rerender: bool = False) -> List[RenderResult]:
-    """
-    Create Resolve project, timelines, and render jobs for proxy transcoding.
-
-    Workflow matches Josh's Loom walkthrough:
-    1. Create bin per card
-    2. Import clips into bin
-    3. Set the project frame rate/size, map clip audio (profile's channel
-       mode), create timeline from clips (named same as card)
-    4. Switch to Deliver, load Premiere XML preset
-    5. Apply the output profile (format, codec, bitrate, size; default H.264
-       at source res with the auto bitrate ladder), unique names off
-    6. Set output to {CameraType}_Proxy folder
-    7. Add to render queue
-
-    The profile is checked against this Resolve's formats/codecs BEFORE any
-    project is created; a profile Resolve can't render raises ProfileError and
-    nothing happens. Per job, a format/codec Resolve doesn't take means that
-    timeline is not queued (it would render something else).
-
-    project_mode: "new" (default) makes a Proxy_<timestamp> project per run;
-    "reuse" renders in one "Proxy Transcoder" project (loaded, or created the
-    first time), clearing its old render jobs so only this run's jobs render.
-
-    A profile with a file name prefix/suffix renders each job into a private
-    staging folder inside the proxy dir; post-render verification (auto_render)
-    moves each verified file to its final {prefix}{stem}{suffix}{ext} name.
-
-    force_rerender (clips that already have a proxy are rendered again) also
-    renders through staging: the old proxy stays untouched until the new file
-    is verified and os.replace'd over it, so a failed or cancelled re-render
-    never truncates a good proxy, and an old proxy can never pass
-    verification for a clip that didn't render.
-
-    Each timeline is created EMPTY, given the clips' size and frame rate, and
-    only then filled (CreateTimelineFromClips is the fallback); a timeline
-    Resolve still reports at another frame rate is not queued.
-    """
-    if project_mode not in PROJECT_MODES:
-        raise ValueError(f"project_mode must be one of {', '.join(PROJECT_MODES)}")
-    pm = resolve.GetProjectManager()
-    profile = with_fixed_bitrate(profile or default_profile(), bitrate)
-    if (profile.renames_output or force_rerender) and not auto_render:
-        log.warning("Staged renders (renaming profile or force_rerender) are only "
-                    "verified and moved into place with auto_render; queued jobs "
-                    "will leave their files in the staging folders.")
-
-    # Fail before touching anything if this Resolve can't render the profile.
-    probe = pm.GetCurrentProject()
-    resolved = None
-    if probe:
-        try:
-            resolved = _resolve_profile_for_project(probe, profile)
-        except ProfileUnverifiable as e:
-            log.warning(f"Output profile not verified up front ({e}); "
-                        "relying on the per-job format/codec check")
-    project, project_name, created_project = _open_render_project(pm, project_mode)
-    if not project:
-        log.error(f"Could not open or create project '{project_name}'")
-        return []
-
-    if resolved is None:
-        try:
-            resolved = _resolve_profile_for_project(project, profile)
-        except ProfileUnverifiable as e:
-            log.warning(f"Output profile not verified ({e}); "
-                        "relying on the per-job format/codec check")
-            resolved = _static_profile_resolution(profile)
-        except ProfileError:
-            # Leave nothing behind for a render that can't happen (a reused
-            # project that already existed is the user's; it stays).
-            if created_project:
-                try:
-                    pm.CloseProject(project)
-                    pm.DeleteProject(project_name)
-                except Exception:
-                    pass
-            raise
-    log.info(f"Output profile: {profile.name} ({resolved.summary})")
-
-    if project_mode == "reuse":
-        # Old jobs in the reused project would render again (and skew the
-        # progress count); only this run's jobs belong in the queue.
-        deleter = getattr(project, "DeleteAllRenderJobs", None)
-        if deleter is not None:
-            try:
-                deleter()
-            except Exception as e:
-                log.warning(f"Could not clear old render jobs in '{project_name}': {e}")
-
-    pool = project.GetMediaPool()
-    root = pool.GetRootFolder()
-    results = []
-    # Track total frames per timeline for render FPS calculation
-    timeline_frames: Dict[str, int] = {}
-
-    # Authoritatively (re)assign per-card proxy directories for the ACTUAL
-    # output_mode/output_base now that the mode is known (HOLE 1). This makes
-    # render write to the same card-scoped dirs detection/cleanup target, and
-    # guarantees distinct cards get distinct dirs in custom_root too.
-    # Specs from prepare_render already carry each card's final dir (decided
-    # over the full card set); re-deciding from this subset could differ.
-    if not (specs and all(s.proxy_dir_final for s in specs)):
-        _finalize_spec_proxy_dirs(specs, output_mode, output_base)
-
-    for spec in specs:
-        log.info(
-            f"Processing {spec.timeline_name} ({spec.camera_label}): "
-            f"{len(spec.clips)} clips, {spec.width}x{spec.height} @ {spec.fps}fps, "
-            f"{spec.audio_channels}ch audio"
-        )
-
-        result = RenderResult(
-            timeline_name=spec.timeline_name,
-            card_id=spec.card_id,
-            camera_label=spec.camera_label,
-            output_dir="",
-            source_clip_count=len(spec.clips),
-            _expected_stems={Path(c.filename).stem for c in spec.clips},
-            _expected_clips=list(spec.clips),
-            _output_extensions=frozenset({resolved.extension}),
-            _profile=profile,
-            _export_audio=profile.audio_channel_mode != "none",
-            _force_rerender=force_rerender,
-        )
-
-        # Create bin
-        bin_folder = pool.AddSubFolder(root, spec.timeline_name)
-        if not bin_folder:
-            for sf in root.GetSubFolderList():
-                if sf.GetName() == spec.timeline_name:
-                    bin_folder = sf
-                    break
-        if not bin_folder:
-            bin_folder = root
-
-        pool.SetCurrentFolder(bin_folder)
-
-        # Import clips
-        clip_paths = [c.path for c in spec.clips]
-        imported = pool.ImportMedia(clip_paths)
-        if not imported:
-            result.error = "Failed to import media"
-            results.append(result)
-            continue
-
-        # Frame rate and size go on the PROJECT before the timeline exists:
-        # CreateTimelineFromClips takes the project's settings, and Resolve
-        # can't change a timeline's frame rate reliably afterwards. (Once a
-        # project has a timeline Resolve may lock its frame rate; the
-        # timeline-level settings below then do the job.)
-        fps_str = _format_resolve_fps(spec.fps)
-        project_fps_ok = True
-        if fps_str:
-            project_fps_ok = _set_setting(project, "timelineFrameRate", fps_str)
-            if not project_fps_ok:
-                log.info(f"  Project frame rate not changed to {fps_str} "
-                         "(locked by an existing timeline); using timeline settings")
-        if spec.width and spec.height:
-            _set_setting(project, "timelineResolutionWidth", str(spec.width))
-            _set_setting(project, "timelineResolutionHeight", str(spec.height))
-
-        # Audio layout for the profile's channel mode, also before the
-        # timeline is made (its audio tracks follow each clip's mapping).
-        mapping_warnings = _apply_audio_mapping(
-            imported, profile.audio_channel_mode, spec.audio_channels)
-        result.warnings.extend(mapping_warnings)
-        for w in mapping_warnings:
-            log.warning(f"  {spec.timeline_name}: {w}")
-
-        # The timeline: created empty, given the source size and frame rate
-        # while it holds nothing (a multi-rate run gets each timeline at its
-        # own rate even after the project's rate is locked), then filled.
-        timeline, tl_name, timeline_fps_ok, tl_error = _create_source_timeline(
-            pool, project, spec.timeline_name, imported,
-            spec.width, spec.height, fps_str)
-        if tl_error:
-            result.error = tl_error
-            results.append(result)
-            continue
-        if fps_str and not timeline_fps_ok and not project_fps_ok:
-            msg = (f"Resolve didn't set the timeline to {fps_str} fps; check the "
-                   "proxies' frame rate.")
-            log.warning(f"  {spec.timeline_name}: {msg}")
-            result.warnings.append(msg)
-
-        project.SetCurrentTimeline(timeline)
-
-        # Fail-safe: never queue proxies at a frame rate other than the
-        # source's. When Resolve reports the timeline's rate, it must match.
-        actual_fps = _read_timeline_fps(timeline) if fps_str else None
-        if actual_fps is not None and abs(actual_fps - float(spec.fps)) > _TIMELINE_FPS_TOLERANCE:
-            result.error = (
-                f"Resolve kept timeline '{tl_name}' at {actual_fps:g} fps but the "
-                f"clips are {fps_str} fps; not queued, so no proxies come out at "
-                "the wrong frame rate.")
-            log.error(f"  {spec.timeline_name}: {result.error}")
-            results.append(result)
-            continue
-
-        # Capture total frame count for FPS calculation during render
-        try:
-            start_frame = timeline.GetStartFrame()
-            end_frame = timeline.GetEndFrame()
-            total = (end_frame or 0) - (start_frame or 0)
-            log.info(f"  Timeline '{tl_name}': frames {start_frame}-{end_frame} = {total} total")
-            if total > 0:
-                timeline_frames[tl_name] = total
-        except Exception as e:
-            log.warning(f"  Could not get frame count for '{tl_name}': {e}")
-
-        # Viewing LUT (sidecar / custom) and exact-frame padding, both on the
-        # filled timeline before the job is queued. Non-fatal: problems are
-        # result warnings, the proxy still renders.
-        for w in (_apply_luts(project, timeline, profile)
-                  + _apply_pad_scaling(project, timeline, profile,
-                                       spec.width, spec.height)):
-            result.warnings.append(w)
-            log.warning(f"  {spec.timeline_name}: {w}")
-
-        # Output directory: the finalized, card-scoped proxy dir for the actual
-        # output_mode (set by _finalize_spec_proxy_dirs above). This MUST match
-        # the detection/cleanup derivation so cleanup can never target a
-        # different folder than render writes to (finding #49, HOLE 4), and so
-        # distinct cards sharing one camera-type folder each get their OWN
-        # proxy dir instead of overwriting each other (#24 #46, HOLE 1).
-        proxy_dir = spec.proxy_dir or output_base
-        os.makedirs(proxy_dir, exist_ok=True)
-        result.output_dir = proxy_dir
-
-        # A renaming profile renders into a private staging folder inside the
-        # proxy dir: Resolve writes {stem}{ext} there (Individual Clips mode
-        # has no prefix/suffix setting), and post-render verification moves
-        # each verified file to {prefix}{stem}{suffix}{ext}. Same filesystem,
-        # so the move is an atomic os.replace; new files never mix with (or
-        # overwrite) finished proxies until they're verified.
-        # force_rerender stages too, so the clips' existing proxies are only
-        # replaced by verified new files (never truncated by a failed render).
-        target_dir = proxy_dir
-        if profile.renames_output or force_rerender:
-            staging = Path(proxy_dir) / _staging_dir_name(spec.timeline_name)
-            staging.mkdir(parents=True, exist_ok=True)
-            _clear_staging(staging)
-            target_dir = str(staging)
-            result._staging_dir = target_dir
-
-        # Load Premiere XML preset
-        try:
-            presets = project.GetRenderPresetList()
-        except Exception as e:
-            log.warning(f"  Could not list render presets: {e}")
-            presets = []
-        preset = _select_premiere_preset(presets)
-        if preset is None:
-            msg = ("No Premiere XML render preset found in Resolve; rendered with "
-                   "the profile's settings on Resolve's current preset.")
-            log.warning(f"  {spec.timeline_name}: {msg}")
-            result.warnings.append(msg)
-        elif not project.LoadRenderPreset(preset):
-            msg = f"Resolve didn't load the '{preset}' render preset."
-            log.warning(f"  {spec.timeline_name}: {msg}")
-            result.warnings.append(msg)
-
-        # Individual clips mode
-        project.SetCurrentRenderMode(0)
-
-        # Format, codec, size, audio and bitrate from the output profile.
-        # UseUniqueFilenames MUST stay False (HOLE 3): the per-card proxy
-        # directories (_assign_proxy_dirs / derive_proxy_dir) are what prevent
-        # cross-card overwrite, and a uniquified output stem would break
-        # _post_render_cleanup's exact-stem verification. apply_to_project
-        # always sets it False, whatever the profile.
-        error, setting_warnings = _apply_output_profile(
-            project, resolved, width=spec.width, height=spec.height,
-            fps=spec.fps, target_dir=target_dir,
-        )
-        result.warnings.extend(setting_warnings)
-        for w in setting_warnings:
-            log.warning(f"  {spec.timeline_name}: {w}")
-        if error:
-            # Resolve would render a different format/codec than chosen —
-            # don't queue it (fail-safe; the user picks another profile).
-            log.error(f"  {spec.timeline_name}: {error}")
-            result.error = error
-            results.append(result)
-            continue
-
-        # Add to render queue
-        job_id = project.AddRenderJob()
-        if job_id:
-            log.info(
-                f"  Queued: {spec.timeline_name} -> {proxy_dir}/ ({resolved.summary})"
-            )
-            result.success = True
-        else:
-            result.error = "Failed to add render job"
-
-        results.append(result)
-
-    # Save project
-    pm.SaveProject()
-
-    # Summary
-    queued = sum(1 for r in results if r.success)
-    failed = sum(1 for r in results if not r.success)
-    log.info(f"\n{'='*60}")
-    log.info(f"RENDER QUEUE: {queued} jobs queued, {failed} failed")
-    log.info(f"Project: {project_name}")
-    log.info(f"{'='*60}")
-
-    # Auto-render if requested
-    if auto_render and queued > 0:
-        log.info("Starting render...")
-        render_started_at = time.time()
-        for r in results:
-            if r.success:
-                r._render_started_at = render_started_at
-        project.StartRendering(isInteractiveMode=False)
-
-        max_wait = 28800  # 8 hour safety timeout
-        elapsed = 0
-        last_pct = -1
-        stall_time = 0
-        total_jobs = len([r for r in results if r.success])
-        render_start_time = time.time()
-        # Track per-job start times for completion duration
-        job_start_times: Dict[str, float] = {}
-
-        while project.IsRenderingInProgress():
-            # Get overall progress across all jobs — single pass, cache status
-            jobs = project.GetRenderJobList()
-            current_pct = 0
-            completed_jobs = 0
-            active_timeline = ""
-            job_details = []
-            all_done = True
-
-            for job in (jobs or []):
-                job_id = job.get("JobId", "")
-                status = project.GetRenderJobStatus(job_id)
-                tl_name = job.get("TimelineName", "")
-                if not status:
-                    all_done = False
-                    continue
-
-                pct = status.get("CompletionPercentage", 0)
-                state = status.get("JobStatus", "")
-                eta_job_ms = status.get("EstimatedTimeRemainingInMs", 0)
-
-                if state == "Complete":
-                    completed_jobs += 1
-                    # Calculate time taken from tracked start time
-                    started = job_start_times.get(tl_name, render_start_time)
-                    time_taken = time.time() - started
-                    job_details.append({
-                        "name": tl_name, "status": "complete",
-                        "pct": 100, "time_taken_s": round(time_taken, 1),
-                    })
-                elif state == "Rendering":
-                    all_done = False
-                    active_timeline = tl_name
-
-                    # Track when this job started rendering
-                    if tl_name not in job_start_times:
-                        job_start_times[tl_name] = time.time()
-
-                    # Weighted progress: completed jobs + current job progress
-                    if total_jobs > 0:
-                        current_pct = int(((completed_jobs + pct / 100.0) / total_jobs) * 100)
-                    else:
-                        current_pct = pct
-
-                    # Calculate render FPS using Resolve's own ETA estimate
-                    # fps = frames_remaining / eta_seconds — matches Resolve's display
-                    render_fps = 0
-                    total_frames = timeline_frames.get(tl_name, 0)
-                    now = time.time()
-
-                    if total_frames > 0 and pct > 0 and eta_job_ms > 0:
-                        frames_remaining = total_frames * ((100 - pct) / 100.0)
-                        eta_seconds = eta_job_ms / 1000.0
-                        if eta_seconds > 0:
-                            render_fps = frames_remaining / eta_seconds
-                    job_elapsed = now - job_start_times[tl_name]
-
-                    job_details.append({
-                        "name": tl_name, "status": "rendering",
-                        "pct": pct, "time_taken_s": round(job_elapsed, 1),
-                        "render_fps": round(render_fps, 1) if render_fps > 0 else None,
-                    })
-                elif state in ("Failed", "Cancelled"):
-                    job_details.append({
-                        "name": tl_name, "status": "failed", "pct": 0,
-                    })
-                else:
-                    all_done = False
-                    job_details.append({
-                        "name": tl_name, "status": "queued", "pct": 0,
-                    })
-
-            # Estimate time remaining (suppress until 5% to avoid wild swings)
-            elapsed_render = time.time() - render_start_time
-            eta_seconds = None
-            if current_pct >= 5 and current_pct < 100:
-                total_estimated = elapsed_render / (current_pct / 100.0)
-                eta_seconds = max(0, total_estimated - elapsed_render)
-
-            # Call progress callback with rich data
-            if progress_callback:
-                clip_info = f"Job {completed_jobs + 1}/{total_jobs}"
-                if active_timeline:
-                    clip_info = f"{active_timeline} ({completed_jobs + 1}/{total_jobs})"
-                progress_callback(current_pct, f"Rendering: {current_pct}% — {clip_info}",
-                                  job_details=job_details, eta_seconds=eta_seconds)
-
-            # Check if all jobs are done (determined in single pass above)
-            if all_done and jobs:
-                log.info("All render jobs complete")
-                if progress_callback:
-                    progress_callback(100, "All render jobs complete",
-                                      job_details=job_details, eta_seconds=0)
-                break
-
-            # Detect stall (same percentage for >5 minutes)
-            if current_pct == last_pct:
-                stall_time += 2
-            else:
-                stall_time = 0
-                last_pct = current_pct
-
-            if stall_time > 300 and current_pct >= 95:
-                log.info(f"Render appears complete (stalled at {current_pct}%)")
-                if progress_callback:
-                    progress_callback(100, "Render complete",
-                                      job_details=job_details, eta_seconds=0)
-                break
-
-            elapsed += 2
-            if elapsed > max_wait:
-                log.warning("Render timeout — check Resolve")
-                break
-
-            time.sleep(2)
-
-        log.info("Rendering complete!")
-
-        # Post-render: clean up XML artifacts and verify
-        for i, result in enumerate(results):
-            if result.success and result.output_dir:
-                results[i] = _post_render_cleanup(result)
-
-    return results
-
-
-def _media_by_stem(folder: Path, extensions) -> Dict[str, List[Path]]:
-    out: Dict[str, List[Path]] = defaultdict(list)
-    try:
-        entries = list(folder.iterdir())
-    except OSError:
-        return out
-    for f in entries:
-        try:
-            if f.is_file() and f.suffix.lower() in extensions:
-                out[f.stem].append(f)
-        except OSError:
-            continue
-    return out
-
-
-def _delete_xml(folder: Path) -> int:
-    """Delete the Premiere XML preset's .xml artifacts in a folder."""
-    deleted = 0
-    try:
-        xml_files = list(folder.glob("*.xml"))
-    except OSError:
-        return 0
-    for xf in xml_files:
-        try:
-            xf.unlink()
-            deleted += 1
-        except Exception as e:
-            log.warning(f"Could not delete XML artifact {xf.name}: {e}")
-    return deleted
-
-
-def _post_render_cleanup(result: RenderResult) -> RenderResult:
-    """Clean up after rendering: delete XML artifacts, verify output files.
-
-    Verification is job-scoped — only output files whose stems match the
-    expected clips for this specific render job count, not the entire folder.
-
-    For a renaming profile (`result._staging_dir` set) the files are looked
-    for in the staging folder: each verified one is moved with os.replace to
-    `{prefix}{stem}{suffix}{ext}` in the proxy dir, unverified leftovers are
-    deleted (they were never proxies), and the emptied staging folder removed.
-
-    When the job exported audio, a QuickTime/MP4 proxy of a clip that has
-    audio but came out with no sound track is reported in `warnings`.
-    """
-    output_dir = Path(result.output_dir)
-    staging = Path(result._staging_dir) if result._staging_dir else None
-    if not output_dir.exists() and staging is None:
-        return result
-    search_dir = staging if staging is not None else output_dir
-    profile = result._profile
-    # Unstaged force_rerender: a proxy older than the render start is the OLD
-    # one, not output (2 s slack for coarse exFAT/FAT timestamps).
-    stale_before = None
-    if staging is None and result._force_rerender and result._render_started_at:
-        stale_before = result._render_started_at - 2.0
-
-    # Count output media files scoped to this job's expected outputs
-    extensions = result._output_extensions or PROXY_OUTPUT_EXTENSIONS
-    if result._expected_clips is not None:
-        # Verify each clip's proxy: written, finished, and the source's length.
-        by_stem = _media_by_stem(search_dir, extensions)
-        verified = 0
-        silent: List[str] = []
-        result.failed_clips = []
-        for clip in result._expected_clips:
-            # Staged files carry plain source stems; final files may carry
-            # the profile's prefix/suffix.
-            stems = _acceptable_proxy_stems(clip, None if staging else profile)
-            files = [f for s in sorted(stems) for f in by_stem.get(s, [])]
-            problem = "has no proxy (nothing was written)"
-            good: Optional[Path] = None
-            for f in files:
-                if stale_before is not None:
-                    try:
-                        if f.stat().st_mtime < stale_before:
-                            problem = (f"{f.name} predates this render (the old "
-                                       "proxy; nothing new was written)")
-                            continue
-                    except OSError:
-                        continue
-                p = _proxy_problem(f, clip, check_mtime=False)
-                if p is None:
-                    problem, good = None, f
-                    break
-                problem = f"{f.name} {p}"
-            if good is not None and staging is not None:
-                final = output_dir / f"{expected_proxy_stem(profile, good.stem)}{good.suffix}"
-                try:
-                    os.replace(good, final)
-                    good = final
-                except OSError as e:
-                    problem = (f"{good.name} was rendered but couldn't be renamed to "
-                               f"{final.name} ({e.strerror or e})")
-                    good = None
-            if good is not None:
-                verified += 1
-                if result._export_audio and (clip.audio_channels or 0) > 0:
-                    pr = probe_proxy(good)
-                    if pr.audio_tracks == 0:
-                        silent.append(good.name)
-            else:
-                result.failed_clips.append(
-                    problem if files else f"{clip.filename} {problem}")
-        result.output_clip_count = verified
-        for line in result.failed_clips:
-            log.warning(f"  {result.timeline_name}: {line}")
-        if silent:
-            more = f" (and {len(silent) - 3} more)" if len(silent) > 3 else ""
-            msg = (f"{len(silent)} prox{'y has' if len(silent) == 1 else 'ies have'} "
-                   f"no audio track although the source has audio: "
-                   f"{', '.join(silent[:3])}{more}")
-            result.warnings.append(msg)
-            log.warning(f"  {result.timeline_name}: {msg}")
-    else:
-        all_media = [f for fs in _media_by_stem(search_dir, extensions).values() for f in fs]
-        if result._expected_stems is not None:
-            all_media = [f for f in all_media if f.stem in result._expected_stems]
-        result.output_clip_count = sum(
-            1 for f in all_media if probe_proxy(f).complete)
-
-    # Delete XML artifacts from Premiere XML preset
-    if output_dir.exists():
-        result.xml_files_cleaned += _delete_xml(output_dir)
-    if staging is not None and staging.exists():
-        result.xml_files_cleaned += _delete_xml(staging)
-        # Whatever is left in staging failed verification (already listed in
-        # failed_clips): it isn't a proxy, so it doesn't stay.
-        _clear_staging(staging)
-        try:
-            staging.rmdir()
-        except OSError:
-            log.warning(f"  {result.timeline_name}: staging folder {staging} "
-                        "isn't empty; left in place")
-
-    if result._expected_clips and result.output_clip_count == 0 and result.failed_clips:
-        # Queued, but nothing usable came out: report the job as failed.
-        result.success = False
-        result.error = result.error or (
-            f"No proxy passed verification ({len(result.failed_clips)} of "
-            f"{result.source_clip_count} clips failed)")
-
-    # Verify clip count matches
-    if result.output_clip_count != result.source_clip_count:
-        log.warning(
-            f"  {result.timeline_name}: Output count mismatch! "
-            f"Expected {result.source_clip_count}, got {result.output_clip_count}"
-        )
-
-    return result
-
-
 # ============================================================================
 # RENDER LOG
 # ============================================================================
-
-def write_render_log(results: List[RenderResult], output_path: str,
-                     cards: List[CardInfo], specs: List[TimelineSpec]):
-    """Write a human-readable render log to the output directory."""
-    log_path = os.path.join(output_path, f"render_log_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt")
-
-    lines = [
-        f"Proxy Transcode Log",
-        f"{'='*60}",
-        f"Date: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
-        f"Cards processed: {len(cards)}",
-        f"Timelines created: {len(specs)}",
-        f"",
-    ]
-
-    for result in results:
-        status = "✅ OK" if result.success else f"❌ FAILED: {result.error}"
-        lines.append(f"Card: {result.card_id} ({result.camera_label})")
-        lines.append(f"  Timeline: {result.timeline_name}")
-        lines.append(f"  Status: {status}")
-        lines.append(f"  Source clips: {result.source_clip_count}")
-        lines.append(f"  Output clips: {result.output_clip_count}")
-        lines.append(f"  Output dir: {result.output_dir}")
-        if result.xml_files_cleaned:
-            lines.append(f"  XML artifacts removed: {result.xml_files_cleaned}")
-        lines.append("")
-
-    try:
-        with open(log_path, 'w', encoding='utf-8') as f:
-            f.write('\n'.join(lines))
-        log.info(f"Render log: {log_path}")
-    except Exception as e:
-        log.warning(f"Could not write render log: {e}")
 
 
 # ============================================================================
@@ -6279,6 +4766,10 @@ Examples:
     )
 
     sys.exit(0 if success else 1)
+
+
+# resolve_backend reaches the engine-owned proxy helpers through this module.
+_resolve_backend._bind_engine(sys.modules[__name__])
 
 
 if __name__ == "__main__":

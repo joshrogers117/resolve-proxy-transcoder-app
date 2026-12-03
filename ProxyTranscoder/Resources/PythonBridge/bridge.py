@@ -172,6 +172,8 @@ _GENERIC_LABEL_MAP = {
     "GoPro": "GoPro Camera",
     "Nikon": "Nikon Camera",
     "Atomos": "Atomos Recorder",
+    "Fujifilm": "Fujifilm Camera",
+    "Insta360": "Insta360 Camera",
 }
 
 
@@ -618,6 +620,7 @@ def handle_preflight(params):
         "Canon_MXF", "Canon_CRM", "Canon_MP4",
         "ARRI", "Sony", "RED", "Blackmagic",
         "DJI", "Panasonic", "GoPro", "Nikon", "Atomos",
+        "Fujifilm", "Insta360",
     )
     for card in cards:
         count = len(card.clips)

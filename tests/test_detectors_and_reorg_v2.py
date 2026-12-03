@@ -1155,5 +1155,268 @@ class BridgeStateTests(TempDirCase):
         self.assertFalse(by_label["Z7II"].needs_review)
 
 
+# ===========================================================================
+# Phase B: clock-reset warnings, already-organized count, Nikon DCIM cards,
+# Fujifilm / Insta360, engine module split
+# ===========================================================================
+
+def _venice_card(card_dir, reel="A001", yymmdd="220101"):
+    """A Sony Venice 2 AXSM-style card whose clip names carry ``yymmdd``."""
+    write(os.path.join(card_dir, "MEDIAPRO.xml"),
+          b'<?xml version="1.0"?><MediaProfile xmlns="http://xmlns.sony.net/'
+          b'pro/metadata/mediaprofile"><Properties><System systemKind=" ver.9.990"/>'
+          b'</Properties></MediaProfile>')
+    for n in (1, 2):
+        stem = f"{reel}C00{n}_{yymmdd}1U"
+        cdir = os.path.join(card_dir, "Clip", stem)
+        write(os.path.join(cdir, stem + ".mxf"), b"\x00" * 64)
+        write(os.path.join(cdir, stem + "M01.xml"),
+              b'<NonRealTimeMeta><Device manufacturer="Sony" modelName="MPC-3628"/>'
+              b'</NonRealTimeMeta>')
+    return card_dir
+
+
+def _nikon_mov(model=b"NIKON Z 8"):
+    nctg = atom(b"NCTG", b"NIKON CORPORATION " + model + b" Ver.01.00")
+    return movie_bytes(udta=atom(b"NCDT", nctg))
+
+
+def _video_moves(plan):
+    return [m for m in plan.moves if m.media_type == "video"]
+
+
+class ClockResetWarningTests(TempDirCase):
+    def _scan_plan(self, **kw):
+        cards = scan_input_folder(self.job)
+        return cards, build_reorganize_plan(self.job, cards, **kw)
+
+    def test_reset_clock_inside_dated_folder_warns(self):
+        card = _venice_card(os.path.join(self.job, "20261028", "A001CL77"))
+        cards, plan = self._scan_plan()
+        self.assertEqual(len(plan.date_warnings), 1, plan.warnings)
+        w = plan.date_warnings[0]
+        self.assertEqual(w["source"], card)
+        self.assertEqual(w["card_id"], "A001")
+        self.assertEqual(w["camera_label"], "Venice2")
+        self.assertEqual((w["detected_date"], w["suggested_date"]), ("20220101", "20261028"))
+        self.assertIn("2022-01-01", w["reason"])
+        self.assertIn("2026-10-28", w["reason"])
+        self.assertTrue(any("clock may be reset" in x for x in plan.warnings))
+        # Advisory only: the clip date still routes the card until overridden.
+        self.assertIn(os.sep + "20220101" + os.sep, _video_moves(plan)[0].destination)
+        d = plan.to_dict()
+        self.assertEqual(d["date_warnings"], plan.date_warnings)
+        json.dumps(d)
+
+    def test_date_override_clears_warning(self):
+        card = _venice_card(os.path.join(self.job, "20261028", "A001CL77"))
+        cards, plan = self._scan_plan(assignments=[{"source": card, "date": "20261028"}])
+        self.assertEqual(plan.date_warnings, [])
+        self.assertIn(os.sep + "20261028" + os.sep, _video_moves(plan)[0].destination)
+
+    def test_small_gap_is_not_a_reset(self):
+        # Shot just after midnight / a day off: normal drift, no warning.
+        _venice_card(os.path.join(self.job, "20261028", "A001CL77"), yymmdd="261029")
+        _cards, plan = self._scan_plan()
+        self.assertEqual(plan.date_warnings, [])
+
+    def test_no_ancestor_date_no_warning(self):
+        _venice_card(os.path.join(self.job, "Venice", "A001CL77"))
+        _cards, plan = self._scan_plan()
+        self.assertEqual(plan.date_warnings, [])
+
+
+class AlreadyOrganizedTests(TempDirCase):
+    def test_reorganized_tree_counts_and_moves_nothing(self):
+        fx.make_canon_crm_card(self.job, reel="A001", model="C400")
+        fx.make_audio_card(self.job)
+        cards = scan_input_folder(self.job)
+        plan = build_reorganize_plan(self.job, cards)
+        self.assertGreaterEqual(len(plan.moves), 2)
+        self.assertEqual(plan.already_organized_count, 0)
+        for m in plan.moves:
+            os.makedirs(os.path.dirname(m.destination), exist_ok=True)
+            os.rename(m.source, m.destination)
+        root = plan.root_path
+        cards2 = scan_input_folder(root)
+        plan2 = build_reorganize_plan(root, cards2, job_name=plan.job_name)
+        self.assertEqual(plan2.moves, [], [(m.source, m.destination) for m in plan2.moves])
+        self.assertEqual(plan2.blocked, [])
+        self.assertEqual(plan2.already_organized_count, 2)
+        self.assertEqual(plan2.to_dict()["already_organized_count"], 2)
+
+
+class NikonDcimCardTests(TempDirCase):
+    def _hybrid_card(self, parent, name="Z8_A", sub="100NZ8__"):
+        card = os.path.join(parent, name)
+        dcim = os.path.join(card, "DCIM", sub)
+        write(os.path.join(dcim, "DSC_0001.MOV"), _nikon_mov())
+        write(os.path.join(dcim, "DSC_0002.NEF"), b"\0" * 2048)
+        write(os.path.join(dcim, "DSC_0003.JPG"), b"\xff\xd8\xff" + b"\0" * 2048)
+        write(os.path.join(card, "NIKON", "SETTINGS.BIN"), b"\0" * 64)
+        return card
+
+    def test_card_anchors_at_dcim_root_one_card_across_subfolders(self):
+        card = self._hybrid_card(self.job)
+        write(os.path.join(card, "DCIM", "101NZ8__", "DSC_0101.MOV"), _nikon_mov())
+        cards = scan_input_folder(self.job)
+        self.assertEqual(len(cards), 1, [(c.card_id, c.card_folder) for c in cards])
+        c = cards[0]
+        self.assertEqual(_real(c.card_folder), _real(card))
+        self.assertEqual(c.card_id, "Z8A")
+        self.assertEqual(c.camera_label, "Z8")
+        self.assertFalse(c.needs_review)
+        self.assertEqual(len(c.clips), 2)
+
+    def test_hybrid_stills_and_video_move_as_one_unit(self):
+        card = self._hybrid_card(os.path.join(self.job, "20261028"))
+        os.makedirs(card + "_Reports")
+        cards = scan_input_folder(self.job)
+        plan = build_reorganize_plan(self.job, cards)
+        self.assertEqual(plan.blocked, [], plan.warnings)
+        self.assertEqual([m for m in plan.moves if m.media_type == "photo"], [])
+        sources = sorted(_real(m.source) for m in plan.moves)
+        self.assertEqual(sources, sorted([_real(card), _real(card + "_Reports")]))
+        dest = next(m.destination for m in plan.moves if _real(m.source) == _real(card))
+        self.assertIn(os.path.join("20261028", "Videos", "Z8"), dest)
+
+    def test_multi_day_dcim_cards_route_without_offload_collision(self):
+        day1 = self._hybrid_card(os.path.join(self.job, "20261027"))
+        day2 = self._hybrid_card(os.path.join(self.job, "20261028"))
+        cards = scan_input_folder(self.job)
+        self.assertEqual(len(cards), 2)
+        self.assertEqual({c.card_id for c in cards}, {"Z8A"})
+        plan = build_reorganize_plan(self.job, cards)
+        self.assertEqual(plan.blocked, [], plan.warnings)
+        by_src = {_real(m.source): m for m in plan.moves}
+        self.assertIn(_real(day1), by_src)
+        self.assertIn(_real(day2), by_src)
+        self.assertEqual(by_src[_real(day1)].date, "20261027")
+        self.assertEqual(by_src[_real(day2)].date, "20261028")
+
+    def test_same_day_dcim_offloads_still_blocked(self):
+        self._hybrid_card(os.path.join(self.job, "OffloadA"))
+        self._hybrid_card(os.path.join(self.job, "OffloadB"))
+        plan = build_reorganize_plan(self.job, scan_input_folder(self.job))
+        self.assertEqual(_video_moves(plan), [])
+        reasons = {b["reason"].split(" ")[0] for b in plan.blocked}
+        self.assertIn("offload-collision", reasons)
+
+    def test_cinema_reel_on_different_days_still_blocked(self):
+        fx.make_canon_crm_card(os.path.join(self.job, "20261027"), reel="A001",
+                               embed_date="261027")
+        fx.make_canon_crm_card(os.path.join(self.job, "20261028"), reel="A001",
+                               embed_date="261028")
+        plan = build_reorganize_plan(self.job, scan_input_folder(self.job))
+        self.assertEqual(_video_moves(plan), [])
+        self.assertTrue(any(b["reason"].startswith("offload-collision") for b in plan.blocked))
+
+    def test_dcim_style_card_ids(self):
+        for cid in ("100CANON", "100MSDCF", "118NZ7_2", "100GOPRO", "100MEDIA", "DCIM"):
+            card = engine.CardInfo(camera_type="X", camera_label="X", card_id=cid,
+                                   card_folder="/x/" + cid)
+            self.assertTrue(engine._is_dcim_style_card(card), cid)
+        for cid in ("A001", "CANONA001", "B006"):
+            card = engine.CardInfo(camera_type="X", camera_label="X", card_id=cid,
+                                   card_folder="/x/" + cid)
+            self.assertFalse(engine._is_dcim_style_card(card), cid)
+
+
+class FujifilmInsta360Tests(TempDirCase):
+    def test_registered(self):
+        names = {type(d).__name__ for d in detectors.DETECTORS}
+        self.assertTrue({"FujifilmDetector", "Insta360Detector"} <= names)
+        for eco in ("Fujifilm", "Insta360"):
+            self.assertIn(eco, detectors._DETECTOR_MAP)
+            self.assertIn(eco, GENERIC_ECOSYSTEM_LABELS)
+        self.assertIn(".insv", VIDEO_EXTENSIONS)
+        import bridge
+        self.assertIn("Fujifilm", bridge._GENERIC_LABEL_MAP)
+        self.assertIn("Insta360", bridge._GENERIC_LABEL_MAP)
+
+    def _fuji(self, model, name="DSCF0001.MOV"):
+        udta = qt_text(b"\xa9mak", "FUJIFILM")
+        if model:
+            udta += qt_text(b"\xa9mod", model)
+        return write(os.path.join(self.job, "Fuji", name), movie_bytes(udta=udta))
+
+    def test_fujifilm_models(self):
+        for model, label in (("X-H2S", "XH2S"), ("X-H2", "XH2"), ("GFX100 II", "GFX100II"),
+                             ("GFX100S II", "GFX100SII"), ("GFX100S", "GFX100S")):
+            r = classify_media_file(self._fuji(model), {})
+            self.assertEqual((r.camera_type, r.camera_label, r.confidence),
+                             ("Fujifilm", label, "strong"), model)
+
+    def test_fujifilm_generic_goes_to_review(self):
+        r = classify_media_file(self._fuji(None), {})
+        self.assertEqual((r.camera_type, r.camera_label), ("Fujifilm", "Fujifilm"))
+        self.assertTrue(scan_input_folder(self.job)[0].needs_review)
+
+    def test_fujifilm_stands_down_on_nikon_and_apple(self):
+        p = write(os.path.join(self.job, "Mixed", "DSC_0001.MOV"),
+                  movie_bytes(udta=atom(b"NCDT", atom(b"NCTG", b"NIKON CORPORATION NIKON Z 8"))
+                              + qt_text(b"\xa9cmt", "x") + qt_text(b"\xa9mak", "FUJIFILM")))
+        r = classify_media_file(p, {})
+        self.assertFalse(any(e.camera_type == "Fujifilm" for e in r.evidence))
+        data = fx.make_quicktime_movie_bytes(model="iPhone 15 Pro",
+                                             extra_keys=(("com.fujifilm.note", "FUJIFILM X-T5"),))
+        p = write(os.path.join(self.job, "Phone", "IMG_0001.MOV"), data)
+        r = classify_media_file(p, {})
+        self.assertEqual(r.camera_type, "Apple")
+        self.assertFalse(any(e.camera_type == "Fujifilm" for e in r.evidence))
+
+    def test_insv_definitive_with_model(self):
+        p = write(os.path.join(self.job, "X4", "VID_20261028_101500_00_001.insv"),
+                  movie_bytes(udta=qt_text(b"\xa9mod", "Insta360 X4")))
+        r = classify_media_file(p, {})
+        self.assertEqual((r.camera_type, r.camera_label, r.confidence),
+                         ("Insta360", "Insta360 X4", "definitive"))
+        cards = scan_input_folder(self.job)
+        self.assertEqual(len(cards), 1)
+        self.assertFalse(cards[0].needs_review)
+
+    def test_insv_without_model_is_generic(self):
+        p = write(os.path.join(self.job, "X4", "VID_0001.insv"), b"\0" * 9000)
+        r = classify_media_file(p, {})
+        self.assertEqual((r.camera_type, r.camera_label, r.confidence),
+                         ("Insta360", "Insta360", "definitive"))
+        self.assertTrue(scan_input_folder(self.job)[0].needs_review)
+
+    def test_insta360_mp4_header_and_longest_first(self):
+        p = write(os.path.join(self.job, "Ace", "VID_0001.mp4"),
+                  movie_bytes(udta=qt_text(b"\xa9mak", "Insta360")
+                              + qt_text(b"\xa9mod", "Insta360 Ace Pro 2")))
+        r = classify_media_file(p, {})
+        self.assertEqual((r.camera_type, r.camera_label, r.confidence),
+                         ("Insta360", "Insta360 Ace Pro 2", "strong"))
+        self.assertEqual(detectors._match_model_map("Insta360 GO 3S",
+                                                    detectors.Insta360Detector.MODEL_MAP),
+                         "Insta360 GO 3S")
+
+
+class EngineModuleSplitTests(unittest.TestCase):
+    def test_models_and_backend_reexported(self):
+        import models
+        import resolve_backend
+        for name in ("CAMERA_STRUCTURES", "VIDEO_EXTENSIONS", "SKIP_EXTENSIONS",
+                     "MIN_CLIP_DURATION_SEC", "GENERIC_ECOSYSTEM_LABELS",
+                     "APPLE_DEVICE_ECOSYSTEM", "P2_COMPANION_DIRS", "sanitize_label",
+                     "MediaClip", "CardInfo", "TimelineSpec", "RenderResult",
+                     "ReorgCancelled", "ReorgMove", "ReorgConflict", "ReorgPlan",
+                     "PreflightResult", "RenderPlan"):
+            self.assertIs(getattr(engine, name), getattr(models, name), name)
+        for name in ("REUSE_PROJECT_NAME", "PROJECT_MODES", "STAGING_PREFIX",
+                     "setup_resolve_env", "connect_to_resolve", "read_clip_properties",
+                     "_current_project_name", "_reopen_project", "_format_resolve_fps",
+                     "_set_setting", "_select_premiere_preset", "_staging_dir_name",
+                     "_clear_staging", "_item_name", "_embedded_audio_channels",
+                     "_apply_audio_mapping", "_apply_luts", "_apply_pad_scaling",
+                     "_open_render_project", "_media_by_stem", "_delete_xml",
+                     "render_proxies", "_post_render_cleanup", "write_render_log"):
+            self.assertIs(getattr(engine, name), getattr(resolve_backend, name), name)
+        # The backend reaches engine-owned helpers through the loaded engine.
+        self.assertIs(resolve_backend._engine(), engine)
+
+
 if __name__ == "__main__":
     unittest.main()

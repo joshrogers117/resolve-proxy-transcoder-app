@@ -2917,6 +2917,117 @@ class AtomosDetector(_HeaderBrandDetector):
 
 
 # ============================================================================
+# FUJIFILM DETECTOR
+# ============================================================================
+
+class FujifilmDetector(_HeaderBrandDetector):
+    """Fujifilm X / GFX bodies (.MOV/.MP4).
+
+    Strong on a FUJIFILM maker marker in the QuickTime udta/meta text; the
+    model only when a model string is present (else the bare ``Fujifilm``
+    label → review). Stands down on Apple-device, Blackmagic-marked and
+    Nikon-marked files."""
+
+    ECOSYSTEM = "Fujifilm"
+    MODEL_MAP = {
+        "GFX100S II": "GFX100SII",
+        "GFX100 II": "GFX100II",
+        "GFX100S": "GFX100S",
+        "GFX100": "GFX100",
+        "X-H2S": "XH2S",
+        "X-H2": "XH2",
+        "X-T5": "XT5",
+        "X-T4": "XT4",
+        "X-S20": "XS20",
+        "X-M5": "XM5",
+        "X100VI": "X100VI",
+    }
+    _BRAND_RE = re.compile(r'FUJIFILM', re.IGNORECASE)
+
+    def _standing_down(self, file_path: Path, context: dict) -> bool:
+        if _is_apple_device_file(str(file_path), context):
+            return True
+        if NikonDetector._BRAND_RE.search(_brand_text(file_path, context).upper()):
+            return True
+        if file_path.suffix.lower() == ".mov":
+            is_bmd, _ = _blackmagic_detector._read_blackmagic_metadata(str(file_path), context)
+            return is_bmd
+        return False
+
+    def collect_evidence(self, file_path: Path, context: dict) -> List[DetectionEvidence]:
+        if file_path.suffix.lower() not in self.HEADER_EXTENSIONS:
+            return []
+        text = _brand_text(file_path, context)
+        m = self._BRAND_RE.search(text)
+        if not m or self._standing_down(file_path, context):
+            return []
+        evidence = [self._strong(f"QuickTime header marker '{m.group(0)}'")]
+        model = _match_model_map(text, self.MODEL_MAP)
+        if model:
+            evidence.append(self._strong(f"QuickTime header model={model}", model))
+        return evidence
+
+
+# ============================================================================
+# INSTA360 DETECTOR
+# ============================================================================
+
+class Insta360Detector(_HeaderBrandDetector):
+    """Insta360 360° / action cameras.
+
+    ``.insv`` (Insta360's dual-fisheye MP4) is definitive for the ecosystem;
+    a ``.mp4``/``.mov`` needs an Insta360 marker in the header. The model is
+    named only when the header carries it. ``.lrv`` low-res files are in-camera
+    proxies (never claimed). Stands down on Apple-device and Blackmagic-marked
+    files."""
+
+    ECOSYSTEM = "Insta360"
+    HEADER_EXTENSIONS = (".mov", ".mp4", ".insv")
+    MODEL_MAP = {
+        "Insta360 Ace Pro 2": "Insta360 Ace Pro 2",
+        "Insta360 Ace Pro": "Insta360 Ace Pro",
+        "Insta360 ONE RS": "Insta360 ONE RS",
+        "Insta360 GO 3S": "Insta360 GO 3S",
+        "Insta360 GO 3": "Insta360 GO 3",
+        "Insta360 Pro 2": "Insta360 Pro 2",
+        "Insta360 Titan": "Insta360 Titan",
+        "Insta360 X4": "Insta360 X4",
+        "Insta360 X3": "Insta360 X3",
+    }
+    _BRAND_RE = re.compile(r'Insta360', re.IGNORECASE)
+
+    def _standing_down(self, file_path: Path, context: dict) -> bool:
+        if _is_apple_device_file(str(file_path), context):
+            return True
+        if file_path.suffix.lower() == ".mov":
+            is_bmd, _ = _blackmagic_detector._read_blackmagic_metadata(str(file_path), context)
+            return is_bmd
+        return False
+
+    def collect_evidence(self, file_path: Path, context: dict) -> List[DetectionEvidence]:
+        ext = file_path.suffix.lower()
+        if ext not in self.HEADER_EXTENSIONS:
+            return []
+        evidence: List[DetectionEvidence] = []
+        if ext == ".insv":
+            evidence.append(self._strong(".insv (Insta360)", confidence="definitive",
+                                         method="extension"))
+        elif self._standing_down(file_path, context):
+            return []
+        text = _brand_text(file_path, context)
+        m = self._BRAND_RE.search(text)
+        if m:
+            if ext != ".insv":
+                evidence.append(self._strong(f"QuickTime header marker '{m.group(0)}'"))
+            model = _match_model_map(text, self.MODEL_MAP)
+            if model:
+                evidence.append(self._strong(
+                    f"QuickTime header model={model}", model,
+                    confidence="definitive" if ext == ".insv" else "strong"))
+        return evidence
+
+
+# ============================================================================
 # AUDIO RECORDER DETECTOR
 # ============================================================================
 
@@ -3064,6 +3175,8 @@ _panasonic_detector = PanasonicDetector()
 _gopro_detector = GoProDetector()
 _nikon_detector = NikonDetector()
 _atomos_detector = AtomosDetector()
+_fujifilm_detector = FujifilmDetector()
+_insta360_detector = Insta360Detector()
 _photo_detector = PhotoDetector()
 _audio_detector = AudioRecorderDetector()
 
@@ -3081,6 +3194,8 @@ DETECTORS: List[BaseDetector] = [
     _gopro_detector,      # GoPro header / FIRM atom / GX filenames
     _nikon_detector,      # .nev definitive, NIKON header markers
     _atomos_detector,     # Atomos Ninja/Shogun header markers
+    _fujifilm_detector,   # FUJIFILM header markers (X / GFX)
+    _insta360_detector,   # .insv definitive, Insta360 header markers
     _photo_detector,      # Photo extensions in known structures
 ]
 
@@ -3099,6 +3214,8 @@ _DETECTOR_MAP: Dict[str, BaseDetector] = {
     "GoPro": _gopro_detector,
     "Nikon": _nikon_detector,
     "Atomos": _atomos_detector,
+    "Fujifilm": _fujifilm_detector,
+    "Insta360": _insta360_detector,
 }
 
 
@@ -3143,7 +3260,7 @@ _PROXY_DIR_RE = re.compile(
 # ``DJI_0001.LRF`` next to ``DJI_0001.MP4``. Never originals, never transcoded.
 IN_CAMERA_PROXY_EXTENSIONS = frozenset({'.lrv', '.lrf'})
 _IN_CAMERA_PROXY_EXT_REASONS = {
-    '.lrv': "GoPro low-res proxy (.LRV)",
+    '.lrv': "GoPro / Insta360 low-res proxy (.LRV)",
     '.lrf': "DJI low-res proxy (.LRF)",
 }
 _GOPRO_LRV_STEM_RE = re.compile(r'^GL(\d{6})$', re.IGNORECASE)
