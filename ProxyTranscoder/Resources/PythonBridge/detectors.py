@@ -2302,10 +2302,85 @@ _QT_BRAND_ATOM_CAP = 256 * 1024
 _QT_BRAND_TEXT_CTRL = re.compile(r'[\x00-\x08\x0b-\x1f\x7f]+')
 
 
+# udta / ilst atoms that hold USER text (titles, comments, descriptions) or an
+# editing app's XMP history, never what the camera wrote about itself. An NLE
+# export whose XMP lists "DJI_0001.MP4" as a source, or a clip titled
+# "Ninja Promo", must not read as a DJI / Atomos camera file.
+_QT_BRAND_SKIP_ATOMS = frozenset({
+    b"XMP_", b"\xa9nam", b"\xa9cmt", b"\xa9des", b"\xa9alb", b"\xa9ART",
+    b"desc", b"\xa9inf", b"\xa9key", b"titl", b"auth", b"cprt", b"\xa9cpy",
+    b"\xa9lyr", b"\xa9grp", b"\xa9wrt", b"ldes", b"\xa9dir", b"\xa9prd",
+})
+# moov/meta keys whose VALUES describe the device. Other values (title,
+# description, comment, displayname...) are user text and are skipped; key
+# NAMES are always kept (a writer's namespace, e.g. com.dji.*).
+_QT_BRAND_META_VALUE_RE = re.compile(
+    r'make|model|software|manufacturer|firmware|camera|device|encoder|recorder',
+    re.IGNORECASE)
+_QT_BRAND_META_SKIP_RE = re.compile(
+    r'title|description|comment|album|artist|displayname|keywords|information'
+    r'|copyright|author|director|producer|xmp',
+    re.IGNORECASE)
+
+
+def _brand_udta_chunks(body: bytes) -> List[bytes]:
+    """Brand-relevant payloads of a udta body: every child atom except the
+    user-text / XMP ones; a nested ``meta`` goes through _brand_meta_chunks."""
+    out: List[bytes] = []
+    for ctype, coff, chlen, csize in _qt_iter_atoms_bytes(body, 0, len(body), 128):
+        if ctype in _QT_BRAND_SKIP_ATOMS:
+            continue
+        payload = body[coff + chlen:coff + csize]
+        if ctype == b"meta":
+            out.extend(_brand_meta_chunks(payload))
+        else:
+            out.append(ctype + b" " + payload)
+    return out
+
+
+def _brand_meta_chunks(body: bytes) -> List[bytes]:
+    """Brand-relevant text of a ``meta`` atom (QTFF or ISO flavour): keys-style
+    → all key names + values of device keys (make/model/software...);
+    iTunes-style ilst → every entry except user-text atoms (©nam, desc...).
+    Nothing when the layout isn't recognized (unclaimed → review)."""
+    for skip in (0, 4):
+        keys = ilst = None
+        hdlr_name = b""
+        for atype, off, hlen, size in _qt_iter_atoms_bytes(body, skip, len(body), 64):
+            if atype == b"keys":
+                keys = body[off + hlen:off + size]
+            elif atype == b"ilst":
+                ilst = body[off + hlen:off + size]
+            elif atype == b"hdlr":
+                hdlr_name = body[off + hlen + 24:off + size]
+        if ilst is None:
+            continue
+        out: List[bytes] = [hdlr_name] if hdlr_name else []
+        if keys is not None:
+            names = _qt_parse_keys(keys)
+            if not names:
+                continue
+            values = _qt_parse_ilst(ilst, names)
+            for name in names:
+                out.append(name.encode("utf-8", "replace"))
+                if (name in values and _QT_BRAND_META_VALUE_RE.search(name)
+                        and not _QT_BRAND_META_SKIP_RE.search(name)):
+                    out.append(values[name].encode("utf-8", "replace"))
+            return out
+        for ctype, coff, chlen, csize in _qt_iter_atoms_bytes(ilst, 0, len(ilst), 128):
+            if ctype in _QT_BRAND_SKIP_ATOMS:
+                continue
+            out.append(ilst[coff + chlen:coff + csize])
+        return out
+    return []
+
+
 def _parse_quicktime_brand_info(file_path: str) -> Optional[dict]:
     """{"text": str, "udta": {fourcc: bytes}} for a QuickTime/MP4 file, or
-    None when it has no ``moov``. ``text`` is the latin-1 decoded udta/meta
-    payloads + track handler names with control bytes collapsed to spaces."""
+    None when it has no ``moov``. ``text`` is the latin-1 decoded camera
+    text of udta/meta (user titles, comments and XMP left out, see
+    _QT_BRAND_SKIP_ATOMS) + track handler names, with control bytes
+    collapsed to spaces."""
     file_size = os.path.getsize(file_path)
     if file_size < 16:
         return None
@@ -2327,19 +2402,21 @@ def _parse_quicktime_brand_info(file_path: str) -> Optional[dict]:
 
         for atype, off, hlen, size in _qt_iter_atoms_file(
                 f, moff + mhlen, moff + msize, _QT_MAX_CHILD_ATOMS):
-            if atype in (b"udta", b"meta"):
+            if atype == b"udta":
                 body = _read_body(off, hlen, size)
-                chunks.append(body)
-                if atype == b"udta":
-                    for ctype, coff, chlen, csize in _qt_iter_atoms_bytes(
-                            body, 0, len(body), 128):
+                chunks.extend(_brand_udta_chunks(body))
+                for ctype, coff, chlen, csize in _qt_iter_atoms_bytes(
+                        body, 0, len(body), 128):
+                    if ctype not in _QT_BRAND_SKIP_ATOMS:
                         udta_children.setdefault(
                             ctype.decode("latin-1"), body[coff + chlen:coff + csize])
+            elif atype == b"meta":
+                chunks.extend(_brand_meta_chunks(_read_body(off, hlen, size)))
             elif atype == b"trak":
                 tstart, tend = off + hlen, off + size
                 tudta = _qt_find_child_file(f, tstart, tend, b"udta")
                 if tudta is not None:
-                    chunks.append(_read_body(*tudta, cap=16 * 1024))
+                    chunks.extend(_brand_udta_chunks(_read_body(*tudta, cap=16 * 1024)))
                 mdia = _qt_find_child_file(f, tstart, tend, b"mdia")
                 if mdia is not None:
                     hdlr = _qt_find_child_file(f, mdia[0] + mdia[1], mdia[0] + mdia[2], b"hdlr")
@@ -2724,7 +2801,8 @@ class NikonDetector(_HeaderBrandDetector):
 class AtomosDetector(_HeaderBrandDetector):
     """Atomos external ProRes/DNx recorders (Ninja / Shogun / Sumo).
 
-    Strong on an Atomos/Ninja/Shogun/Sumo marker in udta/meta. Stands down on
+    Strong on an ATOMOS maker marker in udta/meta (Ninja/Shogun/Sumo then
+    name the model; without the marker they are just words). Stands down on
     Apple-device and Blackmagic-marked files (those belong to their own
     detectors)."""
 
@@ -2744,7 +2822,10 @@ class AtomosDetector(_HeaderBrandDetector):
         "Sumo 19": "Sumo 19",
         "Sumo": "Sumo",
     }
-    _BRAND_RE = re.compile(r'(?i:\bATOMOS\b)|\bNinja\b|\bShogun\b|\bSumo\b|\bNINJA\b|\bSHOGUN\b')
+    # The maker marker is REQUIRED: "Ninja" / "Shogun" / "Sumo" alone are
+    # ordinary words (a clip called "Ninja_Edit.mov") and only name the model
+    # once the file is known to be an Atomos recording.
+    _BRAND_RE = re.compile(r'\bATOMOS\b', re.IGNORECASE)
 
     def _standing_down(self, file_path: Path, context: dict) -> bool:
         if _is_apple_device_file(str(file_path), context):
@@ -2766,7 +2847,6 @@ class AtomosDetector(_HeaderBrandDetector):
         if model:
             evidence.append(self._strong(f"QuickTime header model={model}", model))
         return evidence
-
 
 
 # ============================================================================
@@ -3012,6 +3092,8 @@ def in_camera_proxy_reason(file_path) -> Optional[str]:
     if _PROXY_STEM_RE.search(p.stem):
         return "camera proxy filename (*_Proxy)"
     posix = p.as_posix().casefold()
+    if '/contents/proxy/' in posix:
+        return "Panasonic P2 proxy folder (CONTENTS/PROXY)"
     for marker in _SONY_PROXY_DIR_MARKERS:
         if marker in posix:
             return f"Sony proxy folder ({marker.strip('/').upper()})"

@@ -787,5 +787,318 @@ class ReorgTemplateTests(TempDirCase):
             bridge._state.update(saved)
 
 
+
+# ===========================================================================
+# 8. Phase 3 review fixes (C1, H1, M1-M5, L1)
+# ===========================================================================
+
+MXF = b"\x06\x0e\x2b\x34" + b"\0" * 9000
+
+
+class P2CardTests(TempDirCase):
+    """C1: a Panasonic P2 card is ONE card rooted at the folder holding
+    CONTENTS/, its AUDIO essence never becomes an Unidentified card, ICON
+    isn't unclassified media, and the card moves intact."""
+
+    def setUp(self):
+        super().setUp()
+        self.card = os.path.join(self.job, "P2_CARD1")
+        c = os.path.join(self.card, "CONTENTS")
+        for clip in ("0001AB", "0002AB"):
+            write(os.path.join(c, "VIDEO", clip + ".MXF"), MXF)
+            write(os.path.join(c, "AUDIO", clip + "00.MXF"), MXF)
+            write(os.path.join(c, "AUDIO", clip + "01.MXF"), MXF)
+            write(os.path.join(c, "CLIP", clip + ".XML"),
+                  b"<P2Main><ClipContent><Device><Manufacturer>Panasonic</Manufacturer>"
+                  b"<Model>AJ-PX270</Model></Device></ClipContent></P2Main>")
+            write(os.path.join(c, "ICON", clip + ".BMP"), b"BM" + b"\0" * 4096)
+            write(os.path.join(c, "PROXY", clip + ".MP4"), movie_bytes())
+            write(os.path.join(c, "PROXY", clip + ".BIN"), b"\0" * 64)
+            write(os.path.join(c, "VOICE", clip + "00.WAV"), b"RIFF" + b"\0" * 4096)
+        self.cards = scan_input_folder(self.job)
+
+    def test_one_card_rooted_above_contents(self):
+        self.assertEqual(len(self.cards), 1, [(c.camera_label, c.card_folder) for c in self.cards])
+        card = self.cards[0]
+        self.assertEqual(_real(card.card_folder), _real(self.card))
+        self.assertEqual(card.card_id, "P2CARD1")
+        self.assertEqual(card.camera_type, "Panasonic")
+        self.assertEqual(card.camera_label, "AJ-PX270")
+        self.assertEqual(sorted(c.filename for c in card.clips), ["0001AB.MXF", "0002AB.MXF"])
+        self.assertFalse(any(c.camera_type == "Unknown" for c in self.cards),
+                         "P2 audio essence became an Unidentified video card")
+
+    def test_proxy_folder_skipped_as_in_camera_proxy(self):
+        skipped = engine.get_scan_in_camera_proxies()
+        self.assertEqual(sum(s["count"] for s in skipped), 2)
+        self.assertTrue(all("P2" in s["reason"] for s in skipped))
+        self.assertIn("P2", in_camera_proxy_reason(
+            os.path.join(self.card, "CONTENTS", "PROXY", "0001AB.MP4")))
+
+    def test_reorg_moves_whole_card_and_flags_nothing(self):
+        plan = build_reorganize_plan(self.job, self.cards, assignments=[
+            {"source": self.card, "date": "20260203"}])
+        self.assertEqual(plan.blocked, [], plan.blocked)
+        self.assertEqual(plan.needs_review, [])
+        self.assertEqual([_real(m.source) for m in plan.moves], [_real(self.card)])
+        self.assertIn(os.path.join("20260203", "Videos", "AJ-PX270", "P2_CARD1"),
+                      plan.moves[0].destination)
+        self.assertEqual(engine._find_unclassified_media_folders(
+            self.job, [self.card]), [])
+
+    def test_companion_dirs_recognized(self):
+        contents = Path(self.card, "CONTENTS")
+        for d in ("AUDIO", "CLIP", "ICON", "PROXY", "VOICE"):
+            self.assertTrue(engine._is_p2_companion_dir(contents / d), d)
+        self.assertFalse(engine._is_p2_companion_dir(contents / "VIDEO"))
+        # Without the card detected, ICON / AUDIO still aren't unclassified on
+        # their own (the VIDEO folder is the one surfaced).
+        flagged = dict(engine._find_unclassified_media_folders(self.job, []))
+        self.assertEqual([Path(f).name for f in flagged], ["VIDEO"])
+
+    def test_sibling_proxy_beside_card(self):
+        self.assertEqual(_real(derive_proxy_dir(self.cards[0])),
+                         _real(self.card + "_Proxy"))
+
+
+class AssignmentReversalTests(TempDirCase):
+    """H1: withdrawing a label / date really withdraws it."""
+
+    def test_label_withdrawn_returns_to_review(self):
+        folder = os.path.join(self.job, "Mystery")
+        write(os.path.join(folder, "clip.mov"), movie_bytes())
+        cards = scan_input_folder(self.job)
+        assigned = build_reorganize_plan(self.job, cards, assignments=[
+            {"source": folder, "camera_label": "FX3", "date": "20260203"}])
+        self.assertEqual(len(assigned.moves), 1)
+        self.assertEqual(cards[0].camera_label, "FX3")
+        plan = build_reorganize_plan(self.job, cards, assignments=None)
+        self.assertEqual(plan.moves, [], "withdrawn label still moved the card")
+        self.assertEqual([_real(i["source"]) for i in plan.needs_review], [_real(folder)])
+        card = cards[0]
+        self.assertEqual((card.camera_type, card.camera_label), ("Unknown", "Unidentified"))
+        self.assertTrue(card.needs_review)
+        self.assertEqual(card.review_reason, "unidentified-camera")
+        self.assertIsNone(card.date_override)
+        self.assertFalse(card.assignment_confirmed)
+
+    def test_date_withdrawn_returns_to_detected_date(self):
+        card = fx.make_braw_card(self.job, reel="A001")
+        cards = scan_input_folder(self.job)
+        before = build_reorganize_plan(self.job, cards).moves[0].date
+        moved = build_reorganize_plan(self.job, cards, assignments=[
+            {"source": card, "date": "20250704"}])
+        self.assertEqual(moved.moves[0].date, "20250704")
+        after = build_reorganize_plan(self.job, cards, assignments=[])
+        self.assertEqual(after.moves[0].date, before)
+        self.assertIsNone(cards[0].date_override)
+
+    def test_confirm_withdrawn(self):
+        fx.make_braw_card(self.job, reel="A001")
+        cards = scan_input_folder(self.job)
+        engine.apply_card_assignments(cards, [{"source": cards[0].card_folder, "confirm": True}])
+        self.assertTrue(cards[0].assignment_confirmed)
+        engine.apply_card_assignments(cards, None)
+        self.assertFalse(cards[0].assignment_confirmed)
+
+
+class ProxyAnchorTests(TempDirCase):
+    """M1: proxy routing never walks above the scanned folder, unidentified
+    folders get their proxies beside them, and a volume root keeps its proxy
+    folder inside the volume."""
+
+    def test_loose_clips_deep_under_media(self):
+        folder = os.path.join(self.job, "Media", "ClientX", "Day1", "random")
+        write(os.path.join(folder, "clip_0001.mp4"), movie_bytes())
+        card = scan_input_folder(self.job)[0]
+        self.assertEqual(card.camera_label, "Unidentified")
+        self.assertEqual(_real(derive_proxy_dir(card)), _real(folder + "_Proxy"))
+        # Still beside the folder after the user names the camera.
+        engine.apply_card_assignments([card], [{"source": card.card_folder,
+                                                "camera_label": "FX3"}])
+        self.assertEqual(_real(derive_proxy_dir(card)), _real(folder + "_Proxy"))
+
+    def test_walk_stops_at_scan_root(self):
+        picked = os.path.join(self.root, "Videos", "ShootDay")
+        card_dir = fx.make_braw_card(picked, reel="A001")
+        card = scan_input_folder(picked)[0]
+        # Unbounded, the walk would reach Videos/ and name ShootDay_Proxy,
+        # a folder OUTSIDE what the user picked.
+        self.assertEqual(_real(derive_proxy_dir(card)), _real(card_dir + "_Proxy"))
+        card.scan_root = None
+        self.assertEqual(_real(derive_proxy_dir(card)), _real(picked + "_Proxy"))
+        self.assertEqual(_real(derive_proxy_dir(card, scan_root=picked)),
+                         _real(card_dir + "_Proxy"))
+        spec = engine.build_timeline_specs([card], scan_root=picked, final_dirs=True)[0]
+        self.assertEqual(_real(spec.proxy_dir), _real(card_dir + "_Proxy"))
+
+    def test_volume_root_keeps_proxy_inside(self):
+        self.assertEqual(engine._proxy_base_dir("/Volumes/T7", "sibling", ""),
+                         Path("/Volumes/T7/T7_Proxy"))
+        self.assertEqual(engine._proxy_base_dir("/", "sibling", "", "X_Proxy"),
+                         Path("/X_Proxy"))
+        self.assertEqual(engine._proxy_base_dir("/Volumes/T7/A001", "sibling", ""),
+                         Path("/Volumes/T7/A001_Proxy"))
+        self.assertEqual(engine._proxy_base_dir("/Volumes/T7", "custom_root", "/out"),
+                         Path("/out/T7_Proxy"))
+
+
+class BrandFalsePositiveTests(TempDirCase):
+    """M4: user text and NLE XMP never claim a camera."""
+
+    def test_nle_xmp_mentioning_dji_source(self):
+        xmp = (b'<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF><rdf:Description '
+               b'xmpMM:DerivedFrom="DJI_0001.MP4" stRef:filePath="/Volumes/DJI/DJI_0001.MP4">'
+               b'<tiff:Make>DJI</tiff:Make><tiff:Model>Mavic 3</tiff:Model>'
+               b'</rdf:Description></rdf:RDF></x:xmpmeta>')
+        p = write(os.path.join(self.job, "Exports", "edit_v3.mov"),
+                  movie_bytes(udta=atom(b"XMP_", xmp) + qt_text(b"\xa9swr", "Premiere Pro")))
+        self.assertIsNone(classify_media_file(p, {}))
+
+    def test_user_title_ninja_promo(self):
+        p = write(os.path.join(self.job, "Exports", "Ninja_Edit.mov"),
+                  movie_bytes(udta=qt_text(b"\xa9nam", "Ninja Promo")))
+        self.assertIsNone(classify_media_file(p, {}))
+
+    def test_model_word_without_atomos_maker(self):
+        p = write(os.path.join(self.job, "Exports", "promo.mov"),
+                  movie_bytes(udta=qt_text(b"\xa9mod", "Shogun 7")))
+        r = classify_media_file(p, {})
+        self.assertFalse(any(e.camera_type == "Atomos" for e in (r.evidence if r else [])))
+
+    def test_keys_title_ignored_but_make_kept(self):
+        def keys_meta(pairs):
+            names = b"".join(struct.pack(">I", 8 + len(k)) + b"mdta" + k for k, _ in pairs)
+            keys = full(b"keys", struct.pack(">I", len(pairs)) + names)
+            items = b""
+            for i, (_k, v) in enumerate(pairs, 1):
+                data = atom(b"data", struct.pack(">II", 1, 0) + v)
+                items += struct.pack(">I", 8 + len(data)) + struct.pack(">I", i) + data
+            return atom(b"meta", full(b"hdlr", b"\0" * 4 + b"mdta" + b"\0" * 12) + keys
+                        + atom(b"ilst", items))
+        title = write(os.path.join(self.job, "Exports", "a.mov"), movie_bytes(meta=keys_meta(
+            [(b"com.apple.quicktime.title", b"DJI Mavic 3 flight")])))
+        self.assertIsNone(classify_media_file(title, {}))
+        make = write(os.path.join(self.job, "Drone", "b.mov"), movie_bytes(meta=keys_meta(
+            [(b"com.apple.quicktime.make", b"DJI"),
+             (b"com.apple.quicktime.model", b"Mavic 3 Pro")])))
+        r = classify_media_file(make, {})
+        self.assertEqual((r.camera_type, r.camera_label), ("DJI", "Mavic 3 Pro"))
+
+
+class MediaProbeChannelBoundTests(unittest.TestCase):
+    """L1: v2 (and v0) sound entries can't claim absurd channel counts."""
+
+    def entry(self, version, ch16=0, ch32=0):
+        b = bytearray(64)
+        struct.pack_into(">I", b, 0, 64)
+        b[4:8] = b"lpcm"
+        struct.pack_into(">H", b, 16, version)
+        struct.pack_into(">H", b, 24, ch16)
+        struct.pack_into(">I", b, 48, ch32)
+        return bytes(b)
+
+    def test_bounds(self):
+        f = media_probe._audio_entry_channels
+        self.assertEqual(f(self.entry(0, ch16=2)), 2)
+        self.assertEqual(f(self.entry(2, ch16=3, ch32=6)), 6)
+        self.assertEqual(f(self.entry(2, ch16=3, ch32=64)), 64)
+        self.assertIsNone(f(self.entry(2, ch16=3, ch32=65)))
+        self.assertIsNone(f(self.entry(2, ch16=3, ch32=0xFFFFFFFF)))
+        self.assertIsNone(f(self.entry(0, ch16=0)))
+        self.assertIsNone(f(self.entry(1, ch16=500)))
+
+
+class BridgeStateTests(TempDirCase):
+    """M2 / M3 / M5 / H1 bridge state."""
+
+    def setUp(self):
+        super().setUp()
+        import bridge
+        self.bridge = bridge
+        self._saved = dict(bridge._state)
+        bridge._state.clear()
+        bridge._state.update(cards_raw=[], output_path="", resolve=None)
+
+    def tearDown(self):
+        self.bridge._state.clear()
+        self.bridge._state.update(self._saved)
+        super().tearDown()
+
+    def test_scan_resets_destination_and_reorg_state(self):
+        fx.make_braw_card(self.job, reel="A001")
+        st = self.bridge._state
+        st.update(output_path="/elsewhere", source_path="/old", output_mode="custom_root",
+                  output_base="/lucid", available_gb=9.0, preflight_done=True,
+                  selected_sources=["/old/A"], force_rerender=True,
+                  reorg_assignments=[{"source": "/old/A", "camera_label": "X"}],
+                  reorg_plan=object(), reorg_folder_template="camera_first")
+        self.bridge.handle_scan({"path": self.job})
+        self.assertEqual(st["scan_path"], self.job)
+        self.assertEqual(st["source_path"], self.job)
+        self.assertEqual((st["output_path"], st["output_mode"], st["output_base"]),
+                         ("", "sibling", ""))
+        self.assertEqual(st["available_gb"], 0.0)
+        self.assertFalse(st["preflight_done"])
+        self.assertIsNone(st["selected_sources"])
+        self.assertFalse(st["force_rerender"])
+        self.assertIsNone(st["reorg_assignments"])
+        self.assertIsNone(st["reorg_plan"])
+        self.assertIsNone(st["reorg_folder_template"])
+        self.assertEqual(self.bridge._source_path(st["cards_raw"]), self.job)
+
+    def test_source_path_used_everywhere(self):
+        src = Path(self.bridge.__file__).read_text()
+        self.assertNotIn("source_path = str(Path(cards[0].card_folder).parent)", src)
+        self.assertEqual(src.count("source_path = _source_path(cards)"), 3)
+
+    def test_execute_with_changed_assignments_replans(self):
+        folder = os.path.join(self.job, "Mystery")
+        write(os.path.join(folder, "clip.mov"), movie_bytes())
+        self.bridge.handle_scan({"path": self.job})
+        labeled = [{"source": folder, "camera_label": "FX3", "date": "20260203"}]
+        plan = self.bridge.handle_reorganize_plan({"path": self.job, "assignments": labeled})
+        self.assertEqual(len(plan["moves"]), 1)
+        # The user withdrew the label before executing: nothing may move.
+        res = self.bridge.handle_reorganize_execute({"assignments": []}, req_id=7)
+        self.assertTrue(res["replan_required"])
+        self.assertFalse(res["executed"])
+        self.assertEqual(res["plan"]["moves"], [])
+        self.assertTrue(os.path.isdir(folder))
+        self.assertEqual(self.bridge._state["reorg_assignments"], [])
+        # A different label → different moves than previewed → re-review.
+        relabeled = [{"source": folder, "camera_label": "FX6", "date": "20260203"}]
+        res = self.bridge.handle_reorganize_execute({"assignments": relabeled}, req_id=8)
+        self.assertTrue(res["replan_required"])
+        self.assertIn("FX6", res["plan"]["moves"][0]["destination"])
+        self.assertEqual(self.bridge._state["reorg_assignments"], relabeled)
+        self.assertTrue(os.path.isdir(folder))
+
+    def test_check_output_profile_returns_counts(self):
+        cam_a = os.path.join(self.job, "CamA")
+        cam_b = os.path.join(self.job, "CamB")
+        data = movie_bytes(traks=[video_trak(timescale=24, delta=1, samples=240)])
+        for folder in (cam_a, cam_b):
+            for stem in ("clip_01", "clip_02"):
+                write(os.path.join(folder, stem + ".mov"), data)
+        for stem in ("clip_01", "clip_02"):
+            fx.write_proxy_file(cam_a + "_Proxy", stem, duration_sec=10.0)
+        self.bridge.handle_scan({"path": self.job})
+        self.bridge.handle_refresh_destination({"output_mode": "sibling", "output_path": self.job})
+        with mock.patch.object(self.bridge, "connect_to_resolve", return_value=None), \
+                mock.patch.object(self.bridge, "setup_resolve_env"):
+            res = self.bridge.handle_check_output_profile({})
+            json.dumps(res)
+            self.assertEqual(res["clips_to_render"], 2)
+            self.assertEqual(res["clips_proxied"], 2)
+            self.assertEqual([s["card_id"] for s in res["skipped_cards"]], ["CAMA"])
+            self.assertEqual(len(res["cards"]), 2)
+            # force_rerender (remembered from refresh) counts every clip.
+            self.bridge._state["force_rerender"] = True
+            res = self.bridge.handle_check_output_profile({})
+            self.assertEqual(res["clips_to_render"], 4)
+            self.assertEqual(res["skipped_cards"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

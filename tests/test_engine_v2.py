@@ -950,6 +950,245 @@ class ReadClipPropertiesTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# Phase 3: force_rerender staging (C2), empty-timeline frame rate (H2)
+# ---------------------------------------------------------------------------
+
+class ForceRerenderTests(EngineCase):
+    """C2: a force re-render renders through staging, so a failed run leaves
+    the old proxies byte-for-byte intact and reports failure, and a good run
+    atomically replaces them."""
+
+    OLD = 1_500_000_000   # 2017: clearly "the old proxy"
+
+    def setUp(self):
+        super().setUp()
+        self.old = []
+        for i in range(self.clips):
+            path = fx.write_proxy_file(self.pdir, self.stem(i), duration_sec=64.0)
+            os.utime(path, (self.OLD, self.OLD))
+            self.old.append((path, Path(path).read_bytes()))
+
+    def writes(self, audio=2):
+        def write(target, paths):
+            for p in paths:
+                fx.write_proxy_file(target, Path(p).stem, duration_sec=64.0,
+                                    audio_channels=audio)
+                Path(target, f"{Path(p).stem}.xml").write_text("<xml/>")
+        return write
+
+    def test_failed_force_rerender_keeps_old_proxies(self):
+        proj = self.project()   # Resolve writes nothing
+        _, results = self.render(proj, auto_render=True, force_rerender=True)
+        r = results[0]
+        staging = Path(self.pdir) / engine._staging_dir_name(r.timeline_name)
+        self.assertEqual(_real(proj.queue[0][0]), _real(staging), "force didn't stage")
+        for path, data in self.old:
+            self.assertEqual(Path(path).read_bytes(), data, f"{path} was touched")
+        self.assertEqual(r.output_clip_count, 0, "an old proxy passed as new output")
+        self.assertEqual(len(r.failed_clips), self.clips)
+        self.assertFalse(r.success)
+        self.assertIn("No proxy passed verification", r.error)
+        self.assertFalse(staging.exists())
+
+    def test_partial_failure_keeps_that_clips_old_proxy(self):
+        bad = self.stem(1)
+
+        def write(target, paths):
+            for p in paths:
+                if Path(p).stem != bad:
+                    fx.write_proxy_file(target, Path(p).stem, duration_sec=64.0,
+                                        audio_channels=2)
+        proj = self.project(write=write)
+        _, results = self.render(proj, auto_render=True, force_rerender=True)
+        r = results[0]
+        self.assertEqual(r.output_clip_count, self.clips - 1)
+        self.assertEqual(len(r.failed_clips), 1)
+        self.assertIn(bad, r.failed_clips[0])
+        self.assertEqual(Path(self.old[1][0]).read_bytes(), self.old[1][1])
+
+    def test_successful_force_rerender_replaces_atomically(self):
+        proj = self.project(write=self.writes())
+        _, results = self.render(proj, auto_render=True, force_rerender=True)
+        r = results[0]
+        self.assertTrue(r.success)
+        self.assertEqual(r.output_clip_count, self.clips)
+        self.assertEqual(r.failed_clips, [])
+        self.assertEqual(sorted(os.listdir(self.pdir)),
+                         sorted(f"{self.stem(i)}.mov" for i in range(self.clips)))
+        for path, _data in self.old:
+            self.assertGreater(os.stat(path).st_mtime, self.OLD + 1, f"{path} not replaced")
+            self.assertEqual(probe_proxy(Path(path)).audio_tracks, 1)
+
+    def test_unstaged_force_rejects_files_older_than_render_start(self):
+        import time
+        r = engine.RenderResult(
+            timeline_name="t", card_id="F", camera_label="C400", output_dir=self.pdir,
+            source_clip_count=self.clips, success=True,
+            _expected_clips=list(self.card.clips), _output_extensions=frozenset({".mov"}),
+            _force_rerender=True, _render_started_at=time.time())
+        r = engine._post_render_cleanup(r)
+        self.assertEqual(r.output_clip_count, 0)
+        self.assertTrue(all("predates this render" in f for f in r.failed_clips), r.failed_clips)
+        for path, data in self.old:
+            self.assertEqual(Path(path).read_bytes(), data)
+
+    def test_bridge_passes_force_rerender_to_render_proxies(self):
+        src = BRIDGE.read_text()
+        call = src[src.index("results = render_proxies("):]
+        call = call[:call.index("\n        )\n")]
+        self.assertIn("force_rerender=force_rerender", call)
+
+
+class _Timeline:
+    """Timeline fake: records settings; may refuse/lock the frame rate."""
+
+    def __init__(self, events, name, lock_fps=None, report_fps=True):
+        self.events, self.name = events, name
+        self.lock_fps = lock_fps
+        self.report_fps = report_fps
+        self.settings = {}
+        self.items = 0
+
+    def SetSetting(self, key, value):
+        self.events.append(("timeline", key, value))
+        if key == "timelineFrameRate" and (self.lock_fps or self.items):
+            return False      # locked (or no longer empty)
+        self.settings[key] = value
+        return True
+
+    def GetSetting(self, key):
+        if not self.report_fps:
+            return ""
+        if key == "timelineFrameRate":
+            return self.lock_fps or self.settings.get(key, "")
+        return self.settings.get(key, "")
+
+    def GetStartFrame(self):
+        return 0
+
+    def GetEndFrame(self):
+        return 100
+
+
+class EmptyTimelinePool(RecordingPool):
+    def __init__(self, project, lock_fps=None, report_fps=True, empty_ok=True):
+        super().__init__(project)
+        self.lock_fps, self.report_fps, self.empty_ok = lock_fps, report_fps, empty_ok
+        self.timelines = []
+
+    def CreateEmptyTimeline(self, name):
+        self.project.events.append(("create_empty", name))
+        if not self.empty_ok:
+            return None
+        tl = _Timeline(self.project.events, name, self.lock_fps, self.report_fps)
+        self.timelines.append(tl)
+        return tl
+
+    def AppendToTimeline(self, items):
+        self.project.events.append(("append", len(items)))
+        current = self.project.current_timeline
+        current.items += len(items)
+        return [object()] * len(items)
+
+
+class EmptyTimelineProject(RecordingProject):
+    def __init__(self, events, lock_project_fps_after_first=False, **pool_kw):
+        super().__init__(events)
+        self.pool = EmptyTimelinePool(self, **pool_kw)
+        self.current_timeline = None
+        self.lock_after_first = lock_project_fps_after_first
+
+    def SetCurrentTimeline(self, tl):
+        self.events.append(("set_current", getattr(tl, "name", "?")))
+        self.current_timeline = tl
+        return True
+
+    def SetSetting(self, key, value):
+        if key == "timelineFrameRate" and self.lock_after_first and self.pool.timelines:
+            self.events.append(("project_refused", key, value))
+            return False
+        return super().SetSetting(key, value)
+
+
+class EmptyTimelineTests(EngineCase):
+    """H2: frame rate is set on an EMPTY timeline before clips are appended,
+    a multi-rate run gets each timeline at its own rate, and a timeline that
+    Resolve keeps at another rate is never queued."""
+
+    def test_settings_before_append(self):
+        proj = EmptyTimelineProject(self.events)
+        _, results = self.render(proj)
+        self.assertTrue(results[0].success)
+        kinds = [e[0] for e in self.events]
+        self.assertNotIn("create_timeline", kinds)   # no CreateTimelineFromClips
+        i_create = kinds.index("create_empty")
+        i_fps = self.events.index(("timeline", "timelineFrameRate", "23.976"))
+        i_current = kinds.index("set_current")
+        i_append = kinds.index("append")
+        self.assertLess(i_create, i_fps)
+        self.assertLess(i_fps, i_current)
+        self.assertLess(i_current, i_append)
+        # Project-level settings still go first (defense in depth).
+        self.assertLess(self.events.index(("project", "timelineFrameRate", "23.976")), i_create)
+        self.assertEqual(proj.pool.timelines[0].settings["timelineResolutionWidth"], "3840")
+
+    def test_multi_fps_specs(self):
+        for c in self.card.clips[1:]:
+            c.fps = 59.94
+        proj = EmptyTimelineProject(self.events, lock_project_fps_after_first=True)
+        _, results = self.render(proj)
+        self.assertEqual(len(results), 2)
+        self.assertTrue(all(r.success for r in results), [r.error for r in results])
+        rates = sorted(tl.settings["timelineFrameRate"] for tl in proj.pool.timelines)
+        self.assertEqual(rates, ["23.976", "59.94"])
+        self.assertIn(("project_refused", "timelineFrameRate", "59.94"), self.events)
+        self.assertEqual(proj.jobs, 2)
+
+    def test_locked_mismatched_fps_is_not_queued(self):
+        proj = EmptyTimelineProject(self.events, lock_fps="24")
+        _, results = self.render(proj)
+        r = results[0]
+        self.assertFalse(r.success)
+        self.assertIn("not queued", r.error)
+        self.assertIn("24 fps", r.error)
+        self.assertEqual(proj.jobs, 0)
+
+    def test_unreported_fps_still_queues(self):
+        proj = EmptyTimelineProject(self.events, report_fps=False)
+        _, results = self.render(proj)
+        self.assertTrue(results[0].success)
+
+    def test_falls_back_when_empty_timeline_refused(self):
+        proj = EmptyTimelineProject(self.events, empty_ok=False)
+        _, results = self.render(proj)
+        self.assertTrue(results[0].success)
+        kinds = [e[0] for e in self.events]
+        self.assertEqual(kinds.count("create_empty"), 2)    # name, then suffixed
+        self.assertIn("create_timeline", kinds)
+        self.assertNotIn("append", kinds)
+
+    def test_set_setting_prefers_set_settings(self):
+        calls = []
+        both = SimpleNamespace(SetSettings=lambda d: calls.append(("many", d)) or True,
+                               SetSetting=lambda k, v: calls.append(("one", k, v)) or True)
+        self.assertTrue(engine._set_setting(both, "timelineFrameRate", "25"))
+        self.assertEqual(calls, [("many", {"timelineFrameRate": "25"})])
+        calls.clear()
+        refusing = SimpleNamespace(SetSettings=lambda d: calls.append("many") or False,
+                                   SetSetting=lambda k, v: calls.append("one") or True)
+        self.assertTrue(engine._set_setting(refusing, "x", "1"))
+        self.assertEqual(calls, ["many", "one"])
+        self.assertFalse(engine._set_setting(SimpleNamespace(), "x", "1"))
+
+    def test_read_timeline_fps(self):
+        f = engine._read_timeline_fps
+        self.assertEqual(f(SimpleNamespace(GetSetting=lambda k: "29.97 DF")), 29.97)
+        self.assertEqual(f(SimpleNamespace(GetSetting=lambda k: 25)), 25.0)
+        self.assertIsNone(f(SimpleNamespace(GetSetting=lambda k: "")))
+        self.assertIsNone(f(SimpleNamespace()))
+
+
+# ---------------------------------------------------------------------------
 # Bridge
 # ---------------------------------------------------------------------------
 
@@ -980,7 +1219,7 @@ class BridgeLogTests(unittest.TestCase):
         call = src[src.index("proxy_mod.prepare_render(cards, source_path, output_mode, output_base,"):]
         call = call[:call.index(")\n")]
         self.assertIn("profile=profile", call)
-        self.assertIn("profile=profile)", src[src.index("def _profile_check_and_estimate"):])
+        self.assertIn("profile=profile", src[src.index("def _profile_check_and_estimate"):])
 
 
 if __name__ == "__main__":

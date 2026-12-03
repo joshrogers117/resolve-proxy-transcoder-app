@@ -290,12 +290,23 @@ def handle_scan(params):
 
     cards = scan_input_folder(path)
     _state["cards_raw"] = cards
-    # A new scan starts a new job: forget the previous selection / preflight.
+    # A new scan starts a new job: forget the previous destination, selection,
+    # preflight and reorganize plan/assignments, so nothing from the last
+    # folder (its custom output, its card choices) leaks into this one.
     # (The Resolve clip-property cache is kept: it is keyed on each file's
     # path, mtime and size, so it stays valid across scans.)
+    _state["scan_path"] = path
+    _state["source_path"] = path
+    _state["output_path"] = ""
+    _state["output_mode"] = "sibling"
+    _state["output_base"] = ""
+    _state["available_gb"] = 0.0
     _state["selected_sources"] = None
     _state["force_rerender"] = False
     _state["preflight_done"] = False
+    _state["reorg_assignments"] = None
+    _state["reorg_plan"] = None
+    _state["reorg_folder_template"] = None
     return {
         "cards": [serialize_card(c) for c in cards],
         # Camera-written proxies the scan recognized and left out (only
@@ -376,6 +387,32 @@ def _output_routing(params, output_path):
     return output_mode, output_base
 
 
+def _source_path(cards):
+    """The folder the user scanned (proxy-dir walks never go above it); the
+    first card's parent only when no scan recorded one."""
+    return _state.get("scan_path") or str(Path(cards[0].card_folder).parent)
+
+
+def _render_counts(cards, selected_sources, force_rerender):
+    """clips_to_render / clips_proxied / skipped_cards for the current proxy
+    states, the same numbers preflight reports (selection and force apply)."""
+    is_selected = proxy_mod.selected_card_filter(selected_sources)
+    chosen = [card for card in cards if is_selected(card)]
+    skipped = []
+    if not force_rerender:
+        skipped = [{
+            "card_id": card.card_id,
+            "camera_label": _friendly_label(card.camera_label),
+            "clip_count": card.clip_count,
+            "reason": "All clips already proxied",
+        } for card in chosen if card.proxy_status == "complete"]
+    return {
+        "clips_to_render": len(_clips_to_estimate(cards, selected_sources, force_rerender)),
+        "clips_proxied": sum(card.proxied_count for card in chosen),
+        "skipped_cards": skipped,
+    }
+
+
 def _clips_to_estimate(cards, selected_sources, force_rerender):
     is_selected = proxy_mod.selected_card_filter(selected_sources)
     return [c for card in cards if is_selected(card) for c in card.clips
@@ -394,9 +431,9 @@ def _profile_check_and_estimate(profile, resolve):
     if cards and _state.get("preflight_done"):
         try:
             proxy_mod._detect_existing_proxies(
-                cards, Path(_state.get("source_path") or cards[0].card_folder),
+                cards, Path(_source_path(cards)),
                 _state.get("output_mode", "sibling"), _state.get("output_base", ""),
-                profile=profile)
+                profile=profile, scan_root=_state.get("scan_path"))
         except Exception as e:
             log.warning(f"Could not re-check existing proxies for this profile: {e}")
     selected, force = _selection_from_state()
@@ -570,6 +607,11 @@ def handle_preflight(params):
         all_clips.extend(card.clips)
     all_clips = _read_clip_properties_cached(resolve, all_clips)
 
+    # Refine from the DETECTED identity, not an assigned one: user
+    # assignments are re-applied below on top of the refreshed snapshot.
+    for card in cards:
+        proxy_mod.restore_card_identity(card)
+
     # Update cards with enriched clips and refresh card-level labels
     clip_idx = 0
     GENERIC_TYPES = (
@@ -616,14 +658,19 @@ def handle_preflight(params):
                 # that is now confidently named clears review, and one that is
                 # still generic stays flagged.
                 proxy_mod._evaluate_card_review(card)
+        # Resolve's refinement is now the identity assignments restore to.
+        proxy_mod.snapshot_card_identity(card)
+    if _state.get("reorg_assignments"):
+        proxy_mod.apply_card_assignments(cards, _state["reorg_assignments"])
 
     # Run preflight
-    source_path = str(Path(cards[0].card_folder).parent)
+    source_path = _source_path(cards)
     pf = run_preflight_checks(
         cards, output_path, source_path, 0,
         output_mode=output_mode, output_base=output_base,
         profile=profile,
         selected_sources=selected_sources, force_rerender=force_rerender,
+        scan_root=_state.get("scan_path"),
     )
     _remember_preflight(pf, source_path, output_mode, output_base,
                         selected_sources, force_rerender)
@@ -662,12 +709,13 @@ def handle_refresh_destination(params):
     _state["output_path"] = output_path
     output_mode, output_base = _output_routing(params, output_path)
 
-    source_path = _state.get("source_path") or str(Path(cards[0].card_folder).parent)
+    source_path = _source_path(cards)
     pf = run_preflight_checks(
         cards, output_path, source_path, 0,
         output_mode=output_mode, output_base=output_base,
         profile=profile,
         selected_sources=selected_sources, force_rerender=force_rerender,
+        scan_root=_state.get("scan_path"),
     )
     _remember_preflight(pf, source_path, output_mode, output_base,
                         selected_sources, force_rerender)
@@ -699,8 +747,8 @@ def handle_render(params, req_id):
     assignments = params.get("assignments")
     if assignments is None:
         assignments = _state.get("reorg_assignments")
-    if assignments:
-        proxy_mod.apply_card_assignments(cards, assignments)
+    # Always applied: with none it restores each card's detected identity.
+    proxy_mod.apply_card_assignments(cards, assignments)
 
     _cancel_render.clear()
     # _streaming_active is set by the main loop before this thread starts
@@ -727,11 +775,12 @@ def handle_render(params, req_id):
 
         # Resume: re-detect proxies now, replace only unusable ones, and build
         # timelines from the clips that still need a proxy.
-        source_path = str(Path(cards[0].card_folder).parent)
+        source_path = _source_path(cards)
         plan = proxy_mod.prepare_render(cards, source_path, output_mode, output_base,
                                         profile=profile,
                                         selected_sources=selected_sources,
-                                        force_rerender=force_rerender)
+                                        force_rerender=force_rerender,
+                                        scan_root=_state.get("scan_path"))
         specs = plan.specs
         if not specs:
             return {
@@ -787,6 +836,9 @@ def handle_render(params, req_id):
             output_mode=output_mode,
             profile=profile,
             project_mode=project_mode,
+            # Staged + verified + atomically swapped in, so a failed re-render
+            # never truncates a good proxy and an old one can't pass as new.
+            force_rerender=force_rerender,
         )
 
         # Results already have post-render cleanup applied by render_proxies()
@@ -870,30 +922,40 @@ def handle_reorganize_execute(params, req_id):
     job_name = params.get("job_name")
     # Assignments may be re-sent at execute; otherwise reuse the ones from the
     # plan step so the rebuilt plan is identical to what the user reviewed.
-    assignments = params.get("assignments")
-    if assignments is None:
-        assignments = _state.get("reorg_assignments")
-    folder_template = _state.get("reorg_folder_template", "standard")
+    previewed_assignments = _state.get("reorg_assignments")
+    assignments = params.get("assignments") if "assignments" in params else None
+    assignments_changed = (
+        "assignments" in params
+        and proxy_mod._normalize_assignments(assignments)
+        != proxy_mod._normalize_assignments(previewed_assignments))
+    if not assignments_changed:
+        assignments = previewed_assignments
+    folder_template = _state.get("reorg_folder_template") or "standard"
     if params.get("folder_template") and params["folder_template"] != folder_template:
         # Executing a layout the user never previewed is refused.
         raise ValueError(
             f"folder_template {params['folder_template']!r} differs from the "
             f"previewed plan ({folder_template!r}). Rebuild the plan first.")
-    if job_name and job_name != plan.job_name:
-        # Rebuild the plan with the new job name. The rebuild can change which
-        # cards are blocked/needs_review (different root → different
-        # destinations → different collisions), so we must NOT silently execute
-        # a plan the user never saw (finding #74). If the rebuilt plan still has
-        # blocked or needs_review items, surface the NEW plan for re-review
-        # instead of executing.
+    job_changed = bool(job_name and job_name != plan.job_name)
+    if job_changed or assignments_changed:
+        # Rebuild the plan with the new job name / assignments. The rebuild can
+        # change which cards are blocked/needs_review (different root or labels
+        # → different destinations → different collisions), so we must NOT
+        # silently execute a plan the user never saw (finding #74). If the
+        # rebuilt plan has blocked or needs_review items — or, after an
+        # assignment change, moves that differ from the previewed ones —
+        # surface the NEW plan for re-review instead of executing.
+        previewed_moves = [(m.source, m.destination) for m in plan.moves]
         cards = _state.get("cards_raw", [])
         path = params.get("path", plan.scan_path or str(Path(plan.root_path).parent))
         plan = build_reorganize_plan(
-            path, cards, job_name=job_name, assignments=assignments,
+            path, cards, job_name=job_name or plan.job_name, assignments=assignments,
             folder_template=folder_template,
         )
         _state["reorg_plan"] = plan
-        if plan.needs_review or plan.blocked:
+        _state["reorg_assignments"] = assignments
+        moves_changed = previewed_moves != [(m.source, m.destination) for m in plan.moves]
+        if plan.needs_review or plan.blocked or (assignments_changed and moves_changed):
             # Streaming caller expects a final result on this id; return a
             # non-executing result that carries the rebuilt plan so the UI can
             # re-present it. _streaming_active is cleared in the finally below.
@@ -1038,10 +1100,16 @@ def handle_check_output_profile(params):
         resolve = connect_to_resolve()
         _state["resolve"] = resolve
     check, estimated, space_error = _profile_check_and_estimate(profile, resolve)
+    cards = _state.get("cards_raw", [])
+    selected, force = _selection_from_state()
+    # Proxy states were just re-detected for THIS profile (its prefix/suffix
+    # names), so the counts can change with it: send them, never stale ones.
     return {
         "profile_check": check,
         "estimated_size_gb": round(estimated, 2),
         "space_error": space_error,
+        **_render_counts(cards, selected, force),
+        "cards": [serialize_card(c) for c in cards],
     }
 
 

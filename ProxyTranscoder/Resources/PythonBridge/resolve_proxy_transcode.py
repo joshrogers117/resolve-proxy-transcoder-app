@@ -335,6 +335,13 @@ class CardInfo:
     # than filed under a date the user didn't ask for).
     date_override: Optional[str] = None
     date_override_error: Optional[str] = None
+    # Scan-time (or post-preflight) identity, before any user assignment:
+    # every apply_card_assignments call restores it first, so withdrawing a
+    # label or date puts the card back exactly as detection left it.
+    _orig_identity: Optional[dict] = field(default=None, repr=False)
+    # The folder the user scanned. Proxy routing never walks above it
+    # (_find_camera_type_folder), whichever caller derives the proxy dir.
+    scan_root: Optional[str] = None
 
     @property
     def clip_count(self) -> int:
@@ -418,6 +425,12 @@ class RenderResult:
     # True when the job exported audio, so a proxy of a clip with audio that
     # came out with no sound track is flagged. False (unknown) skips the check.
     _export_audio: bool = field(default=False, repr=False)
+    # force_rerender job: an existing proxy must not count as this render's
+    # output. With staging (the norm) only staged files are looked at; without
+    # it, files older than _render_started_at are rejected.
+    _force_rerender: bool = field(default=False, repr=False)
+    # time.time() right before StartRendering.
+    _render_started_at: Optional[float] = field(default=None, repr=False)
 
 
 # ============================================================================
@@ -452,6 +465,45 @@ def extract_card_id_from_filename(filename: str) -> Optional[str]:
     if match:
         return match.group(1).upper().replace('_', '')
     return None
+
+
+# Panasonic P2: CONTENTS/ subfolders that hold the card's non-video parts.
+# They belong to the P2 card (VIDEO is the only one transcoded): AUDIO holds
+# per-channel audio MXF essence (never a video card), CLIP the clip XML, ICON
+# thumbnails (.BMP), PROXY in-camera proxies and VOICE voice memos.
+P2_COMPANION_DIRS = frozenset({"AUDIO", "CLIP", "ICON", "PROXY", "VOICE"})
+
+
+def _p2_card_root(file_path: Path) -> Optional[Path]:
+    """The P2 card root (the folder holding CONTENTS/) for a file directly in
+    CONTENTS/VIDEO, else None."""
+    parent = file_path.parent
+    if parent.name.upper() == "VIDEO" and parent.parent.name.upper() == "CONTENTS":
+        return parent.parent.parent
+    return None
+
+
+def _is_p2_contents_dir(path: Path) -> bool:
+    """True for a P2 CONTENTS/ folder: named CONTENTS and holding VIDEO/ (the
+    Canon XF CONTENTS/ holds CLIPSnnn/ instead, and isn't one)."""
+    if path.name.upper() != "CONTENTS":
+        return False
+    try:
+        return any(d.is_dir() and d.name.upper() == "VIDEO" for d in path.iterdir())
+    except OSError:
+        return False
+
+
+def _is_p2_companion_dir(path) -> bool:
+    """True when `path` is (or is inside) a P2 CONTENTS/{AUDIO,CLIP,ICON,PROXY,
+    VOICE} folder whose CONTENTS/ also holds VIDEO/."""
+    p = Path(path)
+    for cur in (p, *p.parents):
+        if cur.name.upper() in P2_COMPANION_DIRS and _is_p2_contents_dir(cur.parent):
+            return True
+        if cur.name.upper() == "CONTENTS":
+            break
+    return False
 
 
 def _find_card_folder(file_path: str, cam_type: str) -> str:
@@ -493,6 +545,16 @@ def _find_card_folder(file_path: str, cam_type: str) -> str:
                 reel_candidate = str(parent.parent)
         if reel_candidate:
             return reel_candidate
+        return str(fp.parent)
+
+    if cam_type == "Panasonic":
+        # P2 card: {Card}/CONTENTS/VIDEO/*.MXF beside CONTENTS/{AUDIO,CLIP,
+        # ICON,PROXY,VOICE}. The card is the folder holding CONTENTS/, so the
+        # whole card (audio essence, clip XML, icons, proxies) moves as one
+        # folder and proxies land beside the card, never inside CONTENTS/.
+        p2_root = _p2_card_root(fp)
+        if p2_root is not None:
+            return str(p2_root)
         return str(fp.parent)
 
     if cam_type == "Canon_MP4":
@@ -681,6 +743,12 @@ def scan_input_folder(input_path: str) -> List[CardInfo]:
                    and not d.endswith('_Proxy')
                    and not d.endswith('_Reports')
                    and d not in SKIP_FOLDER_NAMES]
+        if _is_p2_contents_dir(Path(root)):
+            # P2 card: AUDIO/*.MXF is audio essence (never an Unidentified
+            # video card), CLIP/ICON/VOICE hold no video. PROXY stays in the
+            # walk so its files are recorded as skipped in-camera proxies.
+            dirs[:] = [d for d in dirs
+                       if d.upper() not in P2_COMPANION_DIRS or d.upper() == "PROXY"]
         dirs.sort()
 
         for filename in files:
@@ -756,10 +824,20 @@ def scan_input_folder(input_path: str) -> List[CardInfo]:
         # no trustworthy reel in its name, so all of a folder's unidentified
         # clips form ONE card keyed on the folder (one review item, one
         # assignment, one move).
+        # Determine the "card folder" for output routing
+        card_folder = _find_card_folder(file_path, detection.camera_type)
+        p2_root = (_p2_card_root(fp)
+                   if detection.camera_type == "Panasonic" else None)
+
         if detection.camera_type == UNIDENTIFIED_CAMERA_TYPE:
             card_id = None
         else:
             card_id = extract_card_id_from_filename(filename)
+        if card_id is None and p2_root is not None:
+            # P2 clip names (0001AB.MXF) carry no reel; the card root folder
+            # name does ("P2_CARD1", "A001"), never the generic "VIDEO".
+            cleaned = re.sub(r'[^A-Za-z0-9]+', '', p2_root.name).upper()
+            card_id = (cleaned or p2_root.name.upper())[:32] or None
         if card_id is None and detection.camera_type != UNIDENTIFIED_CAMERA_TYPE:
             # Try Canon card folder pattern (CanonA001, CanonB005, CanonA_0003)
             for parent in fp.parents:
@@ -777,9 +855,6 @@ def scan_input_folder(input_path: str) -> List[CardInfo]:
             # length only to guard against pathological names.
             cleaned = re.sub(r'[^A-Za-z0-9]+', '', fp.parent.name).upper()
             card_id = (cleaned or fp.parent.name.upper())[:32]
-
-        # Determine the "card folder" for output routing
-        card_folder = _find_card_folder(file_path, detection.camera_type)
 
         clip = MediaClip(
             path=file_path,
@@ -808,6 +883,7 @@ def scan_input_folder(input_path: str) -> List[CardInfo]:
                 card_folder=card_folder,
                 clips=[clip],
                 detection=detection,
+                scan_root=str(input_dir),
             )
 
     cards = sorted(cards_by_id.values(), key=lambda c: (c.camera_type, c.card_id))
@@ -820,6 +896,7 @@ def scan_input_folder(input_path: str) -> List[CardInfo]:
     # are flagged so the reorg planner refuses to auto-route them.
     for card in cards:
         _evaluate_card_review(card)
+        snapshot_card_identity(card)
 
     # Assign card/offload-scoped proxy folders BEFORE detecting existing
     # proxies, so two distinct cards never share one _Proxy folder (#24 #46 #49).
@@ -1019,6 +1096,35 @@ def parse_date_override(value) -> str:
     return parsed
 
 
+_IDENTITY_FIELDS = ("camera_type", "camera_label", "detection", "needs_review",
+                    "review_reason", "suggested_label")
+
+
+def snapshot_card_identity(card: CardInfo) -> None:
+    """Record the card's current (detected, unassigned) identity as the one
+    apply_card_assignments restores. Called after scan's review gate and
+    after preflight refines labels from Resolve."""
+    snap = {f: getattr(card, f) for f in _IDENTITY_FIELDS}
+    snap["candidates"] = list(card.candidates or [])
+    card._orig_identity = snap
+
+
+def restore_card_identity(card: CardInfo) -> None:
+    """Undo every user assignment on a card: its detected identity comes back
+    (snapshotting it first if none was taken yet) and the date override /
+    confirmation are cleared."""
+    snap = card._orig_identity
+    if snap is None:
+        snapshot_card_identity(card)
+    else:
+        for f in _IDENTITY_FIELDS:
+            setattr(card, f, snap[f])
+        card.candidates = list(snap["candidates"])
+    card.date_override = None
+    card.date_override_error = None
+    card.assignment_confirmed = False
+
+
 def apply_card_assignments(cards: List[CardInfo], assignments) -> None:
     """Apply user camera assignments to scanned cards, in place and idempotently.
 
@@ -1037,7 +1143,13 @@ def apply_card_assignments(cards: List[CardInfo], assignments) -> None:
     fix. They only proceed when the assignment carries confirm=True (explicit
     user override). We mark such confirmed cards via `assignment_confirmed` so
     the planner's safety nets know the user accepted the risk.
+
+    Every call starts from the cards' detected identity (restore_card_identity)
+    and applies ONLY the assignments passed now, so a label or date the user
+    withdrew is really gone: the card is back in review / on its own date.
     """
+    for card in cards:
+        restore_card_identity(card)
     norm = _normalize_assignments(assignments)
     if not norm:
         return
@@ -1056,8 +1168,6 @@ def apply_card_assignments(cards: List[CardInfo], assignments) -> None:
             card.camera_type = clean
 
         # Optional shoot-date override (works on ANY card, confident or not).
-        card.date_override = None
-        card.date_override_error = None
         raw_date = a.get("date")
         if raw_date not in (None, ""):
             try:
@@ -1193,7 +1303,8 @@ def _proxy_files_by_stem(proxy_folder: Path) -> Dict[str, List[Tuple[Path, int, 
 def _detect_existing_proxies(cards: List[CardInfo], scan_dir: Path,
                              output_mode: str = "sibling",
                              output_base: str = "",
-                             profile: Optional[OutputProfile] = None):
+                             profile: Optional[OutputProfile] = None,
+                             scan_root: Optional[str] = None):
     """
     Card-scoped, per-clip proxy detection for the ACTUAL chosen
     output_mode/output_base.
@@ -1235,7 +1346,7 @@ def _detect_existing_proxies(cards: List[CardInfo], scan_dir: Path,
         # Canonical, card-scoped proxy folder for the chosen mode. This is the
         # exact location render writes to and the only folder cleanup is ever
         # allowed to touch — never a shared label-only folder.
-        proxy_folder = Path(derive_proxy_dir(card, output_mode, output_base))
+        proxy_folder = Path(derive_proxy_dir(card, output_mode, output_base, scan_root))
         if not proxy_folder.exists():
             continue
         proxy_files = _proxy_files_by_stem(proxy_folder)
@@ -2601,6 +2712,13 @@ def _find_unclassified_media_folders(
         if any(root_path == cp or root_path.is_relative_to(cp)
                for cp in card_resolved):
             continue
+        # P2 CONTENTS/{AUDIO,CLIP,ICON,PROXY,VOICE} belong to their card: when
+        # the card was detected they're inside its tree (above); otherwise its
+        # CONTENTS/VIDEO is flagged on its own, and the icons / audio essence
+        # are not separate unclassified media.
+        if _is_p2_companion_dir(root_path):
+            dirs[:] = []
+            continue
 
         in_dcim = root_path.name == "DCIM" or any(
             p.name == "DCIM" for p in root_path.parents
@@ -2799,8 +2917,9 @@ def build_reorganize_plan(
     # post-assignment state (an assignment can both RESOLVE one card's review
     # and CREATE a fresh duplicate-destination collision — both handled below).
     folder_template = validate_folder_template(folder_template)
-    if assignments:
-        apply_card_assignments(cards, assignments)
+    # Always called: with no assignments it restores every card's detected
+    # identity, so a label/date withdrawn since the last plan is gone.
+    apply_card_assignments(cards, assignments)
     # Audio/photo folders aren't CardInfo objects; their label/date overrides
     # are looked up by source path when their moves are planned.
     folder_overrides = _normalize_assignments(assignments)
@@ -4052,7 +4171,8 @@ def run_preflight_checks(cards: List[CardInfo], output_path: str,
                           output_base: str = "",
                           profile: Optional[OutputProfile] = None,
                           selected_sources=None,
-                          force_rerender: bool = False) -> PreflightResult:
+                          force_rerender: bool = False,
+                          scan_root: Optional[str] = None) -> PreflightResult:
     """Run pre-flight validation before rendering.
 
     output_mode/output_base thread the chosen render destination through to
@@ -4089,11 +4209,11 @@ def run_preflight_checks(cards: List[CardInfo], output_path: str,
         card.proxied_count = 0
         card.already_proxied = False
         card.proxy_folder = None
-    _assign_proxy_dirs(cards, output_mode, output_base)
+    _assign_proxy_dirs(cards, output_mode, output_base, scan_root)
     _detect_existing_proxies(
         cards, Path(source_path),
         output_mode=output_mode, output_base=output_base,
-        profile=profile,
+        profile=profile, scan_root=scan_root,
     )
 
     # Surface any subtrees the scan could not read (finding #47) so the user
@@ -4431,13 +4551,24 @@ def _reopen_project(pm, prev_name: Optional[str], temp_name: str) -> None:
         log.warning(f"Could not reopen Resolve project '{prev_name}': {e}")
 
 
-def _find_camera_type_folder(card: CardInfo) -> str:
+def _within(path: Path, root: str) -> bool:
+    try:
+        return Path(os.path.realpath(path)).is_relative_to(os.path.realpath(root))
+    except (OSError, ValueError):
+        return False
+
+
+def _find_camera_type_folder(card: CardInfo, scan_root: Optional[str] = None) -> str:
     """
     Find the camera type folder for proxy output routing.
     Returns the folder that should get a _Proxy sibling.
     e.g., Videos/AlexaMini/... → Videos/AlexaMini
     e.g., Videos/C300Mk3/... → Videos/C300Mk3
     e.g., Videos/FX3/... → Videos/FX3
+
+    The walk never goes above `scan_root` (default: the card's own
+    `scan_root`, the folder the user scanned): folders outside the pick are
+    not ours to name proxies after.
     """
     if not card.clips:
         return card.card_folder
@@ -4447,6 +4578,11 @@ def _find_camera_type_folder(card: CardInfo) -> str:
     # Never walk up to a Videos/ ancestor here: that would name the proxy
     # folder after whatever the phone folder happened to be nested in.
     if _is_apple_device_card(card.clips):
+        return card.card_folder
+    # Unidentified clips (no detector claimed them): the folder is all we
+    # know, so its proxies go beside it ({Folder}_Proxy), never beside some
+    # unrelated Media/ or Videos/ ancestor.
+    if _is_unidentified_detection(card.clips):
         return card.card_folder
 
     # Find the camera type folder by looking for a folder that has
@@ -4458,8 +4594,14 @@ def _find_camera_type_folder(card: CardInfo) -> str:
 
     # Walk up from card_folder, checking if siblings include _Proxy folders
     # or if the parent has a project-level name like "Videos".
+    root = scan_root or card.scan_root
+    if root and not _within(card_folder, root):
+        root = None   # card outside the scanned folder: no bound to apply
+    root_real = os.path.realpath(root) if root else None
     current = card_folder
     while current != current.parent:
+        if root_real is not None and os.path.realpath(current) == root_real:
+            break   # reached the scanned folder: never walk above it
         parent = current.parent
         # Check if parent contains other _Proxy folders (sign we're at camera type level)
         try:
@@ -4485,6 +4627,16 @@ def _find_camera_type_folder(card: CardInfo) -> str:
 # recordings. Such folders are "cardless" (no DCIM/reel structure), so their
 # proxy routing is keyed on the DEVICE label rather than on the folder name.
 APPLE_DEVICE_ECOSYSTEM = "Apple"
+
+
+def _is_unidentified_detection(clips: List[MediaClip]) -> bool:
+    """True when scan-time detection claimed none of these clips (catch-all
+    "Unknown" card), whatever label the user assigned since."""
+    return bool(clips) and all(
+        getattr(getattr(c, "detection", None), "camera_type", None)
+        == UNIDENTIFIED_CAMERA_TYPE
+        for c in clips
+    )
 
 
 def _is_apple_device_card(clips: List[MediaClip]) -> bool:
@@ -4534,7 +4686,24 @@ def _proxy_base_dir(camera_folder: str, output_mode: str,
     proxy_base_name = base_name or f"{cam_path.name}_Proxy"
     if output_mode == "custom_root" and output_base:
         return Path(output_base) / proxy_base_name
+    if _is_volume_root(cam_path):
+        # A card mounted (or picked) as a whole volume: its sibling would be
+        # /Volumes/T7_Proxy (the mount table, not a drive). Put the proxy
+        # folder inside the volume instead.
+        return cam_path / proxy_base_name
     return cam_path.parent / proxy_base_name
+
+
+def _is_volume_root(path: Path) -> bool:
+    """True for a filesystem root / mount point (e.g. /Volumes/T7), where a
+    sibling folder can't be created on the same drive."""
+    parent = path.parent
+    if parent == path or parent == Path("/Volumes"):
+        return True
+    try:
+        return os.path.ismount(path)
+    except OSError:
+        return False
 
 
 def _casefold_key(name: str) -> str:
@@ -4617,7 +4786,8 @@ def _resolve_proxy_subfolders(
 
 
 def _assign_proxy_dirs(cards: List[CardInfo], output_mode: str = "sibling",
-                       output_base: str = "") -> None:
+                       output_base: str = "",
+                       scan_root: Optional[str] = None) -> None:
     """Assign each card a disambiguation subfolder iff it shares a camera-type
     `_Proxy` folder with another distinct card whose proxy FILENAMES overlap
     (findings #24 #46 #49), for the ACTUAL chosen output_mode/output_base
@@ -4639,7 +4809,8 @@ def _assign_proxy_dirs(cards: List[CardInfo], output_mode: str = "sibling",
     entries: List[Tuple[Optional[str], str, Optional[int], set]] = []
     for card in cards:
         card.proxy_subfolder = None
-        base = _proxy_base_dir(_find_camera_type_folder(card), output_mode, output_base,
+        base = _proxy_base_dir(_find_camera_type_folder(card, scan_root), output_mode,
+                               output_base,
                                _proxy_base_name_for(card.camera_label, card.clips))
         # casefold so case-insensitive filesystems don't hide a collision
         base_key = _casefold_key(str(base)) if base is not None else None
@@ -4715,7 +4886,8 @@ def _finalize_spec_proxy_dirs(specs: List["TimelineSpec"], output_mode: str,
 
 
 def derive_proxy_dir(card: CardInfo, output_mode: str = "sibling",
-                     output_base: str = "") -> str:
+                     output_base: str = "",
+                     scan_root: Optional[str] = None) -> str:
     """Single source of truth for a card's proxy output directory.
 
     Both proxy *detection* (`_detect_existing_proxies`, which sets
@@ -4741,7 +4913,8 @@ def derive_proxy_dir(card: CardInfo, output_mode: str = "sibling",
     Falls back to output_base (or the card folder) only when no camera-type
     folder can be determined — never to a shared label-only folder (#24).
     """
-    base = _proxy_base_dir(_find_camera_type_folder(card), output_mode, output_base,
+    base = _proxy_base_dir(_find_camera_type_folder(card, scan_root), output_mode,
+                           output_base,
                            _proxy_base_name_for(card.camera_label, card.clips))
     if base is None:
         return output_base or card.card_folder
@@ -4752,7 +4925,8 @@ def derive_proxy_dir(card: CardInfo, output_mode: str = "sibling",
 
 def build_timeline_specs(cards: List[CardInfo], output_mode: str = "sibling",
                          output_base: str = "", clip_filter=None,
-                         final_dirs: bool = False) -> List[TimelineSpec]:
+                         final_dirs: bool = False,
+                         scan_root: Optional[str] = None) -> List[TimelineSpec]:
     """
     Group clips into timeline specs.
     Each card becomes one timeline, unless a card has mixed specs.
@@ -4773,13 +4947,14 @@ def build_timeline_specs(cards: List[CardInfo], output_mode: str = "sibling",
     # Ensure every card has its card/offload-scoped proxy subfolder assigned, so
     # render derives the SAME directory detection/cleanup used (#24 #46 #49).
     # Idempotent — recomputes from the full card set regardless of entry path.
-    _assign_proxy_dirs(cards, output_mode, output_base)
+    _assign_proxy_dirs(cards, output_mode, output_base, scan_root)
 
     for card in cards:
         active_clips = [c for c in card.clips if clip_filter is None or clip_filter(c)]
         if not active_clips:
             continue
-        card_proxy_dir = derive_proxy_dir(card, output_mode, output_base) if final_dirs else ""
+        card_proxy_dir = (derive_proxy_dir(card, output_mode, output_base, scan_root)
+                          if final_dirs else "")
 
         # Group by (width, height, fps, audio_channels)
         groups: Dict[tuple, List[MediaClip]] = defaultdict(list)
@@ -4803,7 +4978,7 @@ def build_timeline_specs(cards: List[CardInfo], output_mode: str = "sibling",
         # Walk up from card_folder to find the camera type parent
         # e.g., .../Videos/C300Mk3/CanonB001 → .../Videos/C300Mk3
         # e.g., .../Videos/AlexaMini/C001R3HC/C001R3HC → .../Videos/AlexaMini
-        camera_folder = _find_camera_type_folder(card)
+        camera_folder = _find_camera_type_folder(card, scan_root)
 
         for (w, h, fps, ach), group_clips in groups.items():
             spec = TimelineSpec(
@@ -4842,7 +5017,8 @@ def prepare_render(cards: List[CardInfo], scan_dir: str,
                    output_mode: str = "sibling", output_base: str = "",
                    profile: Optional[OutputProfile] = None,
                    selected_sources=None,
-                   force_rerender: bool = False) -> RenderPlan:
+                   force_rerender: bool = False,
+                   scan_root: Optional[str] = None) -> RenderPlan:
     """Decide exactly what to render, for the chosen destination.
 
     1. Assign proxy dirs over the FULL card set (finished cards included), so
@@ -4864,9 +5040,9 @@ def prepare_render(cards: List[CardInfo], scan_dir: str,
     (or, for renamed profiles, the verified staging file replaces them), so a
     failed re-render never leaves a clip with no proxy at all.
     """
-    _assign_proxy_dirs(cards, output_mode, output_base)
+    _assign_proxy_dirs(cards, output_mode, output_base, scan_root)
     _detect_existing_proxies(cards, Path(scan_dir), output_mode, output_base,
-                             profile=profile)
+                             profile=profile, scan_root=scan_root)
     is_selected = selected_card_filter(selected_sources)
     chosen = [card for card in cards if is_selected(card)]
     removed = sum(remove_unusable_proxies(card, profile) for card in chosen)
@@ -4876,6 +5052,7 @@ def prepare_render(cards: List[CardInfo], scan_dir: str,
         clip_filter=lambda c: id(c) in chosen_clips and (
             force_rerender or c.proxy_state != "ok"),
         final_dirs=True,
+        scan_root=scan_root,
     )
     to_render = sum(len(s.clips) for s in specs)
     if force_rerender:
@@ -4920,15 +5097,100 @@ def _format_resolve_fps(fps: float) -> str:
 
 
 def _set_setting(obj, key: str, value: str) -> bool:
-    """obj.SetSetting(key, value), False if refused, missing or raising."""
-    setter = getattr(obj, "SetSetting", None)
-    if setter is None:
-        return False
+    """Set one project/timeline setting: obj.SetSettings({key: value}) (the
+    Resolve 21 form) first, then obj.SetSetting(key, value). False if both
+    are refused, missing or raise."""
+    for name, args in (("SetSettings", ({key: value},)), ("SetSetting", (key, value))):
+        setter = getattr(obj, name, None)
+        if not callable(setter):
+            continue
+        try:
+            if setter(*args):
+                return True
+        except Exception as e:
+            log.debug(f"{name}({key!r}, {value!r}) raised {e}")
+    return False
+
+
+# How far Resolve's timeline frame rate may sit from the clips' before a job
+# is refused. Tight enough that 24 never passes for 23.976 (0.024 apart);
+# loose enough for 23.976 vs 24000/1001 rounding.
+_TIMELINE_FPS_TOLERANCE = 0.01
+
+
+def _read_timeline_fps(timeline) -> Optional[float]:
+    """timeline.GetSetting("timelineFrameRate") as a number ("29.97 DF" ->
+    29.97), or None when unavailable / empty / not numeric."""
+    getter = getattr(timeline, "GetSetting", None)
+    if not callable(getter):
+        return None
     try:
-        return bool(setter(key, value))
+        raw = getter("timelineFrameRate")
     except Exception as e:
-        log.debug(f"SetSetting({key!r}, {value!r}) raised {e}")
-        return False
+        log.debug(f"GetSetting('timelineFrameRate') raised {e}")
+        return None
+    m = re.match(r'\s*(\d+(?:\.\d+)?)', str(raw or ""))
+    if not m:
+        return None
+    value = float(m.group(1))
+    return value if value > 0 else None
+
+
+def _apply_timeline_settings(timeline, width: int, height: int, fps_str: str) -> bool:
+    """Custom settings + size + frame rate on a timeline. Returns whether the
+    frame rate was accepted (True when there was none to set)."""
+    _set_setting(timeline, "useCustomSettings", "1")
+    if width and height:
+        _set_setting(timeline, "timelineResolutionWidth", str(width))
+        _set_setting(timeline, "timelineResolutionHeight", str(height))
+    if not fps_str:
+        return True
+    return _set_setting(timeline, "timelineFrameRate", fps_str)
+
+
+def _create_source_timeline(pool, project, name: str, items, width: int,
+                            height: int, fps_str: str):
+    """Make the job's timeline: (timeline, name_used, fps_accepted, error).
+
+    Preferred: CreateEmptyTimeline, set size and frame rate while it is still
+    EMPTY (Resolve can lock a timeline's rate once it holds clips), make it
+    current, then AppendToTimeline. Falls back to CreateTimelineFromClips +
+    settings when this Resolve lacks the empty-timeline calls or won't make
+    one. A name already taken is retried once with a time suffix."""
+    names = [name, f"{name}_{datetime.now().strftime('%H%M%S')}"]
+    create_empty = getattr(pool, "CreateEmptyTimeline", None)
+    append = getattr(pool, "AppendToTimeline", None)
+    if callable(create_empty) and callable(append):
+        for tl_name in names:
+            try:
+                timeline = create_empty(tl_name)
+            except Exception as e:
+                log.debug(f"CreateEmptyTimeline({tl_name!r}) raised {e}")
+                timeline = None
+            if not timeline:
+                continue
+            fps_ok = _apply_timeline_settings(timeline, width, height, fps_str)
+            project.SetCurrentTimeline(timeline)
+            try:
+                appended = append(items)
+            except Exception as e:
+                log.warning(f"  AppendToTimeline failed for '{tl_name}': {e}")
+                appended = None
+            if not appended:
+                deleter = getattr(pool, "DeleteTimelines", None)
+                if callable(deleter):
+                    try:
+                        deleter([timeline])
+                    except Exception:
+                        pass
+                return None, tl_name, fps_ok, f"Failed to add the clips to timeline '{tl_name}'"
+            return timeline, tl_name, fps_ok, None
+    for tl_name in names:
+        timeline = pool.CreateTimelineFromClips(tl_name, items)
+        if timeline:
+            fps_ok = _apply_timeline_settings(timeline, width, height, fps_str)
+            return timeline, tl_name, fps_ok, None
+    return None, name, False, f"Failed to create timeline '{name}'"
 
 
 def _select_premiere_preset(presets) -> Optional[str]:
@@ -5061,7 +5323,8 @@ def render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
                    progress_callback=None,
                    output_mode: str = "sibling",
                    profile: Optional[OutputProfile] = None,
-                   project_mode: str = "new") -> List[RenderResult]:
+                   project_mode: str = "new",
+                   force_rerender: bool = False) -> List[RenderResult]:
     """
     Create Resolve project, timelines, and render jobs for proxy transcoding.
 
@@ -5088,15 +5351,25 @@ def render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
     A profile with a file name prefix/suffix renders each job into a private
     staging folder inside the proxy dir; post-render verification (auto_render)
     moves each verified file to its final {prefix}{stem}{suffix}{ext} name.
+
+    force_rerender (clips that already have a proxy are rendered again) also
+    renders through staging: the old proxy stays untouched until the new file
+    is verified and os.replace'd over it, so a failed or cancelled re-render
+    never truncates a good proxy, and an old proxy can never pass
+    verification for a clip that didn't render.
+
+    Each timeline is created EMPTY, given the clips' size and frame rate, and
+    only then filled (CreateTimelineFromClips is the fallback); a timeline
+    Resolve still reports at another frame rate is not queued.
     """
     if project_mode not in PROJECT_MODES:
         raise ValueError(f"project_mode must be one of {', '.join(PROJECT_MODES)}")
     pm = resolve.GetProjectManager()
     profile = with_fixed_bitrate(profile or default_profile(), bitrate)
-    if profile.renames_output and not auto_render:
-        log.warning("This profile renames proxies after verification, which only "
-                    "happens with auto_render; queued jobs will leave source-named "
-                    "files in the staging folders.")
+    if (profile.renames_output or force_rerender) and not auto_render:
+        log.warning("Staged renders (renaming profile or force_rerender) are only "
+                    "verified and moved into place with auto_render; queued jobs "
+                    "will leave their files in the staging folders.")
 
     # Fail before touching anything if this Resolve can't render the profile.
     probe = pm.GetCurrentProject()
@@ -5174,6 +5447,7 @@ def render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
             _output_extensions=frozenset({resolved.extension}),
             _profile=profile,
             _export_audio=profile.audio_channel_mode != "none",
+            _force_rerender=force_rerender,
         )
 
         # Create bin
@@ -5220,31 +5494,35 @@ def render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
         for w in mapping_warnings:
             log.warning(f"  {spec.timeline_name}: {w}")
 
-        # Create timeline from all clips (handle name collisions)
-        tl_name = spec.timeline_name
-        timeline = pool.CreateTimelineFromClips(tl_name, imported)
-        if not timeline:
-            # Timeline name might already exist — try with suffix
-            tl_name = f"{spec.timeline_name}_{datetime.now().strftime('%H%M%S')}"
-            timeline = pool.CreateTimelineFromClips(tl_name, imported)
-        if not timeline:
-            result.error = f"Failed to create timeline '{spec.timeline_name}'"
+        # The timeline: created empty, given the source size and frame rate
+        # while it holds nothing (a multi-rate run gets each timeline at its
+        # own rate even after the project's rate is locked), then filled.
+        timeline, tl_name, timeline_fps_ok, tl_error = _create_source_timeline(
+            pool, project, spec.timeline_name, imported,
+            spec.width, spec.height, fps_str)
+        if tl_error:
+            result.error = tl_error
             results.append(result)
             continue
-
-        # Timeline settings to match source too (defense in depth: covers a
-        # project whose frame rate was already locked).
-        _set_setting(timeline, "useCustomSettings", "1")
-        _set_setting(timeline, "timelineResolutionWidth", str(spec.width))
-        _set_setting(timeline, "timelineResolutionHeight", str(spec.height))
-        if fps_str and not _set_setting(timeline, "timelineFrameRate", fps_str) \
-                and not project_fps_ok:
+        if fps_str and not timeline_fps_ok and not project_fps_ok:
             msg = (f"Resolve didn't set the timeline to {fps_str} fps; check the "
                    "proxies' frame rate.")
             log.warning(f"  {spec.timeline_name}: {msg}")
             result.warnings.append(msg)
 
         project.SetCurrentTimeline(timeline)
+
+        # Fail-safe: never queue proxies at a frame rate other than the
+        # source's. When Resolve reports the timeline's rate, it must match.
+        actual_fps = _read_timeline_fps(timeline) if fps_str else None
+        if actual_fps is not None and abs(actual_fps - float(spec.fps)) > _TIMELINE_FPS_TOLERANCE:
+            result.error = (
+                f"Resolve kept timeline '{tl_name}' at {actual_fps:g} fps but the "
+                f"clips are {fps_str} fps; not queued, so no proxies come out at "
+                "the wrong frame rate.")
+            log.error(f"  {spec.timeline_name}: {result.error}")
+            results.append(result)
+            continue
 
         # Capture total frame count for FPS calculation during render
         try:
@@ -5273,8 +5551,10 @@ def render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
         # each verified file to {prefix}{stem}{suffix}{ext}. Same filesystem,
         # so the move is an atomic os.replace; new files never mix with (or
         # overwrite) finished proxies until they're verified.
+        # force_rerender stages too, so the clips' existing proxies are only
+        # replaced by verified new files (never truncated by a failed render).
         target_dir = proxy_dir
-        if profile.renames_output:
+        if profile.renames_output or force_rerender:
             staging = Path(proxy_dir) / _staging_dir_name(spec.timeline_name)
             staging.mkdir(parents=True, exist_ok=True)
             _clear_staging(staging)
@@ -5348,9 +5628,12 @@ def render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
     # Auto-render if requested
     if auto_render and queued > 0:
         log.info("Starting render...")
+        render_started_at = time.time()
+        for r in results:
+            if r.success:
+                r._render_started_at = render_started_at
         project.StartRendering(isInteractiveMode=False)
 
-        import time
         max_wait = 28800  # 8 hour safety timeout
         elapsed = 0
         last_pct = -1
@@ -5537,6 +5820,11 @@ def _post_render_cleanup(result: RenderResult) -> RenderResult:
         return result
     search_dir = staging if staging is not None else output_dir
     profile = result._profile
+    # Unstaged force_rerender: a proxy older than the render start is the OLD
+    # one, not output (2 s slack for coarse exFAT/FAT timestamps).
+    stale_before = None
+    if staging is None and result._force_rerender and result._render_started_at:
+        stale_before = result._render_started_at - 2.0
 
     # Count output media files scoped to this job's expected outputs
     extensions = result._output_extensions or PROXY_OUTPUT_EXTENSIONS
@@ -5554,6 +5842,14 @@ def _post_render_cleanup(result: RenderResult) -> RenderResult:
             problem = "has no proxy (nothing was written)"
             good: Optional[Path] = None
             for f in files:
+                if stale_before is not None:
+                    try:
+                        if f.stat().st_mtime < stale_before:
+                            problem = (f"{f.name} predates this render (the old "
+                                       "proxy; nothing new was written)")
+                            continue
+                    except OSError:
+                        continue
                 p = _proxy_problem(f, clip, check_mtime=False)
                 if p is None:
                     problem, good = None, f
@@ -5607,6 +5903,13 @@ def _post_render_cleanup(result: RenderResult) -> RenderResult:
         except OSError:
             log.warning(f"  {result.timeline_name}: staging folder {staging} "
                         "isn't empty; left in place")
+
+    if result._expected_clips and result.output_clip_count == 0 and result.failed_clips:
+        # Queued, but nothing usable came out: report the job as failed.
+        result.success = False
+        result.error = result.error or (
+            f"No proxy passed verification ({len(result.failed_clips)} of "
+            f"{result.source_clip_count} clips failed)")
 
     # Verify clip count matches
     if result.output_clip_count != result.source_clip_count:

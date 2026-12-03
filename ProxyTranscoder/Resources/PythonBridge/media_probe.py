@@ -162,13 +162,21 @@ def _first_sample_entry(stsd: bytes) -> Optional[Tuple[str, bytes]]:
     return entry[4:8].decode("latin-1"), entry
 
 
+_MAX_AUDIO_CHANNELS = 64
+
+
 def _audio_entry_channels(entry: bytes) -> Optional[int]:
     if len(entry) < 26:
         return None
     version = _be16(entry, 16)
     if version == 2 and len(entry) >= 52:
-        return _be32(entry, 48) or None
-    return _be16(entry, 24) or None
+        ch = _be32(entry, 48)
+    else:
+        ch = _be16(entry, 24)
+    # Same bound as proxy_verify._sound_channels: a corrupt or hostile header
+    # can't claim thousands of channels (it would size the audio estimate and
+    # the mono_tracks mapping).
+    return ch if 1 <= ch <= _MAX_AUDIO_CHANNELS else None
 
 
 def _stts_fps(stts: bytes, timescale: int) -> Optional[float]:
