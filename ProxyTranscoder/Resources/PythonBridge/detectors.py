@@ -1202,7 +1202,9 @@ class SonyDetector(BaseDetector):
     # Sony systemKind → friendly label mapping
     MODEL_MAP = {
         "ILME-FX3": "FX3",
+        "ILME-FX3A": "FX3",
         "ILME-FX6": "FX6",
+        "ILME-FX6V": "FX6",
         "ILME-FX9": "FX9",
         "ILME-FX30": "FX30",
         "ILCE-7SM3": "A7SIII",
@@ -1211,6 +1213,9 @@ class SonyDetector(BaseDetector):
         "ILCE-7RM5": "A7RV",
         "ILCE-1": "A1",
         "ILCE-9M3": "A9III",
+        "MPC-3628": "Venice2",
+        "MPC-3626": "Venice2",
+        "MPC-3610": "Venice",
         "MPC-2610": "Venice",
         "MPC-2510": "Venice2",
         "PMW-F55": "F55",
@@ -1333,6 +1338,18 @@ class SonyDetector(BaseDetector):
             ))
             return evidence
 
+        # Try per-clip NonRealTimeMeta XML sidecar ({stem}M01.XML)
+        model = self._detect_model_from_clip_xml(file_path)
+        if model:
+            evidence.append(DetectionEvidence(
+                method="sidecar",
+                source=f"Sony clip XML: {model}",
+                confidence="definitive",
+                camera_type="Sony",
+                camera_label=model,
+            ))
+            return evidence
+
         # Fallback: scan MXF/MP4 header for Sony systemKind strings
         model = self._detect_model_from_file_header(str(file_path), context)
         if model:
@@ -1442,10 +1459,29 @@ class SonyDetector(BaseDetector):
                 # NonRealTimeMeta root + Sony manufacturer + a model name is the
                 # genuine signal — regardless of the namespace URI.
                 if mfr.lower() == 'sony' and model:
-                    return self.MODEL_MAP.get(model, model)
+                    return self._normalize_sony_model(model)
         except Exception:
             pass
         return None
+
+    def _normalize_sony_model(self, raw: str) -> Optional[str]:
+        """Map a Sony XML modelName / systemKind (which may carry a firmware
+        suffix like 'ILME-FX6V ver.5.020', or be a bare firmware version like
+        ' ver.9.990' on Venice 2 MEDIAPRO.xml) to a clean MODEL_MAP label."""
+        s = (raw or "").strip()
+        if not s:
+            return None
+        # Strip trailing firmware version (' ver.5.020', 'Ver.1.00')
+        base = re.sub(r'\s+ver\.?\s*[\d.]+.*$', '', s, flags=re.IGNORECASE).strip()
+        if not base or re.match(r'^ver\.?\s*[\d.]+$', base, re.IGNORECASE):
+            return None
+        if base in self.MODEL_MAP:
+            return self.MODEL_MAP[base]
+        upper = base.upper()
+        for keyword, label in _sorted_model_map(self.MODEL_MAP):
+            if _model_key_in(keyword.upper(), upper):
+                return label
+        return base
 
     def _detect_model_from_mediapro(self, mp4_path: str) -> Optional[str]:
         """Read Sony camera model from MEDIAPRO.XML in M4ROOT directory."""
@@ -1553,7 +1589,7 @@ class SonyDetector(BaseDetector):
             if sys_el is not None:
                 kind = sys_el.get('systemKind', '')
                 if kind:
-                    model = self.MODEL_MAP.get(kind, kind)
+                    model = self._normalize_sony_model(kind)
             return (True, model)
         except Exception:
             return (False, None)
@@ -2310,7 +2346,15 @@ _QT_BRAND_SKIP_ATOMS = frozenset({
     b"XMP_", b"\xa9nam", b"\xa9cmt", b"\xa9des", b"\xa9alb", b"\xa9ART",
     b"desc", b"\xa9inf", b"\xa9key", b"titl", b"auth", b"cprt", b"\xa9cpy",
     b"\xa9lyr", b"\xa9grp", b"\xa9wrt", b"ldes", b"\xa9dir", b"\xa9prd",
+    # Embedded binary thumbnails / padding (Nikon NCDT/NCTH holds a ~1 MB JPEG
+    # thumbnail whose random compressed bytes can contain 3-letter brand tokens
+    # like 'DJI' and slows scanning over external drives).
+    b"NCTH", b"thmb", b"THMB", b"jpeg", b"free", b"skip", b"wide", b"mdat",
 })
+# udta child atoms that are themselves atom containers we should descend into
+# so skipped children (like Nikon's NCTH JPEG thumbnail inside NCDT) are left
+# out while small header/tag children (NCHD, NCTG) are kept.
+_QT_BRAND_CONTAINER_ATOMS = frozenset({b"NCDT"})
 # moov/meta keys whose VALUES describe the device. Other values (title,
 # description, comment, displayname...) are user text and are skipped; key
 # NAMES are always kept (a writer's namespace, e.g. com.dji.*).
@@ -2325,7 +2369,8 @@ _QT_BRAND_META_SKIP_RE = re.compile(
 
 def _brand_udta_chunks(body: bytes) -> List[bytes]:
     """Brand-relevant payloads of a udta body: every child atom except the
-    user-text / XMP ones; a nested ``meta`` goes through _brand_meta_chunks."""
+    user-text / XMP / thumbnail ones; nested ``meta`` and container atoms
+    (like Nikon ``NCDT``) are descended into."""
     out: List[bytes] = []
     for ctype, coff, chlen, csize in _qt_iter_atoms_bytes(body, 0, len(body), 128):
         if ctype in _QT_BRAND_SKIP_ATOMS:
@@ -2333,6 +2378,9 @@ def _brand_udta_chunks(body: bytes) -> List[bytes]:
         payload = body[coff + chlen:coff + csize]
         if ctype == b"meta":
             out.extend(_brand_meta_chunks(payload))
+        elif ctype in _QT_BRAND_CONTAINER_ATOMS:
+            out.append(ctype)
+            out.extend(_brand_udta_chunks(payload))
         else:
             out.append(ctype + b" " + payload)
     return out
@@ -2400,16 +2448,35 @@ def _parse_quicktime_brand_info(file_path: str) -> Optional[dict]:
             f.seek(off + hlen)
             return f.read(max(0, min(size - hlen, cap)))
 
+        def _read_udta_file(uoff, uhlen, usize, cap=64 * 1024):
+            """Walk a udta atom's children by file seek so multi-MB embedded
+            thumbnails (e.g. Nikon NCDT/NCTH) are skipped without reading them."""
+            ustart, uend = uoff + uhlen, uoff + usize
+            for ctype, coff, chlen, csize in _qt_iter_atoms_file(f, ustart, uend, 128):
+                if ctype in _QT_BRAND_SKIP_ATOMS:
+                    continue
+                if ctype == b"meta":
+                    chunks.extend(_brand_meta_chunks(_read_body(coff, chlen, csize, cap=cap)))
+                elif ctype in _QT_BRAND_CONTAINER_ATOMS:
+                    chunks.append(ctype)
+                    sub_chunks: List[bytes] = []
+                    for stype, soff, shlen, ssize in _qt_iter_atoms_file(
+                            f, coff + chlen, coff + csize, 64):
+                        if stype in _QT_BRAND_SKIP_ATOMS:
+                            continue
+                        spayload = _read_body(soff, shlen, ssize, cap=16 * 1024)
+                        sub_chunks.append(stype + b" " + spayload)
+                    chunks.extend(sub_chunks)
+                    udta_children.setdefault(ctype.decode("latin-1"), b"\n".join(sub_chunks))
+                else:
+                    payload = _read_body(coff, chlen, csize, cap=min(cap, 32 * 1024))
+                    chunks.append(ctype + b" " + payload)
+                    udta_children.setdefault(ctype.decode("latin-1"), payload)
+
         for atype, off, hlen, size in _qt_iter_atoms_file(
                 f, moff + mhlen, moff + msize, _QT_MAX_CHILD_ATOMS):
             if atype == b"udta":
-                body = _read_body(off, hlen, size)
-                chunks.extend(_brand_udta_chunks(body))
-                for ctype, coff, chlen, csize in _qt_iter_atoms_bytes(
-                        body, 0, len(body), 128):
-                    if ctype not in _QT_BRAND_SKIP_ATOMS:
-                        udta_children.setdefault(
-                            ctype.decode("latin-1"), body[coff + chlen:coff + csize])
+                _read_udta_file(off, hlen, size)
             elif atype == b"meta":
                 chunks.extend(_brand_meta_chunks(_read_body(off, hlen, size)))
             elif atype == b"trak":

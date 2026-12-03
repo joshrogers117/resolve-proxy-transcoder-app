@@ -566,14 +566,25 @@ def _find_card_folder(file_path: str, cam_type: str) -> str:
         return str(fp.parent)
 
     if cam_type == "Sony":
+        # Check explicit M4ROOT/XDROOT wrappers FIRST across all ancestors so
+        # `B001/XDROOT/Clip/*.MXF` anchors at `B001` (not `B001/XDROOT`).
+        clip_parent = None
         for parent in fp.parents:
             if (parent / "M4ROOT").exists():
                 return str(parent)
             if parent.name in ("M4ROOT", "XDROOT"):
                 return str(parent.parent)
-            # DITs sometimes strip M4ROOT, leaving clips in a bare CLIP/ folder
-            if parent.name == "CLIP":
-                return str(parent.parent)
+            if clip_parent is None and parent.name.upper() == "CLIP":
+                clip_parent = parent.parent
+        # Venice/AXSM ({Card}/Clip/{ClipDir}/{clip}.mxf + MEDIAPRO.xml) or
+        # stripped M4ROOT/XDROOT leaving a bare CLIP/ or Clip/ folder.
+        if clip_parent is not None:
+            # AXSM offloads are frequently nested in a same-named card dir
+            # (e.g. A001CXAD/A001CXAD/Clip/...) with _Reports beside the outer
+            # folder. Anchor at the outer folder so card + reports stay together.
+            if clip_parent.parent != clip_parent and clip_parent.parent.name == clip_parent.name:
+                return str(clip_parent.parent)
+            return str(clip_parent)
         return str(fp.parent)
 
     if cam_type == "ARRI":
@@ -1345,8 +1356,11 @@ def _detect_existing_proxies(cards: List[CardInfo], scan_dir: Path,
 
         # Canonical, card-scoped proxy folder for the chosen mode. This is the
         # exact location render writes to and the only folder cleanup is ever
-        # allowed to touch — never a shared label-only folder.
+        # allowed to touch — never a shared label-only folder. Populate it even
+        # when the folder doesn't exist yet so Preflight can show the user
+        # exactly where proxies will land before rendering.
         proxy_folder = Path(derive_proxy_dir(card, output_mode, output_base, scan_root))
+        card.proxy_folder = str(proxy_folder)
         if not proxy_folder.exists():
             continue
         proxy_files = _proxy_files_by_stem(proxy_folder)

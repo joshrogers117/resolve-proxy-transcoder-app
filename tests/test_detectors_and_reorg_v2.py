@@ -1117,6 +1117,42 @@ class BridgeStateTests(TempDirCase):
             "assignments": [],
         })
         self.assertEqual(res2["cards"][0]["camera_label"], "Unidentified")
+        # proxy_folder is populated even before any proxies exist on disk.
+        self.assertTrue(res2["cards"][0]["proxy_folder"].endswith("Mystery_Proxy"))
+
+    def test_real_world_sony_venice2_axsm_and_fx6_firmware_and_nikon_ncth(self):
+        # 1. Sony Venice 2 AXSM card: nested same-name root + Clip/<clip>/ + MPC-3628
+        v2 = os.path.join(self.job, "Venice2", "A999CL77", "A999CL77")
+        write(os.path.join(v2, "MEDIAPRO.xml"),
+              b'<?xml version="1.0"?><MediaProfile xmlns="http://xmlns.sony.net/pro/metadata/mediaprofile">'
+              b'<Properties><System systemKind=" ver.9.990"/></Properties></MediaProfile>')
+        for stem in ("A999C001_220101FH", "A999C002_220101G6"):
+            cdir = os.path.join(v2, "Clip", stem)
+            write(os.path.join(cdir, stem + ".mxf"), b"\x00" * 64)
+            write(os.path.join(cdir, stem + "M01.xml"),
+                  b'<NonRealTimeMeta><Device manufacturer="Sony" modelName="MPC-3628"/></NonRealTimeMeta>')
+
+        # 2. Sony FX6 XDROOT/Clip with firmware suffix 'ILME-FX6V ver.5.020'
+        fx6 = os.path.join(self.job, "FX6", "B006", "XDROOT", "Clip")
+        write(os.path.join(fx6, "B006C001_261102DP.MXF"), b"\x00" * 64)
+        write(os.path.join(fx6, "B006C001_261102DPM01.XML"),
+              b'<NonRealTimeMeta><Device manufacturer="Sony" modelName="ILME-FX6V ver.5.020"/></NonRealTimeMeta>')
+
+        # 3. Nikon Z7 II MOV with NCDT containing NCTG + NCTH JPEG thumbnail containing 'DJI'
+        ncth = atom(b"NCTH", b"\xff\xd8\xff\xdb random jpeg bytes !DJI! more bytes \xff\xd9")
+        nctg = atom(b"NCTG", b"NIKON CORPORATION NIKON Z 7_2 Ver.01.01")
+        ncdt = atom(b"NCDT", nctg + ncth)
+        nikon_mov = movie_bytes(udta=ncdt)
+        nikon_dir = os.path.join(self.job, "Photos", "NIKON Z 7_2", "DCIM", "118NZ7_2")
+        write(os.path.join(nikon_dir, "DSC_2620.MOV"), nikon_mov)
+
+        cards = engine.scan_input_folder(self.job)
+        by_label = {c.camera_label: c for c in cards}
+        self.assertEqual(set(by_label.keys()), {"Venice2", "FX6", "Z7II"})
+        self.assertEqual(len(by_label["Venice2"].clips), 2)
+        self.assertEqual(Path(by_label["Venice2"].card_folder).name, "A999CL77")
+        self.assertEqual(Path(by_label["FX6"].card_folder).name, "B006")
+        self.assertFalse(by_label["Z7II"].needs_review)
 
 
 if __name__ == "__main__":
