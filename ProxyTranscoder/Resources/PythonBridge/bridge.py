@@ -40,15 +40,19 @@ logging.basicConfig(stream=sys.stderr, level=logging.INFO,
                     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 log = logging.getLogger("bridge")
 
-# Also write to a file for debugging (non-fatal if path is unwritable)
+# Also write to a file for debugging, in the standard macOS logs folder
+# (Console.app shows it under ~/Library/Logs). Non-fatal: if the folder can't
+# be made or written, stderr logging still works. The app can open it via the
+# get_log_path method.
+_debug_log_path = os.path.expanduser("~/Library/Logs/ProxyTranscoder/bridge.log")
 try:
-    _debug_log_path = os.path.expanduser("~/Desktop/proxy-transcoder-debug.log")
+    os.makedirs(os.path.dirname(_debug_log_path), exist_ok=True)
     _file_handler = logging.FileHandler(_debug_log_path, mode='w')
     _file_handler.setLevel(logging.DEBUG)
     _file_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
     logging.getLogger().addHandler(_file_handler)
 except OSError:
-    pass  # Desktop unwritable — stderr logging still works
+    pass  # Logs folder unwritable — stderr logging still works
 
 # Import the transcode module from the same directory
 SCRIPT_DIR = Path(__file__).parent
@@ -262,6 +266,11 @@ def handle_ping(params):
     return "pong"
 
 
+def handle_get_log_path(params):
+    """Where the bridge's debug log is written (for "Open Bridge Log")."""
+    return {"path": _debug_log_path}
+
+
 def handle_scan(params):
     if proxy_mod is None:
         raise RuntimeError("Transcode module not loaded")
@@ -320,8 +329,21 @@ def _profile_param(params):
 
 def _profile_check_and_estimate(profile, resolve):
     """(profile_check, estimated_gb, space_error) for the cards preflight left
-    to render. Shared by preflight and check_output_profile."""
-    clips = [c for card in _state.get("cards_raw", []) for c in card.clips
+    to render. Shared by preflight and check_output_profile.
+
+    Proxy states are re-detected (read-only) for THIS profile at preflight's
+    destination, so a profile that names proxies differently (prefix/suffix)
+    estimates the clips it would actually render."""
+    cards = _state.get("cards_raw", [])
+    if cards and _state.get("preflight_done"):
+        try:
+            proxy_mod._detect_existing_proxies(
+                cards, Path(_state.get("source_path") or cards[0].card_folder),
+                _state.get("output_mode", "sibling"), _state.get("output_base", ""),
+                profile=profile)
+        except Exception as e:
+            log.warning(f"Could not re-check existing proxies for this profile: {e}")
+    clips = [c for card in cards for c in card.clips
              if getattr(c, "proxy_state", "missing") != "ok"]
     estimated = profiles_mod.estimate_output_gb(profile, clips)
     available = _state.get("available_gb", 0.0)
@@ -440,6 +462,11 @@ def handle_preflight(params):
     # check_output_profile can redo the estimate without a full preflight.
     _state["available_gb"] = pf.disk_space_available_gb
     _state["preflight_done"] = True
+    # Where preflight looked for proxies, so check_output_profile can re-check
+    # them for another profile without redoing preflight.
+    _state["source_path"] = source_path
+    _state["output_mode"] = output_mode
+    _state["output_base"] = output_base
 
     profile_check = profiles_mod.check_profile(_current_project(resolve), profile)
     if profile_error:
@@ -522,11 +549,17 @@ def handle_render(params, req_id):
             output_base = output_path
         # Parse the profile before anything touches files.
         profile = _profile_param(params)
+        # "new" (a Proxy_<timestamp> project per render) or "reuse" (one
+        # "Proxy Transcoder" project).
+        project_mode = params.get("project_mode") or "new"
+        if project_mode not in proxy_mod.PROJECT_MODES:
+            raise ValueError(f"Unknown project_mode: {project_mode!r}")
 
         # Resume: re-detect proxies now, replace only unusable ones, and build
         # timelines from the clips that still need a proxy.
         source_path = str(Path(cards[0].card_folder).parent)
-        plan = proxy_mod.prepare_render(cards, source_path, output_mode, output_base)
+        plan = proxy_mod.prepare_render(cards, source_path, output_mode, output_base,
+                                        profile=profile)
         specs = plan.specs
         if not specs:
             return {
@@ -581,6 +614,7 @@ def handle_render(params, req_id):
             progress_callback=progress_callback,
             output_mode=output_mode,
             profile=profile,
+            project_mode=project_mode,
         )
 
         # Results already have post-render cleanup applied by render_proxies()
@@ -882,6 +916,7 @@ def handle_cancel(params):
 # Methods that run synchronously on the main stdin loop
 METHODS = {
     "ping": handle_ping,
+    "get_log_path": handle_get_log_path,
     "scan": handle_scan,
     "preflight": handle_preflight,
     "detect_job_name": handle_detect_job_name,

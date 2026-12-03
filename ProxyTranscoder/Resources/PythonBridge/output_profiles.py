@@ -13,9 +13,10 @@ codec this machine lacks is caught at preflight instead of Resolve quietly
 rendering with whatever the loaded preset had.
 
 What a profile can NOT change, because Premiere relinking and our post-render
-verification depend on it: one file per source clip named with the source
-stem, unique filenames off, the source frame rate, and the source aspect
-ratio (resolution only scales down evenly).
+verification depend on it: one file per source clip named after the source
+stem (an optional fixed prefix/suffix is added by renaming verified files,
+see `expected_proxy_stem`), unique filenames off, the source frame rate, and
+the source aspect ratio (resolution only ever scales down, evenly).
 
 No Resolve import here: functions that talk to Resolve take the project
 object, so everything is testable with a fake.
@@ -132,12 +133,27 @@ ENCODING_PROFILES = {
     "h264": ("Baseline", "Main", "High"),
     "h265": ("Main", "Main10"),
 }
+# Divisor resolutions keep the old behaviour; "fit" ones scale DOWN to fit a
+# box (never up), aspect kept; "custom" fits max_width x max_height.
 RESOLUTIONS = {"source": 1, "half": 2, "quarter": 4}
+FIT_BOXES = {"fit_1080p": (1920, 1080), "fit_720p": (1280, 720)}
+RESOLUTION_MODES = ("source", "half", "quarter", "fit_1080p", "fit_720p", "custom")
+MIN_CUSTOM_DIM = 64
+MAX_CUSTOM_DIM = 8192
 AUDIO_CODECS = ("auto", "aac", "lpcm")
+# same_as_source: leave Resolve's clip audio mapping alone; mono_tracks: every
+# embedded channel on its own mono track (Premiere-safe); stereo: one stereo
+# track from ch 1-2; none: no audio (ExportAudio off).
+AUDIO_CHANNEL_MODES = ("same_as_source", "mono_tracks", "stereo", "none")
+AUDIO_BIT_DEPTHS = (0, 16, 24)          # 0 = Resolve's default
+AUDIO_SAMPLE_RATES = (0, 44100, 48000)  # 0 = Resolve's default
+DATA_BURN_IN_VALUES = ("", "None", "Same as project")
 MIN_KBPS = 500
 MAX_KBPS = 400_000
 
 _ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+# Prefix/suffix become part of a file name: no separators, no traversal.
+_AFFIX_RE = re.compile(r"^[A-Za-z0-9._-]{0,32}$")
 _RESOLVE_TOKEN_RE = re.compile(r"^[A-Za-z0-9 _.+-]{1,64}$")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
@@ -152,9 +168,26 @@ class OutputProfile:
     bitrate_mode: str = "auto"  # auto (resolution/fps ladder) | fixed
     bitrate_kbps: int = 0       # fixed mode
     encoding_profile: str = ""  # H.264/H.265 only; "" = Resolve's default
-    resolution: str = "source"  # source | half | quarter (aspect always kept)
+    resolution: str = "source"  # see RESOLUTION_MODES (aspect always kept)
     audio_codec: str = "auto"   # auto | aac | lpcm
     builtin: bool = False
+    # v2 fields. All default to "behave exactly as before", so profiles saved
+    # by an older app load unchanged.
+    max_width: int = 0          # resolution == "custom" only; 0 = no limit
+    max_height: int = 0
+    audio_channel_mode: str = "same_as_source"   # see AUDIO_CHANNEL_MODES
+    audio_bit_depth: int = 0    # PCM only; 0 = Resolve's default
+    audio_sample_rate: int = 0  # 0 = Resolve's default
+    filename_prefix: str = ""   # proxy = {prefix}{source stem}{suffix}{ext}
+    filename_suffix: str = ""
+    data_burn_in: str = ""      # "" = leave alone | "None" | "Same as project"
+    color_space_tag: str = ""   # "" = leave alone, else a Resolve tag name
+    gamma_tag: str = ""
+
+    @property
+    def renames_output(self) -> bool:
+        """True when proxies get a prefix/suffix (rendered via staging)."""
+        return bool(self.filename_prefix or self.filename_suffix)
 
     @property
     def family(self) -> str:
@@ -239,8 +272,21 @@ def normalize_profile(data: dict, *, builtin: bool = False) -> OutputProfile:
                 f"{name}: encoding profile {enc!r} doesn't apply to this codec.")
 
     resolution = str(data.get("resolution") or "source")
-    if resolution not in RESOLUTIONS:
-        raise ProfileError(f"{name}: resolution must be source, half or quarter.")
+    if resolution not in RESOLUTION_MODES:
+        raise ProfileError(
+            f"{name}: resolution must be one of {', '.join(RESOLUTION_MODES)}.")
+    max_w = max_h = 0
+    if resolution == "custom":
+        max_w = _int_field(data, "max_width", name, "maximum width")
+        max_h = _int_field(data, "max_height", name, "maximum height")
+        for label, v in (("maximum width", max_w), ("maximum height", max_h)):
+            if v and not (MIN_CUSTOM_DIM <= v <= MAX_CUSTOM_DIM and v % 2 == 0):
+                raise ProfileError(
+                    f"{name}: {label} must be an even number from "
+                    f"{MIN_CUSTOM_DIM} to {MAX_CUSTOM_DIM} (or 0 for no limit).")
+        if not max_w and not max_h:
+            raise ProfileError(
+                f"{name}: a custom size needs a maximum width or height.")
 
     audio = str(data.get("audio_codec") or "auto")
     if audio not in AUDIO_CODECS:
@@ -248,12 +294,79 @@ def normalize_profile(data: dict, *, builtin: bool = False) -> OutputProfile:
     if audio == "aac" and container.key == "mxf_op1a":
         raise ProfileError(f"{name}: MXF proxies need PCM audio, not AAC.")
 
+    channel_mode = str(data.get("audio_channel_mode") or "same_as_source")
+    if channel_mode not in AUDIO_CHANNEL_MODES:
+        raise ProfileError(
+            f"{name}: audio channels must be one of {', '.join(AUDIO_CHANNEL_MODES)}.")
+    bit_depth = _int_field(data, "audio_bit_depth", name, "audio bit depth")
+    if bit_depth not in AUDIO_BIT_DEPTHS:
+        raise ProfileError(f"{name}: audio bit depth must be 16 or 24 (or 0 for default).")
+    sample_rate = _int_field(data, "audio_sample_rate", name, "audio sample rate")
+    if sample_rate not in AUDIO_SAMPLE_RATES:
+        raise ProfileError(
+            f"{name}: audio sample rate must be 44100 or 48000 (or 0 for default).")
+
+    prefix = _affix(data.get("filename_prefix"), name, "prefix")
+    suffix = _affix(data.get("filename_suffix"), name, "suffix")
+    if prefix.startswith("."):
+        raise ProfileError(f"{name}: a file name prefix can't start with '.' "
+                           "(the proxies would be hidden).")
+    if suffix.endswith("."):
+        raise ProfileError(f"{name}: a file name suffix can't end with '.'.")
+
+    burn_in = str(data.get("data_burn_in") or "").strip()
+    if burn_in not in DATA_BURN_IN_VALUES:
+        raise ProfileError(f"{name}: data burn-in must be None or Same as project.")
+    color_tag = _resolve_tag(data.get("color_space_tag"), name, "color space tag")
+    gamma_tag = _resolve_tag(data.get("gamma_tag"), name, "gamma tag")
+
     return OutputProfile(
         id=pid, name=name, format=fmt, codec=codec, codec_label=codec_label,
         bitrate_mode=mode, bitrate_kbps=kbps,
         encoding_profile=enc, resolution=resolution, audio_codec=audio,
         builtin=builtin,
+        max_width=max_w, max_height=max_h,
+        audio_channel_mode=channel_mode, audio_bit_depth=bit_depth,
+        audio_sample_rate=sample_rate,
+        filename_prefix=prefix, filename_suffix=suffix,
+        data_burn_in=burn_in, color_space_tag=color_tag, gamma_tag=gamma_tag,
     )
+
+
+def _int_field(data: dict, key: str, name: str, label: str) -> int:
+    """An optional integer field (missing/None/"" = 0). Booleans and
+    non-integers are rejected rather than coerced."""
+    value = data.get(key)
+    if value is None or value == "":
+        return 0
+    if isinstance(value, bool):
+        raise ProfileError(f"{name}: {label} must be a number.")
+    if isinstance(value, float):
+        if not value.is_integer():
+            raise ProfileError(f"{name}: {label} must be a whole number.")
+        return int(value)
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        raise ProfileError(f"{name}: {label} must be a number.")
+
+
+def _affix(value, name: str, which: str) -> str:
+    """A file name prefix/suffix: [A-Za-z0-9._-], at most 32, no '..'."""
+    text = "" if value is None else str(value)
+    if not _AFFIX_RE.match(text) or ".." in text:
+        raise ProfileError(
+            f"{name}: the file name {which} may only use letters, digits, '.', '_' "
+            "and '-' (up to 32, no '..').")
+    return text
+
+
+def _resolve_tag(value, name: str, label: str) -> str:
+    """An optional Resolve setting token (color space / gamma tag name)."""
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    if text and not _RESOLVE_TOKEN_RE.match(text):
+        raise ProfileError(f"{name}: {label} {text!r} isn't a valid Resolve value.")
+    return text
 
 
 # Built-ins. Codec ids are the ones Resolve 21.2 reports (checked live on the
@@ -269,6 +382,14 @@ _BUILTIN_SPECS = (
          format="mov", codec="ProRes422P", codec_label="Apple ProRes 422 Proxy"),
     dict(id="builtin.prores-lt", name="ProRes 422 LT",
          format="mov", codec="ProRes422LT", codec_label="Apple ProRes 422 LT"),
+    # Practical production defaults: 1080p-fit proxies named {clip}_Proxy.
+    dict(id="builtin.prores-proxy-1080p", name="ProRes 422 Proxy (1080p)",
+         format="mov", codec="ProRes422P", codec_label="Apple ProRes 422 Proxy",
+         resolution="fit_1080p", audio_codec="lpcm", audio_bit_depth=24,
+         audio_sample_rate=48000, filename_suffix="_Proxy"),
+    dict(id="builtin.h264-1080p-proxy", name="H.264 1080p (_Proxy)",
+         format="mov", codec="H264", codec_label="H.264",
+         resolution="fit_1080p", filename_suffix="_Proxy"),
 )
 
 BUILTIN_PROFILES: Tuple[OutputProfile, ...] = tuple(
@@ -329,17 +450,55 @@ def auto_bitrate_kbps(width: int, height: int, fps: float) -> int:
     return 20000
 
 
+def _even(v: float) -> int:
+    return max(2, int(round(v / 2.0)) * 2)
+
+
+def _fit_box(profile: OutputProfile) -> Tuple[Optional[int], Optional[int]]:
+    """(max width, max height) for fit/custom modes; None = no limit."""
+    if profile.resolution in FIT_BOXES:
+        return FIT_BOXES[profile.resolution]
+    return (profile.max_width or None, profile.max_height or None)
+
+
 def output_dimensions(profile: OutputProfile, width: int, height: int) -> Tuple[int, int]:
     """Output frame size. Scaling keeps the aspect ratio and even dimensions,
-    which Premiere needs to attach a smaller proxy to its original."""
-    div = RESOLUTIONS[profile.resolution]
-    if div == 1 or not width or not height:
-        return int(width or 0), int(height or 0)
+    which Premiere needs to attach a smaller proxy to its original.
 
-    def even(v: float) -> int:
-        return max(2, int(round(v / 2.0)) * 2)
+    source: unchanged. half/quarter: divided, rounded to even. fit_1080p /
+    fit_720p / custom: scaled DOWN to fit the box (never up: a source already
+    inside the box is left as it is), rounded to even, never below 2."""
+    w, h = int(width or 0), int(height or 0)
+    if not w or not h or profile.resolution == "source":
+        return w, h
+    if profile.resolution in RESOLUTIONS:
+        div = RESOLUTIONS[profile.resolution]
+        return _even(w / div), _even(h / div)
+    box_w, box_h = _fit_box(profile)
+    scale = min(box_w / w if box_w else 1.0, box_h / h if box_h else 1.0, 1.0)
+    if scale >= 1.0:
+        return w, h
+    out_w, out_h = _even(w * scale), _even(h * scale)
+    # Rounding to even can't push past an even box edge, but clamp anyway.
+    if box_w:
+        out_w = min(out_w, box_w)
+    if box_h:
+        out_h = min(out_h, box_h)
+    return out_w, out_h
 
-    return even(width / div), even(height / div)
+
+def preview_dimensions(profile: OutputProfile, sample_w: int = 4096,
+                       sample_h: int = 2160) -> Tuple[int, int]:
+    """What a sample source size becomes, for the profile editor's preview."""
+    return output_dimensions(profile, sample_w, sample_h)
+
+
+def expected_proxy_stem(profile: Optional[OutputProfile], source_stem: str) -> str:
+    """The proxy file stem this profile writes for a source stem:
+    '{prefix}{stem}{suffix}' (just the stem when neither is set)."""
+    if profile is None:
+        return source_stem
+    return f"{profile.filename_prefix}{source_stem}{profile.filename_suffix}"
 
 
 def video_quality_value(profile: OutputProfile, family: str,
@@ -368,8 +527,50 @@ def audio_codec_value(profile: OutputProfile, family: str) -> Optional[str]:
     return None
 
 
+def audio_is_pcm(profile: OutputProfile, family: str) -> bool:
+    """True when the proxy's audio is PCM (chosen, or Resolve's default for
+    the codec), i.e. bit depth applies."""
+    return audio_codec_value(profile, family) != "aac"
+
+
+def build_audio_mapping(mode: str, embedded_channels: int) -> Optional[dict]:
+    """The MediaPoolItem.SetAudioMapping() payload for an audio channel mode,
+    or None to leave the clip's mapping alone.
+
+    mono_tracks: channel i -> its own mono track i (1..N), so Premiere sees
+    discrete channels. stereo: one stereo track from ch 1-2 (ch 1 twice for a
+    mono source). Anything else, or a clip with no audio: None."""
+    try:
+        n = int(embedded_channels or 0)
+    except (TypeError, ValueError):
+        n = 0
+    if n <= 0:
+        return None
+    if mode == "mono_tracks":
+        return {"track_mapping": {
+            str(i): {"channel_idx": [i], "mute": False, "type": "mono"}
+            for i in range(1, n + 1)}}
+    if mode == "stereo":
+        return {"track_mapping": {
+            "1": {"channel_idx": [1, 2] if n >= 2 else [1, 1],
+                  "mute": False, "type": "stereo"}}}
+    return None
+
+
+def _raster_text(profile: OutputProfile) -> str:
+    fixed = {"source": "source size", "half": "half size", "quarter": "quarter size",
+             "fit_1080p": "fit 1080p", "fit_720p": "fit 720p"}
+    if profile.resolution in fixed:
+        return fixed[profile.resolution]
+    w, h = profile.max_width, profile.max_height
+    if w and h:
+        return f"fit {w}x{h}"
+    return f"max {w} wide" if w else f"max {h} high"
+
+
 def describe(profile: OutputProfile, format_label: str = "", codec_label: str = "") -> str:
-    """One line for the UI and logs: 'QuickTime · H.264 · auto bitrate · source size'."""
+    """One line for the UI and logs: 'QuickTime · H.264 · auto bitrate · source size · AAC'.
+    Audio depth/rate/channel layout and file naming appear only when set."""
     parts = [format_label or profile.container.label,
              codec_label or profile.codec_label or profile.codec]
     fam = profile.family
@@ -380,10 +581,23 @@ def describe(profile: OutputProfile, format_label: str = "", codec_label: str = 
             parts.append("auto bitrate")
     if profile.encoding_profile:
         parts.append(profile.encoding_profile)
-    parts.append({"source": "source size", "half": "half size",
-                  "quarter": "quarter size"}[profile.resolution])
-    audio = audio_codec_value(profile, fam)
-    parts.append({"aac": "AAC", "lpcm": "PCM", None: "PCM"}[audio])
+    parts.append(_raster_text(profile))
+    if profile.audio_channel_mode == "none":
+        parts.append("no audio")
+    else:
+        audio = audio_codec_value(profile, fam)
+        text = {"aac": "AAC", "lpcm": "PCM", None: "PCM"}[audio]
+        if audio != "aac" and profile.audio_bit_depth:
+            text += f" {profile.audio_bit_depth}-bit"
+        if profile.audio_sample_rate:
+            text += f" {profile.audio_sample_rate / 1000:g} kHz"
+        parts.append(text)
+        if profile.audio_channel_mode == "mono_tracks":
+            parts.append("mono tracks")
+        elif profile.audio_channel_mode == "stereo":
+            parts.append("stereo")
+    if profile.renames_output:
+        parts.append(f"{profile.filename_prefix}<clip>{profile.filename_suffix}")
     return " · ".join(parts)
 
 
@@ -589,11 +803,12 @@ def apply_to_project(project, resolved: ResolvedProfile, *, width: int, height: 
                 f"{got}. Nothing was queued for this timeline."), warnings
 
     out_w, out_h = output_dimensions(profile, width, height)
+    export_audio = profile.audio_channel_mode != "none"
     settings = {
         "SelectAllFrames": True,
         "TargetDir": target_dir,
         "ExportVideo": True,
-        "ExportAudio": True,
+        "ExportAudio": export_audio,
         "FormatWidth": out_w,
         "FormatHeight": out_h,
         "FrameRate": fps,
@@ -608,13 +823,28 @@ def apply_to_project(project, resolved: ResolvedProfile, *, width: int, height: 
                         "check the output folder and frame size of this timeline.")
 
     # The rest go one call each, so one refused value can't drop the others.
-    audio = audio_codec_value(profile, resolved.family)
-    if audio and not project.SetRenderSettings({"AudioCodec": audio}):
-        warnings.append(f"Resolve refused audio codec {audio}; it used its default.")
+    if export_audio:
+        audio = audio_codec_value(profile, resolved.family)
+        if audio and not project.SetRenderSettings({"AudioCodec": audio}):
+            warnings.append(f"Resolve refused audio codec {audio}; it used its default.")
+        if profile.audio_bit_depth and audio_is_pcm(profile, resolved.family):
+            if not project.SetRenderSettings({"AudioBitDepth": profile.audio_bit_depth}):
+                warnings.append(f"Resolve refused {profile.audio_bit_depth}-bit audio; "
+                                "it used its default bit depth.")
+        if profile.audio_sample_rate:
+            if not project.SetRenderSettings({"AudioSampleRate": profile.audio_sample_rate}):
+                warnings.append(f"Resolve refused a {profile.audio_sample_rate} Hz audio "
+                                "sample rate; it used its default.")
 
     if profile.encoding_profile and resolved.family in LONG_GOP_FAMILIES:
         if not project.SetRenderSettings({"EncodingProfile": profile.encoding_profile}):
             warnings.append(f"Resolve refused encoding profile {profile.encoding_profile}.")
+
+    for key, value, label in (("DataBurnIn", profile.data_burn_in, "data burn-in"),
+                              ("ColorSpaceTag", profile.color_space_tag, "color space tag"),
+                              ("GammaTag", profile.gamma_tag, "gamma tag")):
+        if value and not project.SetRenderSettings({key: value}):
+            warnings.append(f"Resolve refused {label} {value!r}; it kept its own setting.")
 
     # Bitrate last, so nothing above (or the preset) overrides it.
     vq = video_quality_value(profile, resolved.family, out_w, out_h, fps)
@@ -663,7 +893,15 @@ def estimate_output_gb(profile: OutputProfile, clips: Sequence,
     duration_sec, width, height, fps, audio_channels)."""
     resolved = resolved or static_resolution(profile)
     audio = audio_codec_value(profile, resolved.family)
-    per_ch = _AAC_KBPS_PER_CH if audio == "aac" else _PCM_KBPS_PER_CH
+    if profile.audio_channel_mode == "none":
+        per_ch = 0.0
+    elif audio == "aac":
+        per_ch = float(_AAC_KBPS_PER_CH)
+    elif profile.audio_bit_depth or profile.audio_sample_rate:
+        rate_khz = (profile.audio_sample_rate or 48000) / 1000.0
+        per_ch = rate_khz * (profile.audio_bit_depth or 24)
+    else:
+        per_ch = float(_PCM_KBPS_PER_CH)
     total_bits = 0.0
     for c in clips:
         dur = getattr(c, "duration_sec", None) or 0
@@ -673,6 +911,8 @@ def estimate_output_gb(profile: OutputProfile, clips: Sequence,
         h = getattr(c, "height", None) or 1080
         fps = getattr(c, "fps", None) or 29.97
         ch = getattr(c, "audio_channels", None) or _FALLBACK_CHANNELS
+        if profile.audio_channel_mode == "stereo":
+            ch = 2
         out_w, out_h = output_dimensions(profile, w, h)
         kbps = video_kbps_estimate(resolved, out_w, out_h, fps) + per_ch * ch
         total_bits += kbps * 1000 * dur

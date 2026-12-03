@@ -64,8 +64,10 @@ from output_profiles import (
     ProfileUnverifiable,
     apply_to_project as _apply_output_profile,
     auto_bitrate_kbps,
+    build_audio_mapping,
     default_profile,
     estimate_output_gb,
+    expected_proxy_stem,
     resolve_for_project as _resolve_profile_for_project,
     static_resolution as _static_profile_resolution,
     with_fixed_bitrate,
@@ -376,6 +378,15 @@ class RenderResult:
     # Extension(s) this job's profile writes. Post-render verification counts
     # only these, so a leftover file from another profile can't pass as output.
     _output_extensions: Optional[frozenset] = field(default=None, repr=False)
+    # The output profile this job rendered with (file name prefix/suffix).
+    _profile: Optional[OutputProfile] = field(default=None, repr=False)
+    # Set when the profile renames proxies: Resolve wrote source-named files
+    # into this private staging folder inside output_dir, and post-render
+    # verification moves each verified one to {prefix}{stem}{suffix}{ext}.
+    _staging_dir: Optional[str] = field(default=None, repr=False)
+    # True when the job exported audio, so a proxy of a clip with audio that
+    # came out with no sound track is flagged. False (unknown) skips the check.
+    _export_audio: bool = field(default=False, repr=False)
 
 
 # ============================================================================
@@ -967,9 +978,15 @@ _MIN_PROXY_BYTES = 8 * 1024
 _PROXY_MTIME_SKEW_TOLERANCE_SEC = 26 * 3600
 
 
-def _acceptable_proxy_stems(clip: MediaClip) -> set:
+def _acceptable_proxy_stems(clip: MediaClip,
+                            profile: Optional[OutputProfile] = None) -> set:
     """Return the set of proxy filename stems that legitimately satisfy this
     clip.
+
+    With a `profile` that adds a file name prefix/suffix, the profile's names
+    (`expected_proxy_stem`, e.g. `A001C003_Proxy`) are accepted as well. The
+    plain source stems always count, so a card proxied before the naming
+    changed (or by another profile) is still recognized as proxied.
 
     Normally that is just the clip's display-name stem. For RED, scan strips the
     `_NNN` segment suffix from `clip.filename` (canonical .RDC layout names the
@@ -984,6 +1001,8 @@ def _acceptable_proxy_stems(clip: MediaClip) -> set:
         stems.add(Path(clip.path).stem)
     except Exception:
         pass
+    if profile is not None and profile.renames_output:
+        stems |= {expected_proxy_stem(profile, s) for s in list(stems)}
     return stems
 
 
@@ -1054,7 +1073,8 @@ def _proxy_files_by_stem(proxy_folder: Path) -> Dict[str, List[Tuple[Path, int, 
 
 def _detect_existing_proxies(cards: List[CardInfo], scan_dir: Path,
                              output_mode: str = "sibling",
-                             output_base: str = ""):
+                             output_base: str = "",
+                             profile: Optional[OutputProfile] = None):
     """
     Card-scoped, per-clip proxy detection for the ACTUAL chosen
     output_mode/output_base.
@@ -1079,6 +1099,9 @@ def _detect_existing_proxies(cards: List[CardInfo], scan_dir: Path,
     that is big enough but has no QuickTime index / MXF footer), and, once
     preflight has read the source length from Resolve, the same length.
     Detection only reads; nothing is deleted here.
+
+    `profile` (optional) adds that profile's prefixed/suffixed proxy names to
+    the names a clip's proxy may have (`_acceptable_proxy_stems`).
     """
     for card in cards:
         card.proxy_status = "none"
@@ -1101,7 +1124,7 @@ def _detect_existing_proxies(cards: List[CardInfo], scan_dir: Path,
             continue
 
         for clip in card.clips:
-            candidates = [entry for s in sorted(_acceptable_proxy_stems(clip))
+            candidates = [entry for s in sorted(_acceptable_proxy_stems(clip, profile))
                           for entry in proxy_files.get(s, [])]
             if not candidates:
                 continue
@@ -1133,7 +1156,8 @@ def _detect_existing_proxies(cards: List[CardInfo], scan_dir: Path,
                       f"in {proxy_folder.name})")
 
 
-def _cleanup_proxy_dir(proxy_dir: Path, clips: List[MediaClip]) -> int:
+def _cleanup_proxy_dir(proxy_dir: Path, clips: List[MediaClip],
+                       profile: Optional[OutputProfile] = None) -> int:
     """Delete only the proxy files in `proxy_dir` whose stem matches one of
     `clips` (display-name or RED first-segment stem). Returns count deleted.
 
@@ -1144,7 +1168,7 @@ def _cleanup_proxy_dir(proxy_dir: Path, clips: List[MediaClip]) -> int:
         return 0
     clip_stems: set = set()
     for c in clips:
-        clip_stems |= _acceptable_proxy_stems(c)
+        clip_stems |= _acceptable_proxy_stems(c, profile)
     deleted = 0
     for f in proxy_dir.iterdir():
         if f.is_file() and f.stem in clip_stems and f.suffix.lower() in PROXY_OUTPUT_EXTENSIONS:
@@ -1156,27 +1180,29 @@ def _cleanup_proxy_dir(proxy_dir: Path, clips: List[MediaClip]) -> int:
     return deleted
 
 
-def remove_unusable_proxies(card: CardInfo) -> int:
+def remove_unusable_proxies(card: CardInfo,
+                            profile: Optional[OutputProfile] = None) -> int:
     """Delete this card's UNUSABLE proxies (clips in state "bad": unfinished,
     wrong length, too small or stale) so the render can replace them. Usable
     proxies are kept; only the missing/bad clips get rendered.
 
     Called at render start (prepare_render), never at preflight: checking
     must not change files. Scoped like cleanup_partial_proxies: only this
-    card's own proxy folder, only stems of this card's bad clips."""
+    card's own proxy folder, only stems of this card's bad clips (including
+    the `profile`'s prefixed/suffixed names, when it has them)."""
     if not card.proxy_folder:
         return 0
     bad = [c for c in card.clips if c.proxy_state == "bad"]
     if not bad:
         return 0
-    deleted = _cleanup_proxy_dir(Path(card.proxy_folder), bad)
+    deleted = _cleanup_proxy_dir(Path(card.proxy_folder), bad, profile)
     if deleted:
         log.info(f"Removed {deleted} unusable proxies for {card.card_id} "
                  f"({card.camera_label}) before re-rendering them")
     return deleted
 
 
-def cleanup_partial_proxies(card: CardInfo):
+def cleanup_partial_proxies(card: CardInfo, profile: Optional[OutputProfile] = None):
     """
     Delete partial proxy files for a partially-proxied card before re-rendering.
 
@@ -1192,7 +1218,7 @@ def cleanup_partial_proxies(card: CardInfo):
     if not card.proxy_folder or card.proxy_status != "partial":
         return 0
 
-    deleted = _cleanup_proxy_dir(Path(card.proxy_folder), card.clips)
+    deleted = _cleanup_proxy_dir(Path(card.proxy_folder), card.clips, profile)
 
     if deleted:
         log.info(f"Cleaned {deleted} partial proxies for {card.card_id} ({card.camera_label})")
@@ -3678,8 +3704,9 @@ def run_preflight_checks(cards: List[CardInfo], output_path: str,
     (finding #49 residual). When output_mode=="custom_root", output_base is the
     custom destination root. Defaults to "sibling" (proxies next to source).
 
-    profile: the output profile, used for the size estimate. None keeps the
-    legacy estimate from `bitrate` (kbps).
+    profile: the output profile, used for the size estimate and so that
+    proxies named with its prefix/suffix are found. None keeps the legacy
+    estimate from `bitrate` (kbps).
     """
     log.info("preflight: output_path=%r source_path=%r output_mode=%r output_base=%r",
              output_path, source_path, output_mode, output_base)
@@ -3700,6 +3727,7 @@ def run_preflight_checks(cards: List[CardInfo], output_path: str,
     _detect_existing_proxies(
         cards, Path(source_path),
         output_mode=output_mode, output_base=output_base,
+        profile=profile,
     )
 
     # Surface any subtrees the scan could not read (finding #47) so the user
@@ -3873,6 +3901,10 @@ def read_clip_properties(resolve, clips: List[MediaClip]) -> List[MediaClip]:
     """
     pm = resolve.GetProjectManager()
     temp_name = f"_proxy_scan_{datetime.now().strftime('%H%M%S')}"
+    # Creating the temp project closes whatever the user had open; remember
+    # it so it can be reopened afterwards instead of leaving them in an empty
+    # project.
+    prev_name = _current_project_name(pm)
 
     project = pm.CreateProject(temp_name)
     if not project:
@@ -3891,6 +3923,7 @@ def read_clip_properties(resolve, clips: List[MediaClip]) -> List[MediaClip]:
         log.warning("No clips could be imported into Resolve")
         pm.CloseProject(project)
         pm.DeleteProject(temp_name)
+        _reopen_project(pm, prev_name, temp_name)
         return clips
 
     # Read properties from each imported clip
@@ -3985,8 +4018,32 @@ def read_clip_properties(resolve, clips: List[MediaClip]) -> List[MediaClip]:
     pool.DeleteClips(imported)
     pm.CloseProject(project)
     pm.DeleteProject(temp_name)
+    _reopen_project(pm, prev_name, temp_name)
 
     return clips
+
+
+def _current_project_name(pm) -> Optional[str]:
+    """Name of Resolve's open project, or None."""
+    try:
+        current = pm.GetCurrentProject()
+        name = current.GetName() if current else None
+    except Exception as e:
+        log.debug(f"Could not read the open Resolve project: {e}")
+        return None
+    return str(name) if name else None
+
+
+def _reopen_project(pm, prev_name: Optional[str], temp_name: str) -> None:
+    """Reopen the project the user had open before a temp project replaced
+    it. Never raises: failing to reopen only leaves Resolve on its default."""
+    if not prev_name or prev_name == temp_name:
+        return
+    try:
+        if not pm.LoadProject(prev_name):
+            log.warning(f"Could not reopen Resolve project '{prev_name}'")
+    except Exception as e:
+        log.warning(f"Could not reopen Resolve project '{prev_name}': {e}")
 
 
 def _find_camera_type_folder(card: CardInfo) -> str:
@@ -4397,7 +4454,8 @@ class RenderPlan:
 
 
 def prepare_render(cards: List[CardInfo], scan_dir: str,
-                   output_mode: str = "sibling", output_base: str = "") -> RenderPlan:
+                   output_mode: str = "sibling", output_base: str = "",
+                   profile: Optional[OutputProfile] = None) -> RenderPlan:
     """Decide exactly what to render, for the chosen destination.
 
     1. Assign proxy dirs over the FULL card set (finished cards included), so
@@ -4408,10 +4466,14 @@ def prepare_render(cards: List[CardInfo], scan_dir: str,
     3. Delete only UNUSABLE proxies ("bad" clips), card- and stem-scoped.
     4. Build timelines from the clips without a usable proxy (resume): a
        render that stopped at clip 180 of 205 renders the last 25.
+
+    `profile` makes steps 2-3 also recognize proxies named with its file name
+    prefix/suffix, so a finished `A001C003_Proxy.mov` counts as done.
     """
     _assign_proxy_dirs(cards, output_mode, output_base)
-    _detect_existing_proxies(cards, Path(scan_dir), output_mode, output_base)
-    removed = sum(remove_unusable_proxies(card) for card in cards)
+    _detect_existing_proxies(cards, Path(scan_dir), output_mode, output_base,
+                             profile=profile)
+    removed = sum(remove_unusable_proxies(card, profile) for card in cards)
     specs = build_timeline_specs(
         cards, output_mode, output_base,
         clip_filter=lambda c: c.proxy_state != "ok", final_dirs=True,
@@ -4424,18 +4486,188 @@ def prepare_render(cards: List[CardInfo], scan_dir: str,
     return RenderPlan(specs, to_render, done, removed, complete)
 
 
+# Project used by project_mode="reuse": one tidy project in Resolve's list
+# instead of a new Proxy_<timestamp> project per render.
+REUSE_PROJECT_NAME = "Proxy Transcoder"
+PROJECT_MODES = ("new", "reuse")
+# Staging folder (inside a proxy dir) for profiles that rename proxies.
+STAGING_PREFIX = ".ptx_staging_"
+
+_NTSC_BASES = (24, 30, 48, 60, 120)
+
+
+def _format_resolve_fps(fps: float) -> str:
+    """A frame rate as Resolve's timelineFrameRate setting spells it:
+    24.0 -> "24", 23.976 -> "23.976", 29.97 -> "29.97", 59.94 -> "59.94".
+    Returns "" when the rate is unknown."""
+    try:
+        fps = float(fps or 0)
+    except (TypeError, ValueError):
+        return ""
+    if fps <= 0:
+        return ""
+    if abs(fps - round(fps)) < 0.005:
+        return str(int(round(fps)))
+    for base in _NTSC_BASES:
+        ntsc = base * 1000 / 1001.0
+        if abs(fps - ntsc) < 0.01:
+            # 23.976, 29.97, 47.952, 59.94, 119.88
+            return f"{ntsc:.3f}".rstrip("0").rstrip(".") if base in (24, 48) \
+                else f"{ntsc:.2f}"
+    return f"{fps:.3f}".rstrip("0").rstrip(".")
+
+
+def _set_setting(obj, key: str, value: str) -> bool:
+    """obj.SetSetting(key, value), False if refused, missing or raising."""
+    setter = getattr(obj, "SetSetting", None)
+    if setter is None:
+        return False
+    try:
+        return bool(setter(key, value))
+    except Exception as e:
+        log.debug(f"SetSetting({key!r}, {value!r}) raised {e}")
+        return False
+
+
+def _select_premiere_preset(presets) -> Optional[str]:
+    """The Premiere XML render preset: exact "Premiere XML", then any name
+    containing "premiere xml" (any case), then any containing "premiere"."""
+    names = [str(p) for p in (presets or [])]
+    if "Premiere XML" in names:
+        return "Premiere XML"
+    for needle in ("premiere xml", "premiere"):
+        for name in names:
+            if needle in name.casefold():
+                return name
+    return None
+
+
+def _staging_dir_name(timeline_name: str) -> str:
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", timeline_name or "job").strip("._") or "job"
+    return f"{STAGING_PREFIX}{safe[:80]}"
+
+
+def _clear_staging(staging: Path) -> None:
+    """Empty a job's staging folder of leftovers from a render that never
+    finished (those files were never verified, so they're not proxies)."""
+    try:
+        entries = list(staging.iterdir())
+    except OSError:
+        return
+    for f in entries:
+        try:
+            if f.is_file() and (f.suffix.lower() in PROXY_OUTPUT_EXTENSIONS
+                                or f.suffix.lower() == ".xml"):
+                f.unlink()
+        except OSError as e:
+            log.warning(f"Could not clear stale staging file {f}: {e}")
+
+
+def _item_name(item) -> str:
+    try:
+        return str(item.GetName())
+    except Exception:
+        return "clip"
+
+
+def _embedded_audio_channels(item, fallback: int) -> int:
+    """embedded_audio_channels from MediaPoolItem.GetAudioMapping() (a JSON
+    string), else `fallback` (the timeline spec's channel count)."""
+    getter = getattr(item, "GetAudioMapping", None)
+    if getter is not None:
+        try:
+            raw = getter()
+            data = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+            if isinstance(data, dict):
+                n = int(data.get("embedded_audio_channels") or 0)
+                if n > 0:
+                    return n
+        except Exception as e:
+            log.debug(f"GetAudioMapping failed for {_item_name(item)}: {e}")
+    return int(fallback or 0)
+
+
+def _apply_audio_mapping(items, mode: str, fallback_channels: int) -> List[str]:
+    """Set each imported clip's audio mapping for the profile's channel mode,
+    BEFORE its timeline is made (the timeline's tracks follow the mapping).
+    Only for mono_tracks / stereo; same_as_source leaves Resolve's mapping
+    alone. Returns warnings; never raises."""
+    if mode not in ("mono_tracks", "stereo"):
+        return []
+    unsupported = 0
+    refused: List[str] = []
+    for item in items or []:
+        setter = getattr(item, "SetAudioMapping", None)
+        if setter is None:
+            unsupported += 1
+            continue
+        mapping = build_audio_mapping(mode, _embedded_audio_channels(item, fallback_channels))
+        if mapping is None:
+            continue   # no audio on this clip
+        try:
+            ok = bool(setter(json.dumps(mapping)))
+        except Exception as e:
+            log.warning(f"  SetAudioMapping failed for {_item_name(item)}: {e}")
+            ok = False
+        if not ok:
+            refused.append(_item_name(item))
+    label = "mono tracks" if mode == "mono_tracks" else "stereo"
+    warnings = []
+    if unsupported:
+        warnings.append(f"This Resolve can't set clip audio mapping from a script, so "
+                        f"{unsupported} clip(s) kept their source audio layout instead "
+                        f"of {label}.")
+    if refused:
+        more = f" (and {len(refused) - 3} more)" if len(refused) > 3 else ""
+        warnings.append(f"Resolve refused the {label} audio mapping for "
+                        f"{', '.join(refused[:3])}{more}; those kept their source layout.")
+    return warnings
+
+
+def _open_render_project(pm, project_mode: str):
+    """(project, name, created_now) for render_proxies; project None on failure.
+
+    new: a fresh Proxy_<timestamp> project. reuse: the "Proxy Transcoder"
+    project (already open, loaded, or created if it doesn't exist yet)."""
+    if project_mode == "reuse":
+        name = REUSE_PROJECT_NAME
+        if _current_project_name(pm) == name:
+            return pm.GetCurrentProject(), name, False
+        loader = getattr(pm, "LoadProject", None)
+        project = None
+        if loader is not None:
+            try:
+                project = loader(name)
+            except Exception as e:
+                log.debug(f"LoadProject({name!r}) raised {e}")
+        if project:
+            return project, name, False
+        project = pm.CreateProject(name)
+        return project, name, bool(project)
+
+    name = f"Proxy_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    project = pm.CreateProject(name)
+    if not project:
+        # Project name might already exist — try with a suffix
+        name = f"{name}_{os.getpid()}"
+        project = pm.CreateProject(name)
+    return project, name, bool(project)
+
+
 def render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
                    bitrate: int = 0, auto_render: bool = False,
                    progress_callback=None,
                    output_mode: str = "sibling",
-                   profile: Optional[OutputProfile] = None) -> List[RenderResult]:
+                   profile: Optional[OutputProfile] = None,
+                   project_mode: str = "new") -> List[RenderResult]:
     """
     Create Resolve project, timelines, and render jobs for proxy transcoding.
 
     Workflow matches Josh's Loom walkthrough:
     1. Create bin per card
     2. Import clips into bin
-    3. Create timeline from clips (named same as card)
+    3. Set the project frame rate/size, map clip audio (profile's channel
+       mode), create timeline from clips (named same as card)
     4. Switch to Deliver, load Premiere XML preset
     5. Apply the output profile (format, codec, bitrate, size; default H.264
        at source res with the auto bitrate ladder), unique names off
@@ -4446,9 +4678,23 @@ def render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
     project is created; a profile Resolve can't render raises ProfileError and
     nothing happens. Per job, a format/codec Resolve doesn't take means that
     timeline is not queued (it would render something else).
+
+    project_mode: "new" (default) makes a Proxy_<timestamp> project per run;
+    "reuse" renders in one "Proxy Transcoder" project (loaded, or created the
+    first time), clearing its old render jobs so only this run's jobs render.
+
+    A profile with a file name prefix/suffix renders each job into a private
+    staging folder inside the proxy dir; post-render verification (auto_render)
+    moves each verified file to its final {prefix}{stem}{suffix}{ext} name.
     """
+    if project_mode not in PROJECT_MODES:
+        raise ValueError(f"project_mode must be one of {', '.join(PROJECT_MODES)}")
     pm = resolve.GetProjectManager()
     profile = with_fixed_bitrate(profile or default_profile(), bitrate)
+    if profile.renames_output and not auto_render:
+        log.warning("This profile renames proxies after verification, which only "
+                    "happens with auto_render; queued jobs will leave source-named "
+                    "files in the staging folders.")
 
     # Fail before touching anything if this Resolve can't render the profile.
     probe = pm.GetCurrentProject()
@@ -4459,15 +4705,9 @@ def render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
         except ProfileUnverifiable as e:
             log.warning(f"Output profile not verified up front ({e}); "
                         "relying on the per-job format/codec check")
-    project_name = f"Proxy_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-
-    project = pm.CreateProject(project_name)
+    project, project_name, created_project = _open_render_project(pm, project_mode)
     if not project:
-        # Project name might already exist — try with a suffix
-        project_name = f"{project_name}_{os.getpid()}"
-        project = pm.CreateProject(project_name)
-    if not project:
-        log.error(f"Could not create project '{project_name}'")
+        log.error(f"Could not open or create project '{project_name}'")
         return []
 
     if resolved is None:
@@ -4478,14 +4718,26 @@ def render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
                         "relying on the per-job format/codec check")
             resolved = _static_profile_resolution(profile)
         except ProfileError:
-            # Leave nothing behind for a render that can't happen.
-            try:
-                pm.CloseProject(project)
-                pm.DeleteProject(project_name)
-            except Exception:
-                pass
+            # Leave nothing behind for a render that can't happen (a reused
+            # project that already existed is the user's; it stays).
+            if created_project:
+                try:
+                    pm.CloseProject(project)
+                    pm.DeleteProject(project_name)
+                except Exception:
+                    pass
             raise
     log.info(f"Output profile: {profile.name} ({resolved.summary})")
+
+    if project_mode == "reuse":
+        # Old jobs in the reused project would render again (and skew the
+        # progress count); only this run's jobs belong in the queue.
+        deleter = getattr(project, "DeleteAllRenderJobs", None)
+        if deleter is not None:
+            try:
+                deleter()
+            except Exception as e:
+                log.warning(f"Could not clear old render jobs in '{project_name}': {e}")
 
     pool = project.GetMediaPool()
     root = pool.GetRootFolder()
@@ -4518,6 +4770,8 @@ def render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
             _expected_stems={Path(c.filename).stem for c in spec.clips},
             _expected_clips=list(spec.clips),
             _output_extensions=frozenset({resolved.extension}),
+            _profile=profile,
+            _export_audio=profile.audio_channel_mode != "none",
         )
 
         # Create bin
@@ -4540,6 +4794,30 @@ def render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
             results.append(result)
             continue
 
+        # Frame rate and size go on the PROJECT before the timeline exists:
+        # CreateTimelineFromClips takes the project's settings, and Resolve
+        # can't change a timeline's frame rate reliably afterwards. (Once a
+        # project has a timeline Resolve may lock its frame rate; the
+        # timeline-level settings below then do the job.)
+        fps_str = _format_resolve_fps(spec.fps)
+        project_fps_ok = True
+        if fps_str:
+            project_fps_ok = _set_setting(project, "timelineFrameRate", fps_str)
+            if not project_fps_ok:
+                log.info(f"  Project frame rate not changed to {fps_str} "
+                         "(locked by an existing timeline); using timeline settings")
+        if spec.width and spec.height:
+            _set_setting(project, "timelineResolutionWidth", str(spec.width))
+            _set_setting(project, "timelineResolutionHeight", str(spec.height))
+
+        # Audio layout for the profile's channel mode, also before the
+        # timeline is made (its audio tracks follow each clip's mapping).
+        mapping_warnings = _apply_audio_mapping(
+            imported, profile.audio_channel_mode, spec.audio_channels)
+        result.warnings.extend(mapping_warnings)
+        for w in mapping_warnings:
+            log.warning(f"  {spec.timeline_name}: {w}")
+
         # Create timeline from all clips (handle name collisions)
         tl_name = spec.timeline_name
         timeline = pool.CreateTimelineFromClips(tl_name, imported)
@@ -4552,11 +4830,17 @@ def render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
             results.append(result)
             continue
 
-        # Set timeline settings to match source
-        timeline.SetSetting("useCustomSettings", "1")
-        timeline.SetSetting("timelineResolutionWidth", str(spec.width))
-        timeline.SetSetting("timelineResolutionHeight", str(spec.height))
-        timeline.SetSetting("timelineFrameRate", str(spec.fps))
+        # Timeline settings to match source too (defense in depth: covers a
+        # project whose frame rate was already locked).
+        _set_setting(timeline, "useCustomSettings", "1")
+        _set_setting(timeline, "timelineResolutionWidth", str(spec.width))
+        _set_setting(timeline, "timelineResolutionHeight", str(spec.height))
+        if fps_str and not _set_setting(timeline, "timelineFrameRate", fps_str) \
+                and not project_fps_ok:
+            msg = (f"Resolve didn't set the timeline to {fps_str} fps; check the "
+                   "proxies' frame rate.")
+            log.warning(f"  {spec.timeline_name}: {msg}")
+            result.warnings.append(msg)
 
         project.SetCurrentTimeline(timeline)
 
@@ -4581,12 +4865,36 @@ def render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
         os.makedirs(proxy_dir, exist_ok=True)
         result.output_dir = proxy_dir
 
+        # A renaming profile renders into a private staging folder inside the
+        # proxy dir: Resolve writes {stem}{ext} there (Individual Clips mode
+        # has no prefix/suffix setting), and post-render verification moves
+        # each verified file to {prefix}{stem}{suffix}{ext}. Same filesystem,
+        # so the move is an atomic os.replace; new files never mix with (or
+        # overwrite) finished proxies until they're verified.
+        target_dir = proxy_dir
+        if profile.renames_output:
+            staging = Path(proxy_dir) / _staging_dir_name(spec.timeline_name)
+            staging.mkdir(parents=True, exist_ok=True)
+            _clear_staging(staging)
+            target_dir = str(staging)
+            result._staging_dir = target_dir
+
         # Load Premiere XML preset
-        presets = project.GetRenderPresetList()
-        for preset in (presets or []):
-            if "premiere" in str(preset).lower():
-                project.LoadRenderPreset(preset)
-                break
+        try:
+            presets = project.GetRenderPresetList()
+        except Exception as e:
+            log.warning(f"  Could not list render presets: {e}")
+            presets = []
+        preset = _select_premiere_preset(presets)
+        if preset is None:
+            msg = ("No Premiere XML render preset found in Resolve; rendered with "
+                   "the profile's settings on Resolve's current preset.")
+            log.warning(f"  {spec.timeline_name}: {msg}")
+            result.warnings.append(msg)
+        elif not project.LoadRenderPreset(preset):
+            msg = f"Resolve didn't load the '{preset}' render preset."
+            log.warning(f"  {spec.timeline_name}: {msg}")
+            result.warnings.append(msg)
 
         # Individual clips mode
         project.SetCurrentRenderMode(0)
@@ -4599,7 +4907,7 @@ def render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
         # always sets it False, whatever the profile.
         error, setting_warnings = _apply_output_profile(
             project, resolved, width=spec.width, height=spec.height,
-            fps=spec.fps, target_dir=proxy_dir,
+            fps=spec.fps, target_dir=target_dir,
         )
         result.warnings.extend(setting_warnings)
         for w in setting_warnings:
@@ -4776,60 +5084,127 @@ def render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
     return results
 
 
-def _post_render_cleanup(result: RenderResult) -> RenderResult:
-    """Clean up after rendering: delete XML artifacts, count output files.
+def _media_by_stem(folder: Path, extensions) -> Dict[str, List[Path]]:
+    out: Dict[str, List[Path]] = defaultdict(list)
+    try:
+        entries = list(folder.iterdir())
+    except OSError:
+        return out
+    for f in entries:
+        try:
+            if f.is_file() and f.suffix.lower() in extensions:
+                out[f.stem].append(f)
+        except OSError:
+            continue
+    return out
 
-    Verification is job-scoped — only counts output files whose stems match
-    the expected clips for this specific render job, not the entire folder.
+
+def _delete_xml(folder: Path) -> int:
+    """Delete the Premiere XML preset's .xml artifacts in a folder."""
+    deleted = 0
+    try:
+        xml_files = list(folder.glob("*.xml"))
+    except OSError:
+        return 0
+    for xf in xml_files:
+        try:
+            xf.unlink()
+            deleted += 1
+        except Exception as e:
+            log.warning(f"Could not delete XML artifact {xf.name}: {e}")
+    return deleted
+
+
+def _post_render_cleanup(result: RenderResult) -> RenderResult:
+    """Clean up after rendering: delete XML artifacts, verify output files.
+
+    Verification is job-scoped — only output files whose stems match the
+    expected clips for this specific render job count, not the entire folder.
+
+    For a renaming profile (`result._staging_dir` set) the files are looked
+    for in the staging folder: each verified one is moved with os.replace to
+    `{prefix}{stem}{suffix}{ext}` in the proxy dir, unverified leftovers are
+    deleted (they were never proxies), and the emptied staging folder removed.
+
+    When the job exported audio, a QuickTime/MP4 proxy of a clip that has
+    audio but came out with no sound track is reported in `warnings`.
     """
     output_dir = Path(result.output_dir)
-    if not output_dir.exists():
+    staging = Path(result._staging_dir) if result._staging_dir else None
+    if not output_dir.exists() and staging is None:
         return result
+    search_dir = staging if staging is not None else output_dir
+    profile = result._profile
 
     # Count output media files scoped to this job's expected outputs
     extensions = result._output_extensions or PROXY_OUTPUT_EXTENSIONS
-    all_media = [
-        f for f in output_dir.iterdir()
-        if f.is_file() and f.suffix.lower() in extensions
-    ]
     if result._expected_clips is not None:
         # Verify each clip's proxy: written, finished, and the source's length.
-        by_stem: Dict[str, List[Path]] = defaultdict(list)
-        for f in all_media:
-            by_stem[f.stem].append(f)
+        by_stem = _media_by_stem(search_dir, extensions)
         verified = 0
+        silent: List[str] = []
         result.failed_clips = []
         for clip in result._expected_clips:
-            files = [f for s in sorted(_acceptable_proxy_stems(clip)) for f in by_stem.get(s, [])]
+            # Staged files carry plain source stems; final files may carry
+            # the profile's prefix/suffix.
+            stems = _acceptable_proxy_stems(clip, None if staging else profile)
+            files = [f for s in sorted(stems) for f in by_stem.get(s, [])]
             problem = "has no proxy (nothing was written)"
+            good: Optional[Path] = None
             for f in files:
                 p = _proxy_problem(f, clip, check_mtime=False)
                 if p is None:
-                    problem = None
+                    problem, good = None, f
                     break
                 problem = f"{f.name} {p}"
-            if problem is None:
+            if good is not None and staging is not None:
+                final = output_dir / f"{expected_proxy_stem(profile, good.stem)}{good.suffix}"
+                try:
+                    os.replace(good, final)
+                    good = final
+                except OSError as e:
+                    problem = (f"{good.name} was rendered but couldn't be renamed to "
+                               f"{final.name} ({e.strerror or e})")
+                    good = None
+            if good is not None:
                 verified += 1
+                if result._export_audio and (clip.audio_channels or 0) > 0:
+                    pr = probe_proxy(good)
+                    if pr.audio_tracks == 0:
+                        silent.append(good.name)
             else:
                 result.failed_clips.append(
                     problem if files else f"{clip.filename} {problem}")
         result.output_clip_count = verified
         for line in result.failed_clips:
             log.warning(f"  {result.timeline_name}: {line}")
+        if silent:
+            more = f" (and {len(silent) - 3} more)" if len(silent) > 3 else ""
+            msg = (f"{len(silent)} prox{'y has' if len(silent) == 1 else 'ies have'} "
+                   f"no audio track although the source has audio: "
+                   f"{', '.join(silent[:3])}{more}")
+            result.warnings.append(msg)
+            log.warning(f"  {result.timeline_name}: {msg}")
     else:
+        all_media = [f for fs in _media_by_stem(search_dir, extensions).values() for f in fs]
         if result._expected_stems is not None:
             all_media = [f for f in all_media if f.stem in result._expected_stems]
         result.output_clip_count = sum(
             1 for f in all_media if probe_proxy(f).complete)
 
     # Delete XML artifacts from Premiere XML preset
-    xml_files = list(output_dir.glob("*.xml"))
-    for xf in xml_files:
+    if output_dir.exists():
+        result.xml_files_cleaned += _delete_xml(output_dir)
+    if staging is not None and staging.exists():
+        result.xml_files_cleaned += _delete_xml(staging)
+        # Whatever is left in staging failed verification (already listed in
+        # failed_clips): it isn't a proxy, so it doesn't stay.
+        _clear_staging(staging)
         try:
-            xf.unlink()
-            result.xml_files_cleaned += 1
-        except Exception as e:
-            log.warning(f"Could not delete XML artifact {xf.name}: {e}")
+            staging.rmdir()
+        except OSError:
+            log.warning(f"  {result.timeline_name}: staging folder {staging} "
+                        "isn't empty; left in place")
 
     # Verify clip count matches
     if result.output_clip_count != result.source_clip_count:

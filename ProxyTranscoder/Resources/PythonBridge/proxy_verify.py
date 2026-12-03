@@ -9,7 +9,8 @@ per file, never the media) to tell a finished proxy from an unfinished one:
   * QuickTime / MP4: every top-level atom fits in the file, there is a `moov`
     (the index QuickTime writes when the render finishes) and an `mdat`, and
     there's a video track. The video track's duration is returned so callers
-    can compare it with the source clip.
+    can compare it with the source clip, and sound tracks are counted (with
+    their channels) so a render that silently dropped audio can be flagged.
   * MXF OP1A: there's a header partition and a footer partition (written when
     the render finishes), found through the Random Index Pack at the end of
     the file. Duration isn't read for MXF.
@@ -28,6 +29,10 @@ class ProxyProbe:
     complete: bool
     duration_sec: Optional[float] = None   # video track duration, if known
     problem: Optional[str] = None          # why it isn't usable (complete=False)
+    # QuickTime/MP4 only (None = not read, e.g. MXF): number of sound tracks
+    # and their total channel count.
+    audio_tracks: Optional[int] = None
+    audio_channels: Optional[int] = None
 
 
 def _bad(problem: str) -> ProxyProbe:
@@ -134,6 +139,45 @@ def _media_duration(f, mdhd_body: int) -> Optional[float]:
     return duration / float(timescale)
 
 
+# A sound track whose sample entry can't be read is counted as stereo.
+_DEFAULT_SOUND_CHANNELS = 2
+
+
+def _sound_channels(f, mdia: Tuple[int, int]) -> int:
+    """Channel count from a sound track's first stsd sample entry
+    (mdia/minf/stbl/stsd).
+
+    QuickTime sound sample description v0/v1 (and ISO AudioSampleEntry) keep
+    the channel count at byte 24 of the entry (after size, format, 6 reserved,
+    data ref index, version, revision, vendor). v2 sets that field to 3 and
+    keeps the real count as a uint32 at byte 48. Anything shorter or odd
+    falls back to stereo."""
+    minf = _child(f, mdia[0], mdia[1], b"minf")
+    stbl = minf and _child(f, minf[0], minf[1], b"stbl")
+    stsd = stbl and _child(f, stbl[0], stbl[1], b"stsd")
+    if not stsd:
+        return _DEFAULT_SOUND_CHANNELS
+    f.seek(stsd[0])
+    hdr = f.read(8)   # version/flags, entry count
+    if len(hdr) < 8 or _be32(hdr[4:8]) < 1:
+        return _DEFAULT_SOUND_CHANNELS
+    entry_start = stsd[0] + 8
+    f.seek(entry_start)
+    entry = f.read(64)
+    if len(entry) < 26:
+        return _DEFAULT_SOUND_CHANNELS
+    entry_size = _be32(entry[0:4])
+    if entry_size < 26 or entry_start + entry_size > stsd[1]:
+        return _DEFAULT_SOUND_CHANNELS
+    version = struct.unpack(">H", entry[16:18])[0]
+    channels = struct.unpack(">H", entry[24:26])[0]
+    if version == 2 and len(entry) >= 52 and entry_size >= 52:
+        channels = _be32(entry[48:52])
+    if not 1 <= channels <= 64:
+        return _DEFAULT_SOUND_CHANNELS
+    return channels
+
+
 def _probe_quicktime(path: str) -> ProxyProbe:
     size = os.path.getsize(path)
     if size < 16:
@@ -152,6 +196,8 @@ def _probe_quicktime(path: str) -> ProxyProbe:
         moov_body, moov_end = top[b"moov"]
         video_sec: Optional[float] = None
         has_video = False
+        audio_tracks = 0
+        audio_channels = 0
         try:
             for kind, _a, trak_body, trak_end in _atoms(f, moov_body, moov_end, _MAX_CHILD_ATOMS):
                 if kind != b"trak":
@@ -164,7 +210,16 @@ def _probe_quicktime(path: str) -> ProxyProbe:
                     continue
                 f.seek(hdlr[0])
                 hb = f.read(12)
-                if len(hb) < 12 or hb[8:12] != b"vide":
+                if len(hb) < 12:
+                    continue
+                if hb[8:12] == b"soun":
+                    audio_tracks += 1
+                    try:
+                        audio_channels += _sound_channels(f, mdia)
+                    except ValueError:   # odd sample table: still a sound track
+                        audio_channels += _DEFAULT_SOUND_CHANNELS
+                    continue
+                if hb[8:12] != b"vide":
                     continue
                 has_video = True
                 mdhd = _child(f, mdia[0], mdia[1], b"mdhd")
@@ -178,7 +233,8 @@ def _probe_quicktime(path: str) -> ProxyProbe:
             return _bad("has no video track")
         if video_sec is not None and video_sec <= 0:
             return _bad("has an empty video track")
-        return ProxyProbe(True, video_sec, None)
+        return ProxyProbe(True, video_sec, None,
+                          audio_tracks=audio_tracks, audio_channels=audio_channels)
 
 
 # ---------------------------------------------------------------------------
