@@ -22,7 +22,7 @@ struct ReviewAssignmentCard: View {
             trailing: gateSummary
         ) {
             VStack(alignment: .leading, spacing: Spacing.md) {
-                Text("These cards couldn't be identified with confidence. Assign a camera before reorganizing — moving original media is irreversible.")
+                Text("These cards couldn't be identified with confidence, or their destination collides with another card. Resolve each one before reorganizing — moving original media is hard to undo by hand.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -176,10 +176,22 @@ private struct BlockedRow: View {
                 Chip(text: "Blocked", symbol: "hand.raised", tone: .danger)
             }
 
-            Text(item.reason)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            HStack(alignment: .top) {
+                Text(humanBlockedReason(item.reason))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                if appState.hasOverride(source: item.source) {
+                    Button("Reset Override") {
+                        appState.assignCamera(source: item.source, label: "")
+                        appState.setDateOverride(source: item.source, date: "")
+                        Task { await appState.buildReorgPlan(jobName: appState.reorgJobName) }
+                    }
+                    .controlSize(.small)
+                    .help("Clear the label/date you set for this folder")
+                }
+            }
 
             Toggle(isOn: Binding(
                 get: { isConfirmed },
@@ -290,6 +302,15 @@ private struct CandidateChip: View {
 
 // MARK: - Helpers
 
+/// Readable text for a blocked item's engine reason code.
+func humanBlockedReason(_ reason: String) -> String {
+    if reason.hasPrefix("invalid-date-override") {
+        let detail = reason.split(separator: ":", maxSplits: 1).dropFirst().first.map(String.init) ?? ""
+        return "The shoot date you entered isn't valid\(detail.isEmpty ? "" : " (\(detail.trimmingCharacters(in: .whitespaces)))"). Reset or fix the override."
+    }
+    return reason
+}
+
 /// Show a readable, shortened relative path (last 3 components).
 func relativePath(_ path: String) -> String {
     let comps = path.split(separator: "/").map(String.init)
@@ -313,6 +334,8 @@ func humanReason(_ reason: String) -> String {
         return "The detected label (\(detail)) isn't a valid camera model."
     case "low-confidence":
         return "Low-confidence detection (\(detail)). Confirm the camera before moving."
+    case "unidentified-camera":
+        return "No camera claimed these clips. Name the camera to reorganize them (they still transcode either way)."
     default:
         return reason.isEmpty ? "Needs camera assignment." : reason.replacingOccurrences(of: ":", with: ": ")
     }

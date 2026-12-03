@@ -135,14 +135,16 @@ struct ScanResultsView: View {
     }
 
     private var sidebarFooter: some View {
-        HStack {
+        HStack(alignment: .top) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("\(appState.cards.count) cards")
+                Text("\(appState.selectedCardCount) of \(appState.cards.count) cards")
                     .font(.subheadline)
                     .fontWeight(.medium)
-                Text("\(totalClips) clips total")
+                    .monospacedDigit()
+                Text("\(appState.selectedClipCount) of \(totalClips) clips selected")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .monospacedDigit()
                 if appState.skippedInCameraProxyCount > 0 {
                     Text("\(appState.skippedInCameraProxyCount) in-camera proxies skipped")
                         .font(.caption)
@@ -151,13 +153,25 @@ struct ScanResultsView: View {
                 }
             }
             Spacer()
-            if appState.needsReviewCardCount > 0 {
-                Chip(
-                    text: "\(appState.needsReviewCardCount) need review",
-                    symbol: "questionmark.circle.fill",
-                    tone: .warning
-                )
-                .help("Some cards couldn't be identified. Assign a camera in Reorganize before moving footage.")
+            VStack(alignment: .trailing, spacing: Spacing.xs) {
+                HStack(spacing: Spacing.xs) {
+                    Button("All") { appState.selectAllCards() }
+                        .disabled(appState.allCardsSelected)
+                        .help("Include every card")
+                    Button("None") { appState.deselectAllCards() }
+                        .disabled(appState.selectedCardCount == 0)
+                        .help("Exclude every card")
+                }
+                .controlSize(.small)
+                .buttonStyle(.bordered)
+                if appState.needsReviewCardCount > 0 {
+                    Chip(
+                        text: "\(appState.needsReviewCardCount) need review",
+                        symbol: "questionmark.circle.fill",
+                        tone: .warning
+                    )
+                    .help("Some cards couldn't be identified. They still transcode; label them (Label Camera…) before reorganizing footage.")
+                }
             }
         }
         .padding(.horizontal, Spacing.md)
@@ -211,12 +225,15 @@ struct ScanResultsView: View {
 
             Spacer()
 
-            Button("Run Preflight") {
+            Button {
                 Task { await appState.runPreflight() }
+            } label: {
+                Label("Continue to Preflight", systemImage: "arrow.right.circle.fill")
             }
             .buttonStyle(.borderedProminent)
-            .disabled(!appState.resolveConnected)
-            .help(appState.resolveConnected ? "Check clips and disk space" : "Connect to DaVinci Resolve first")
+            .keyboardShortcut(.defaultAction)
+            .disabled(!appState.resolveConnected || appState.selectedCardCount == 0)
+            .help(preflightHelp)
         }
         .padding(.horizontal, Spacing.lg)
         .padding(.vertical, Spacing.md)
@@ -227,6 +244,13 @@ struct ScanResultsView: View {
                 .environment(appState)
                 .frame(minWidth: 600, minHeight: 500)
         }
+    }
+
+    private var preflightHelp: String {
+        if appState.selectedCardCount == 0 { return "Select at least one card to transcode" }
+        if !appState.resolveConnected { return "Connect to DaVinci Resolve first" }
+        let n = appState.selectedCardCount
+        return "Check \(n) card\(n == 1 ? "" : "s"), existing proxies and disk space"
     }
 
     private func displayName(for cameraType: String) -> String {
@@ -246,10 +270,28 @@ struct ScanResultsView: View {
 // MARK: - Sidebar Row
 
 private struct CardSidebarRow: View {
+    @Environment(AppState.self) private var appState
     let card: CardInfo
+
+    private var isSelected: Binding<Bool> {
+        Binding(
+            get: { appState.isCardSelected(card) },
+            set: { _ in appState.toggleCardSelection(card) }
+        )
+    }
+
+    private var assignedLabel: String? {
+        let label = appState.cameraAssignments[card.assignmentKey] ?? ""
+        return label.isEmpty ? nil : label
+    }
 
     var body: some View {
         HStack(spacing: Spacing.sm) {
+            Toggle("Include \(card.displayLabel)", isOn: isSelected)
+                .toggleStyle(.checkbox)
+                .labelsHidden()
+                .help(appState.isCardSelected(card) ? "Included in preflight and render" : "Excluded — click to include")
+
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: Spacing.xs) {
                     Text(card.displayLabel)
@@ -258,11 +300,18 @@ private struct CardSidebarRow: View {
                         .lineLimit(1)
                     CardHealthIndicator(card: card)
                 }
-                Text(card.cameraLabel)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                HStack(spacing: 3) {
+                    if assignedLabel != nil {
+                        Image(systemName: "pencil")
+                            .font(.caption2)
+                    }
+                    Text(assignedLabel ?? card.cameraLabel)
+                        .lineLimit(1)
+                }
+                .font(.caption)
+                .foregroundStyle(assignedLabel != nil ? Color.accentColor : .secondary)
             }
+            .opacity(appState.isCardSelected(card) ? 1 : 0.5)
 
             Spacer(minLength: Spacing.xs)
 
@@ -358,7 +407,19 @@ private struct CardHealthIndicator: View {
 // MARK: - Detail Pane
 
 private struct CardDetailView: View {
+    @Environment(AppState.self) private var appState
     let card: CardInfo
+    @State private var showLabelPopover = false
+
+    private var assignedLabel: String? {
+        let label = appState.cameraAssignments[card.assignmentKey] ?? ""
+        return label.isEmpty ? nil : label
+    }
+
+    private var isUnidentified: Bool {
+        card.cameraType == "Unknown" || card.cameraLabel == "Unidentified"
+            || card.reviewReason == "unidentified-camera"
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -416,9 +477,25 @@ private struct CardDetailView: View {
                 Text(card.displayLabel)
                     .font(.title2)
                     .fontWeight(.semibold)
-                Text(card.cameraLabel)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                HStack(spacing: Spacing.xs) {
+                    if let assignedLabel {
+                        Text(assignedLabel)
+                            .font(.subheadline)
+                        Chip(text: "Labeled", symbol: "pencil", tone: .accent)
+                            .help("Detected as \(card.cameraLabel). Your label is used when reorganizing and rendering.")
+                    } else {
+                        Text(card.cameraLabel)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        if isUnidentified {
+                            Chip(text: "Unidentified", symbol: "questionmark.circle.fill", tone: .warning)
+                                .help("No camera claimed these clips. They still transcode; label the camera to reorganize them.")
+                        } else if card.needsReviewFlag {
+                            Chip(text: "Needs review", symbol: "questionmark.circle.fill", tone: .warning)
+                                .help(humanReason(card.reviewReason ?? ""))
+                        }
+                    }
+                }
             }
 
             Spacer()
@@ -426,6 +503,17 @@ private struct CardDetailView: View {
             HStack(spacing: Spacing.xs) {
                 Chip(text: "\(card.clipCount) clips", tone: .neutral, monospacedDigits: true)
                 proxyChip
+                Button {
+                    showLabelPopover = true
+                } label: {
+                    Label("Label Camera…", systemImage: "tag")
+                }
+                .controlSize(.small)
+                .buttonStyle(.bordered)
+                .help("Name this card's camera (or override the detected model)")
+                .popover(isPresented: $showLabelPopover, arrowEdge: .bottom) {
+                    CameraLabelPopover(card: card) { showLabelPopover = false }
+                }
             }
         }
         .padding(Spacing.lg)
@@ -453,5 +541,92 @@ private struct CardDetailView: View {
     private func fpsLabel(_ fps: Double) -> String {
         if fps == fps.rounded() { return "\(Int(fps))" }
         return String(format: "%.2f", fps)
+    }
+}
+
+// MARK: - Label Camera Popover
+
+/// Name an unidentified card or override a detected model. Stored as a camera
+/// assignment keyed by the card's source path: reorganize uses it for the
+/// model folder and render applies it too.
+private struct CameraLabelPopover: View {
+    @Environment(AppState.self) private var appState
+    let card: CardInfo
+    let close: () -> Void
+    @State private var text: String = ""
+
+    private var existing: String? {
+        let label = appState.cameraAssignments[card.assignmentKey] ?? ""
+        return label.isEmpty ? nil : label
+    }
+
+    private var suggestions: [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        let raw = [card.suggestedLabel ?? ""] + (card.candidates ?? []).map(\.cameraLabel)
+        for label in raw {
+            let trimmed = label.trimmingCharacters(in: .whitespaces)
+            if !trimmed.isEmpty, trimmed != "Unidentified", seen.insert(trimmed).inserted {
+                out.append(trimmed)
+            }
+        }
+        return Array(out.prefix(4))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Spacing.md) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Label Camera")
+                    .font(.headline)
+                Text("Detected: \(card.cameraLabel)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            TextField("Camera model, e.g. FX6 or A_Cam", text: $text)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 260)
+                .onSubmit(save)
+
+            if !suggestions.isEmpty {
+                HStack(spacing: Spacing.xs) {
+                    ForEach(suggestions, id: \.self) { label in
+                        Button(label) { text = label }
+                            .controlSize(.small)
+                            .buttonStyle(.bordered)
+                    }
+                }
+            }
+
+            Text("Used for the model folder when reorganizing and applied when rendering. Letters, numbers, spaces and _ . + - only.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(width: 260, alignment: .leading)
+
+            HStack {
+                if existing != nil {
+                    Button("Reset", role: .destructive) {
+                        appState.assignCamera(source: card.assignmentKey, label: "")
+                        close()
+                    }
+                }
+                Spacer()
+                Button("Cancel", action: close)
+                    .keyboardShortcut(.cancelAction)
+                Button("Save", action: save)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(text.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        }
+        .padding(Spacing.lg)
+        .onAppear { text = existing ?? "" }
+    }
+
+    private func save() {
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return }
+        appState.assignCamera(source: card.assignmentKey, label: trimmed)
+        close()
     }
 }

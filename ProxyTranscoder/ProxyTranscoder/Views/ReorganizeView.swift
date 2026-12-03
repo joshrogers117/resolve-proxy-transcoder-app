@@ -164,20 +164,58 @@ struct ReorganizeView: View {
 private struct JobNameCard: View {
     @Environment(AppState.self) private var appState
 
+    private var template: ReorgFolderTemplate {
+        ReorgFolderTemplate(rawValue: appState.reorgFolderTemplate) ?? .standard
+    }
+
+    private var templateBinding: Binding<String> {
+        Binding(
+            get: { appState.reorgFolderTemplate },
+            set: { newValue in
+                guard newValue != appState.reorgFolderTemplate else { return }
+                appState.reorgFolderTemplate = newValue
+                Task { await appState.buildReorgPlan(jobName: appState.reorgJobName) }
+            }
+        )
+    }
+
     var body: some View {
         @Bindable var state = appState
-        SectionCard(title: "Job Name", symbol: "folder.badge.gearshape") {
-            HStack(spacing: Spacing.sm) {
-                TextField("Job name", text: $state.reorgJobName)
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit {
-                        Task { await appState.buildReorgPlan(jobName: appState.reorgJobName) }
+        SectionCard(title: "Destination", symbol: "folder.badge.gearshape") {
+            VStack(alignment: .leading, spacing: Spacing.md) {
+                LabeledContent("Folder layout") {
+                    Picker("Folder layout", selection: templateBinding) {
+                        ForEach(ReorgFolderTemplate.allCases) { option in
+                            Text("\(option.title)  —  \(option.pathHint)").tag(option.rawValue)
+                        }
                     }
-
-                Button("Update Preview") {
-                    Task { await appState.buildReorgPlan(jobName: appState.reorgJobName) }
+                    .labelsHidden()
+                    .fixedSize()
                 }
-                .buttonStyle(.bordered)
+
+                LabeledContent("Job name") {
+                    HStack(spacing: Spacing.sm) {
+                        TextField("Job name", text: $state.reorgJobName)
+                            .textFieldStyle(.roundedBorder)
+                            .labelsHidden()
+                            .onSubmit {
+                                Task { await appState.buildReorgPlan(jobName: appState.reorgJobName) }
+                            }
+
+                        Button("Update Preview") {
+                            Task { await appState.buildReorgPlan(jobName: appState.reorgJobName) }
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+                .disabled(!template.usesJobName)
+                .opacity(template.usesJobName ? 1 : 0.45)
+
+                Text(template.usesJobName
+                     ? "Folders are created as \(template.pathHint)."
+                     : "Date folders are created directly in the scanned folder, with no job folder.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
     }
@@ -188,41 +226,85 @@ private struct JobNameCard: View {
 private struct ConflictsCard: View {
     let conflicts: [ReorgConflictInfo]
 
-    var body: some View {
-        SectionCard(
-            title: "Auto-Renamed Duplicates",
-            symbol: "arrow.triangle.branch",
-            tone: .orange,
-            trailing: "\(conflicts.count)"
-        ) {
-            VStack(alignment: .leading, spacing: Spacing.sm) {
-                Text("These destination names already existed, so a numbered suffix was added to keep each offload separate. Nothing is overwritten.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+    private var renamedReports: [ReorgConflictInfo] {
+        conflicts.filter { $0.conflictType == "duplicate_report" }
+    }
+    private var blockedCollisions: [ReorgConflictInfo] {
+        conflicts.filter { $0.conflictType != "duplicate_report" }
+    }
 
-                VStack(spacing: 0) {
-                    ForEach(Array(conflicts.enumerated()), id: \.element.id) { index, conflict in
-                        HStack(spacing: Spacing.sm) {
-                            Image(systemName: "arrow.triangle.branch")
-                                .foregroundStyle(.orange)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(URL(fileURLWithPath: conflict.destination).lastPathComponent)
-                                    .font(.body)
-                                    .fontWeight(.medium)
-                                Text(conflict.conflictType.replacingOccurrences(of: "_", with: " ").capitalized)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                        }
-                        .padding(.vertical, Spacing.xs)
-                        if index < conflicts.count - 1 {
-                            Divider()
-                        }
+    var body: some View {
+        VStack(alignment: .leading, spacing: Spacing.md) {
+            if !blockedCollisions.isEmpty {
+                SectionCard(
+                    title: "Blocked Destination Collisions",
+                    symbol: "hand.raised",
+                    tone: .red,
+                    trailing: "\(blockedCollisions.count)"
+                ) {
+                    VStack(alignment: .leading, spacing: Spacing.sm) {
+                        Text("More than one card would land in the same folder, so those cards are held back and won't move. Resolve them under Needs Review (label the camera, set a date, or keep the offloads separate). Nothing is ever overwritten.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        conflictList(blockedCollisions, symbol: "exclamationmark.octagon.fill", tint: .red)
                     }
                 }
             }
+            if !renamedReports.isEmpty {
+                SectionCard(
+                    title: "Report Folders Renamed",
+                    symbol: "doc.on.doc",
+                    tone: .secondary,
+                    trailing: "\(renamedReports.count)"
+                ) {
+                    VStack(alignment: .leading, spacing: Spacing.sm) {
+                        Text("These DIT report folders share a name, so a numbered suffix was added to keep each one. Camera media is never auto-renamed.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        conflictList(renamedReports, symbol: "doc.on.doc", tint: .secondary)
+                    }
+                }
+            }
+        }
+    }
+
+    private func conflictList(_ items: [ReorgConflictInfo], symbol: String, tint: Color) -> some View {
+        VStack(spacing: 0) {
+            ForEach(Array(items.enumerated()), id: \.element.id) { index, conflict in
+                HStack(spacing: Spacing.sm) {
+                    Image(systemName: symbol)
+                        .foregroundStyle(tint)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(URL(fileURLWithPath: conflict.destination).lastPathComponent)
+                            .font(.body)
+                            .fontWeight(.medium)
+                        Text(conflictTypeLabel(conflict.conflictType))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Text("\(conflict.moveIndices.count) folders")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+                .padding(.vertical, Spacing.xs)
+                .help(conflict.destination)
+                if index < items.count - 1 {
+                    Divider()
+                }
+            }
+        }
+    }
+
+    private func conflictTypeLabel(_ type: String) -> String {
+        switch type {
+        case "duplicate_card": return "Two cards share this destination"
+        case "cross_type": return "Different media types share this destination"
+        case "duplicate_report": return "Report folder name reused"
+        default: return type.replacingOccurrences(of: "_", with: " ").capitalized
         }
     }
 }
@@ -393,21 +475,7 @@ private struct ModelSection: View {
             if expandedIds.contains(model.id) {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(model.reels) { reel in
-                        HStack(spacing: Spacing.xs) {
-                            Image(systemName: "sdcard")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .frame(width: 16)
-                            Text(reel.name)
-                                .font(.callout)
-                            Spacer()
-                            Text("\(reel.fileCount) file\(reel.fileCount == 1 ? "" : "s")")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .monospacedDigit()
-                        }
-                        .padding(.vertical, 3)
-                        .padding(.leading, Spacing.lg)
+                        ReelRow(reel: reel)
                     }
                 }
             }
@@ -416,6 +484,170 @@ private struct ModelSection: View {
 
     private func toggle() {
         if expandedIds.contains(model.id) { expandedIds.remove(model.id) } else { expandedIds.insert(model.id) }
+    }
+}
+
+// MARK: - Reel row with inline override
+
+private struct ReelRow: View {
+    @Environment(AppState.self) private var appState
+    let reel: ReelNode
+    @State private var showEditor = false
+
+    /// The source a label/date override is keyed by. Video moves must be a
+    /// scanned card (companion _Reports / in-camera proxy folders follow their
+    /// card); audio/photo folders take overrides by their own source path.
+    private var editableSource: String? {
+        guard reel.sources.count == 1, let source = reel.sources.first else { return nil }
+        if reel.mediaType == "video" {
+            return appState.cards.contains { $0.assignmentKey == source } ? source : nil
+        }
+        return source
+    }
+
+    private var isOverridden: Bool {
+        guard let source = editableSource else { return false }
+        return appState.hasOverride(source: source)
+    }
+
+    var body: some View {
+        HStack(spacing: Spacing.xs) {
+            Image(systemName: "sdcard")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(width: 16)
+            Text(reel.name)
+                .font(.callout)
+            if isOverridden {
+                Chip(text: "Edited", symbol: "pencil", tone: .accent)
+            }
+            Spacer()
+            Text("\(reel.fileCount) file\(reel.fileCount == 1 ? "" : "s")")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+            if let source = editableSource {
+                Button {
+                    showEditor = true
+                } label: {
+                    Image(systemName: "pencil.circle")
+                        .foregroundStyle(isOverridden ? Color.accentColor : .secondary)
+                }
+                .buttonStyle(.borderless)
+                .help("Override camera label or shoot date")
+                .popover(isPresented: $showEditor, arrowEdge: .trailing) {
+                    MoveOverridePopover(
+                        source: source,
+                        detectedLabel: reel.cameraModel,
+                        detectedDate: reel.date,
+                        mediaType: reel.mediaType
+                    ) { showEditor = false }
+                }
+            }
+        }
+        .padding(.vertical, 3)
+        .padding(.leading, Spacing.lg)
+    }
+}
+
+/// Override the camera/recorder label and/or the shoot date for one move.
+/// Saving rebuilds the preview plan right away.
+struct MoveOverridePopover: View {
+    @Environment(AppState.self) private var appState
+    let source: String
+    let detectedLabel: String
+    let detectedDate: String
+    let mediaType: String
+    let close: () -> Void
+
+    @State private var label = ""
+    @State private var date = ""
+
+    private var labelTitle: String { mediaType == "audio" ? "Recorder" : "Camera" }
+
+    private var normalizedDate: String {
+        date.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "-", with: "")
+    }
+
+    private var dateProblem: String? {
+        let d = normalizedDate
+        if d.isEmpty { return nil }
+        if d.count != 8 || !d.allSatisfy(\.isNumber) { return "Use YYYYMMDD, e.g. 20260314." }
+        return nil
+    }
+
+    private var hasExisting: Bool { appState.hasOverride(source: source) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Spacing.md) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Override \(URL(fileURLWithPath: source).lastPathComponent)")
+                    .font(.headline)
+                Text(relativePath(source))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.head)
+            }
+
+            Grid(alignment: .leading, horizontalSpacing: Spacing.sm, verticalSpacing: Spacing.sm) {
+                GridRow {
+                    Text(labelTitle).foregroundStyle(.secondary)
+                    TextField(detectedLabel.isEmpty ? "Model" : detectedLabel, text: $label)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 200)
+                }
+                GridRow {
+                    Text("Shoot date").foregroundStyle(.secondary)
+                    TextField(detectedDate.isEmpty ? "YYYYMMDD" : detectedDate, text: $date)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 200)
+                        .monospacedDigit()
+                }
+            }
+            .font(.callout)
+
+            if let problem = dateProblem {
+                Text(problem)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            } else {
+                Text("Leave a field empty to keep the detected value.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack {
+                if hasExisting {
+                    Button("Reset Override", role: .destructive) {
+                        appState.assignCamera(source: source, label: "")
+                        appState.setDateOverride(source: source, date: "")
+                        rebuildAndClose()
+                    }
+                }
+                Spacer()
+                Button("Cancel", action: close)
+                    .keyboardShortcut(.cancelAction)
+                Button("Apply") {
+                    appState.assignCamera(source: source, label: label)
+                    appState.setDateOverride(source: source, date: normalizedDate)
+                    rebuildAndClose()
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(dateProblem != nil)
+            }
+        }
+        .padding(Spacing.lg)
+        .frame(width: 340)
+        .onAppear {
+            label = appState.cameraAssignments[source] ?? ""
+            date = appState.reorgDateOverrides[source] ?? ""
+        }
+    }
+
+    private func rebuildAndClose() {
+        close()
+        Task { await appState.buildReorgPlan(jobName: appState.reorgJobName) }
     }
 }
 
@@ -480,23 +712,37 @@ struct ReelNode: Identifiable {
     let id: String
     let name: String
     let fileCount: Int
+    /// Source folder(s) moved to this destination (usually one).
+    var sources: [String] = []
+    var mediaType: String = "video"
+    var cameraModel: String = ""
+    var date: String = ""
 }
 
 private func reelNodes(from moves: [ReorgMoveInfo], idPrefix: String) -> [ReelNode] {
-    var reelTotals: [(name: String, fileCount: Int)] = []
+    var reels: [ReelNode] = []
     var seen: [String: Int] = [:]
 
     for move in moves.sorted(by: { $0.destination < $1.destination }) {
         let destName = URL(fileURLWithPath: move.destination).lastPathComponent
         if let idx = seen[destName] {
-            reelTotals[idx].fileCount += move.fileCount
+            reels[idx] = ReelNode(
+                id: reels[idx].id, name: destName,
+                fileCount: reels[idx].fileCount + move.fileCount,
+                sources: reels[idx].sources + [move.source],
+                mediaType: move.mediaType, cameraModel: move.cameraModel, date: move.date
+            )
         } else {
-            seen[destName] = reelTotals.count
-            reelTotals.append((name: destName, fileCount: move.fileCount))
+            seen[destName] = reels.count
+            reels.append(ReelNode(
+                id: "\(idPrefix)_\(destName)", name: destName, fileCount: move.fileCount,
+                sources: [move.source], mediaType: move.mediaType,
+                cameraModel: move.cameraModel, date: move.date
+            ))
         }
     }
 
-    return reelTotals.map { ReelNode(id: "\(idPrefix)_\($0.name)", name: $0.name, fileCount: $0.fileCount) }
+    return reels
 }
 
 func buildTree(from plan: ReorgPlanResult) -> [DateGroup] {
@@ -708,16 +954,12 @@ struct ReorganizeCompleteView: View {
             .controlSize(.large)
 
             Button {
-                if let plan = appState.reorgPlan {
-                    appState.selectedFolder = URL(fileURLWithPath: plan.rootPath)
-                }
-                if let folder = appState.selectedFolder {
-                    Task { await appState.scan(folder: folder) }
-                }
+                Task { await appState.continueAfterReorganize() }
             } label: {
-                Label("Re-scan Organized Footage", systemImage: "arrow.right.circle.fill")
+                Label("Continue to Proxy Transcode", systemImage: "arrow.right.circle.fill")
                     .frame(minWidth: 140)
             }
+            .help("Re-scan the organized folder and continue with its cards")
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
             .keyboardShortcut(.defaultAction)

@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import AppKit
 
 enum WorkflowStep: Equatable {
     case folderSelection
@@ -192,8 +193,8 @@ struct PreflightResult: Codable {
     let totalClips: Int
     let totalCards: Int
     /// Clips without a usable proxy (what Render will do) / with one already.
-    let clipsToRender: Int?
-    let clipsProxied: Int?
+    var clipsToRender: Int?
+    var clipsProxied: Int?
     // These three depend on the output profile and are refreshed in place
     // (check_output_profile) when the user picks another one.
     var estimatedSizeGb: Double
@@ -201,9 +202,9 @@ struct PreflightResult: Codable {
     var profileCheck: ProfileCheck?
     let availableSizeGb: Double
     let cameraSummary: [String: Int]
-    let cards: [CardInfo]
+    var cards: [CardInfo]
     let outputPath: String
-    let skippedCards: [SkippedCardInfo]?
+    var skippedCards: [SkippedCardInfo]?
 
     enum CodingKeys: String, CodingKey {
         case passed, warnings, errors, cards
@@ -300,6 +301,38 @@ struct CancelResponse: Codable {
     let cancelled: Bool
 }
 
+struct LogPathResponse: Codable {
+    let path: String?
+}
+
+/// Reorganize destination layouts (`folder_template`).
+enum ReorgFolderTemplate: String, CaseIterable, Identifiable {
+    case standard
+    case dateOnly = "date_only"
+    case cameraFirst = "camera_first"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .standard: return "Standard"
+        case .dateOnly: return "Date Only"
+        case .cameraFirst: return "Camera First"
+        }
+    }
+
+    var pathHint: String {
+        switch self {
+        case .standard: return "Job / Date / Media / Camera / Card"
+        case .dateOnly: return "Date / Media / Camera / Card"
+        case .cameraFirst: return "Job / Camera / Date / Card"
+        }
+    }
+
+    /// Date Only has no job folder wrapper.
+    var usesJobName: Bool { self != .dateOnly }
+}
+
 // MARK: - Reorganize Models
 
 struct ReorgMoveInfo: Codable, Identifiable {
@@ -387,12 +420,15 @@ struct ReorgPlanResult: Codable {
     let conflicts: [ReorgConflictInfo]?
     let needsReview: [ReorgNeedsReviewInfo]?
     let blocked: [ReorgBlockedInfo]?
+    /// standard | date_only | camera_first (absent from older bridges).
+    let folderTemplate: String?
 
     enum CodingKeys: String, CodingKey {
         case moves, warnings, conflicts, blocked
         case jobName = "job_name"
         case rootPath = "root_path"
         case needsReview = "needs_review"
+        case folderTemplate = "folder_template"
     }
 }
 
@@ -481,6 +517,25 @@ final class AppState {
     var cameraAssignments: [String: String] = [:]
     // Sources for which the user confirmed a blocked collision (maps to confirm:true).
     var confirmedSources: Set<String> = []
+    /// Per-card / per-folder shoot-date overrides, keyed by source path → "YYYYMMDD".
+    var reorgDateOverrides: [String: String] = [:]
+    /// Reorganize destination layout: "standard", "date_only" or "camera_first".
+    var reorgFolderTemplate: String = ReorgFolderTemplate.standard.rawValue
+
+    // Card selection: which scanned cards preflight/render include (by source path).
+    var selectedCardSources: Set<String> = [] {
+        didSet {
+            if selectedCardSources != oldValue { scheduleDestinationPreflightRefresh() }
+        }
+    }
+    /// Render every clip of the selected cards, even ones with a usable proxy.
+    var forceRerender: Bool = false {
+        didSet {
+            if forceRerender != oldValue { scheduleDestinationPreflightRefresh() }
+        }
+    }
+    /// "new" (a fresh Resolve project per run) or "reuse" (one "Proxy Transcoder" project).
+    var resolveProjectMode: String = "new"
 
     // Output routing
     var outputMode: String = "sibling" {  // "sibling" or "custom_root"
@@ -497,6 +552,8 @@ final class AppState {
     }
     var customOutputError: String?
     var isRefreshingPreflight: Bool = false
+    /// Inline message when a fast destination refresh fails (non-fatal).
+    var refreshError: String?
     private var preflightRefreshTask: Task<Void, Never>?
 
     // Output profiles (render format / codec / bitrate). Built-ins + the
@@ -532,6 +589,64 @@ final class AppState {
         startResolveMonitor()
         Task { [weak self] in await self?.loadOutputProfiles() }
     }
+
+    // MARK: - Card Selection
+
+    func isCardSelected(_ card: CardInfo) -> Bool {
+        selectedCardSources.contains(card.assignmentKey)
+    }
+
+    func toggleCardSelection(_ card: CardInfo) {
+        if selectedCardSources.contains(card.assignmentKey) {
+            selectedCardSources.remove(card.assignmentKey)
+        } else {
+            selectedCardSources.insert(card.assignmentKey)
+        }
+    }
+
+    func selectAllCards() { selectedCardSources = Set(cards.map(\.assignmentKey)) }
+    func deselectAllCards() { selectedCardSources = [] }
+
+    var selectedCards: [CardInfo] { cards.filter { selectedCardSources.contains($0.assignmentKey) } }
+    var selectedCardCount: Int { selectedCards.count }
+    var selectedClipCount: Int { selectedCards.reduce(0) { $0 + $1.clipCount } }
+    var allCardsSelected: Bool { !cards.isEmpty && selectedCardCount == cards.count }
+
+    /// Param value for `selected_sources` (sorted for stable requests).
+    private var selectedSourcesParam: [String] { selectedCardSources.sorted() }
+
+    private func addSelectionParams(to params: inout [String: Any]) {
+        params["selected_sources"] = selectedSourcesParam
+        params["force_rerender"] = forceRerender
+    }
+
+    // MARK: - Bridge Log
+
+    /// Reveal the bridge's debug log in Finder (or its folder when the log
+    /// hasn't been written yet).
+    func openBridgeLog() async {
+        let fallback = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/ProxyTranscoder/bridge.log").path
+        var path = fallback
+        if let response: LogPathResponse = try? await bridge.send(method: "get_log_path"),
+           let reported = response.path, !reported.isEmpty {
+            path = reported
+        }
+        let fm = FileManager.default
+        if fm.fileExists(atPath: path) {
+            NSWorkspace.shared.selectFile(path, inFileViewerRootedAtPath: "")
+            return
+        }
+        let folder = (path as NSString).deletingLastPathComponent
+        if fm.fileExists(atPath: folder) {
+            NSWorkspace.shared.open(URL(fileURLWithPath: folder))
+        } else {
+            errorBanner = "The bridge log hasn't been created yet (\(path))."
+        }
+    }
+
+    /// A transient, non-fatal message (e.g. the bridge log doesn't exist yet).
+    var errorBanner: String?
 
     // MARK: - Resolve Monitor
 
@@ -580,6 +695,10 @@ final class AppState {
                 step = .error
             } else {
                 cards = result.cards
+                // A new scan is a new job: every card selected, fresh options.
+                // (The bridge resets its own selection / reorg state too.)
+                resetJobOptions()
+                selectedCardSources = Set(result.cards.map(\.assignmentKey))
                 // Check for a previous reorganization log (enables cross-session undo)
                 await detectReorgLog()
                 step = .scanResults
@@ -606,6 +725,8 @@ final class AppState {
                 params["output_path"] = outputPath
             }
             addProfileParam(to: &params)
+            addSelectionParams(to: &params)
+            params["assignments"] = buildAssignmentsParam() ?? []
 
             let result: PreflightResult = try await bridge.send(method: "preflight", params: params)
             preflightResult = result
@@ -633,8 +754,12 @@ final class AppState {
         }
     }
 
+    /// Fast refresh via `refresh_destination`: proxy folders, existing-proxy
+    /// states, disk space, estimate and the codec check, computed from the
+    /// scanned cards. No temp Resolve project, no media import.
     private func refreshPreflightForDestination() async {
         isRefreshingPreflight = true
+        refreshError = nil
         defer { isRefreshingPreflight = false }
         do {
             var params: [String: Any] = [:]
@@ -642,15 +767,23 @@ final class AppState {
             if outputMode == "custom_root", let customPath = customOutputPath {
                 params["output_path"] = customPath
                 params["output_base"] = customPath
+            } else if let outputPath = preflightResult?.outputPath {
+                params["output_path"] = outputPath
             }
             addProfileParam(to: &params)
-            let result: PreflightResult = try await bridge.send(method: "preflight", params: params)
+            addSelectionParams(to: &params)
+            params["assignments"] = buildAssignmentsParam() ?? []
+            let result: PreflightResult = try await bridge.send(method: "refresh_destination", params: params)
+            if Task.isCancelled { return }
             preflightResult = result
             cards = result.cards
+            validateCustomOutput()
         } catch {
-            // Silent refresh failure — preserve existing preflight result
-            // and surface a lightweight error the UI can show inline.
-            errorMessage = error.localizedDescription
+            // Keep the existing preflight result; surface a lightweight
+            // message the preflight screen shows inline.
+            if !Task.isCancelled {
+                refreshError = "Couldn't refresh the destination check: \(error.localizedDescription)"
+            }
         }
     }
 
@@ -671,12 +804,12 @@ final class AppState {
             }
             params["output_mode"] = outputMode
             addProfileParam(to: &params)
+            addSelectionParams(to: &params)
+            params["project_mode"] = resolveProjectMode
             // Rendering proxies in place is safe regardless of camera model, so
             // render is NOT gated on needs_review. But DO apply any assignments
             // the user made so proxies route to the corrected model folder.
-            if let assignments = buildAssignmentsParam() {
-                params["assignments"] = assignments
-            }
+            params["assignments"] = buildAssignmentsParam() ?? []
 
             let result: RenderResult = try await bridge.sendStreaming(
                 method: "render",
@@ -742,9 +875,8 @@ final class AppState {
             if let jobName, !jobName.isEmpty {
                 params["job_name"] = jobName
             }
-            if let assignments = buildAssignmentsParam() {
-                params["assignments"] = assignments
-            }
+            params["assignments"] = buildAssignmentsParam() ?? []
+            params["folder_template"] = reorgFolderTemplate
 
             let plan: ReorgPlanResult = try await bridge.send(
                 method: "reorganize_plan",
@@ -783,9 +915,8 @@ final class AppState {
             if !reorgJobName.isEmpty {
                 params["job_name"] = reorgJobName
             }
-            if let assignments = buildAssignmentsParam() {
-                params["assignments"] = assignments
-            }
+            params["assignments"] = buildAssignmentsParam() ?? []
+            params["folder_template"] = reorgFolderTemplate
 
             let result: ReorgExecuteResult = try await bridge.sendStreaming(
                 method: "reorganize_execute",
@@ -941,6 +1072,14 @@ final class AppState {
             if let estimate = response.estimatedSizeGb {
                 preflightResult?.estimatedSizeGb = estimate
             }
+            // Counts are re-detected for this profile's file names.
+            if let toRender = response.clipsToRender { preflightResult?.clipsToRender = toRender }
+            if let proxied = response.clipsProxied { preflightResult?.clipsProxied = proxied }
+            if let skipped = response.skippedCards { preflightResult?.skippedCards = skipped }
+            if let updated = response.cards {
+                preflightResult?.cards = updated
+                cards = updated
+            }
             validateCustomOutput()
         } catch {
             preflightResult?.profileCheck = ProfileCheck(
@@ -993,7 +1132,11 @@ final class AppState {
     /// Whether the render button should be enabled
     var canStartRender: Bool {
         guard preflightResult?.isReady == true, !isCheckingProfile else { return false }
-        if preflightResult?.clipsToRender == 0 { return false }  // nothing left to render
+        // Nothing left to render (with force_rerender on, refresh_destination
+        // reports every selected clip here, so this opens up again).
+        if preflightResult?.clipsToRender == 0 { return false }
+        if selectedCardSources.isEmpty { return false }
+        if isRefreshingPreflight { return false }
         if outputMode == "custom_root" {
             return customOutputPath != nil && customOutputError == nil
         }
@@ -1013,8 +1156,8 @@ final class AppState {
     var pendingReviewCount: Int { unassignedReviewItems.count }
 
     /// True when every needs_review card in the plan has an assignment. Blocked
-    /// (collision) items do NOT block execution — they are auto-suffixed unless
-    /// the user explicitly resolves them, but reorg can still proceed.
+    /// (collision) items do NOT block execution — the engine leaves them out of
+    /// the executable moves (they stay where they are) until resolved.
     var canExecuteReorganize: Bool {
         guard reorgPlan != nil else { return false }
         return pendingReviewCount == 0
@@ -1026,26 +1169,65 @@ final class AppState {
     }
 
     /// Build the `assignments` JSON-RPC param from current user choices.
-    /// Each entry: {source, camera_label, confirm?}. Returns nil when empty.
+    /// Each entry: {source, camera_label?, date?, confirm?}. Returns nil when empty.
     func buildAssignmentsParam() -> [[String: Any]]? {
         var entries: [[String: Any]] = []
-        // Union of all sources the user has touched (assigned or confirmed).
-        let sources = Set(cameraAssignments.keys).union(confirmedSources)
-        for source in sources {
+        // Union of all sources the user has touched (assigned, dated or confirmed).
+        let sources = Set(cameraAssignments.keys)
+            .union(confirmedSources)
+            .union(reorgDateOverrides.keys)
+        for source in sources.sorted() {
             var entry: [String: Any] = ["source": source]
             if let label = cameraAssignments[source]?.trimmingCharacters(in: .whitespaces),
                !label.isEmpty {
                 entry["camera_label"] = label
             }
+            if let date = reorgDateOverrides[source]?.trimmingCharacters(in: .whitespaces),
+               !date.isEmpty {
+                entry["date"] = date
+            }
             if confirmedSources.contains(source) {
                 entry["confirm"] = true
             }
             // Only include entries that carry an actual instruction.
-            if entry["camera_label"] != nil || entry["confirm"] != nil {
+            if entry["camera_label"] != nil || entry["date"] != nil || entry["confirm"] != nil {
                 entries.append(entry)
             }
         }
         return entries.isEmpty ? nil : entries
+    }
+
+    /// Set (or clear, with "") the shoot-date override for a source.
+    /// Accepts YYYYMMDD or YYYY-MM-DD; the engine validates the date.
+    func setDateOverride(source: String, date: String) {
+        let trimmed = date.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty {
+            reorgDateOverrides.removeValue(forKey: source)
+        } else {
+            reorgDateOverrides[source] = trimmed.replacingOccurrences(of: "-", with: "")
+        }
+    }
+
+    /// True when the user labeled or dated this source.
+    func hasOverride(source: String) -> Bool {
+        !(cameraAssignments[source]?.isEmpty ?? true) || !(reorgDateOverrides[source]?.isEmpty ?? true)
+    }
+
+    /// Re-scan the organized root after a reorganize so the user lands on the
+    /// moved cards, ready to transcode.
+    func continueAfterReorganize() async {
+        let root = reorgPlan?.rootPath ?? selectedFolder?.path
+        guard let root else { return }
+        let url = URL(fileURLWithPath: root)
+        // Old assignments are keyed by pre-move paths; start the new job clean.
+        cameraAssignments = [:]
+        confirmedSources = []
+        reorgDateOverrides = [:]
+        reorgPlan = nil
+        preflightResult = nil
+        // reorgResult is kept so the Organize step stays "done" (and Undo
+        // stays reachable from the breadcrumb).
+        await scan(folder: url)
     }
 
     /// Record a camera assignment for a card source and rebuild the plan so the
@@ -1145,6 +1327,14 @@ final class AppState {
         self.step = step
     }
 
+    /// Per-job options that a new scan or a reset clears.
+    private func resetJobOptions() {
+        forceRerender = false
+        resolveProjectMode = "new"
+        reorgFolderTemplate = ReorgFolderTemplate.standard.rawValue
+        reorgDateOverrides = [:]
+    }
+
     func reset() {
         step = .folderSelection
         selectedFolder = nil
@@ -1160,6 +1350,8 @@ final class AppState {
         detectedReorgLog = nil
         cameraAssignments = [:]
         confirmedSources = []
+        resetJobOptions()
+        selectedCardSources = []
         renderProgress = 0
         renderMessage = ""
         renderTimelines = []

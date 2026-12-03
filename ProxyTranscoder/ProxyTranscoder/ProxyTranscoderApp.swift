@@ -20,6 +20,12 @@ struct ProxyTranscoderApp: App {
                 .keyboardShortcut(",", modifiers: .command)
                 .disabled(appState.step == .rendering)
             }
+            CommandGroup(after: .help) {
+                Divider()
+                Button("Open Bridge Log…") {
+                    Task { await appState.openBridgeLog() }
+                }
+            }
         }
     }
 }

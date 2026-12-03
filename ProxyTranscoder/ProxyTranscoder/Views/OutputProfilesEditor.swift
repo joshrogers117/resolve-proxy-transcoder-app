@@ -142,6 +142,7 @@ struct OutputProfilesEditor: View {
                 formats: formats,
                 live: appState.renderOptions != nil
             )
+            .id(id)  // fresh form state per profile (no cross-profile onChange)
         } else if let profile = highlightedProfile {
             BuiltinProfileDetail(profile: profile) {
                 addProfile(from: profile, name: nil)
@@ -242,12 +243,15 @@ private struct BuiltinProfileDetail: View {
                     .font(.title2)
                     .fontWeight(.semibold)
             }
-            if let summary = profile.summary {
-                Text(summary)
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
+            Grid(alignment: .leading, horizontalSpacing: Spacing.lg, verticalSpacing: Spacing.sm) {
+                specRow("Container", "\(profile.containerLabel) (\(profile.outputExtension))")
+                specRow("Codec", [profile.displayCodec, profile.bitrateLabel].compactMap { $0 }.joined(separator: " · "))
+                specRow("Raster", profile.rasterLabel)
+                specRow("Audio", profile.audioLabel)
+                specRow("File name", "A001C001.MXF → \(profile.namingExample())")
             }
-            Text("Built-in profiles can't be changed. Duplicate this one to adjust its codec, bitrate or size.")
+            .font(.callout)
+            Text("Built-in profiles can't be changed. Duplicate this one to adjust its codec, bitrate, size, audio or naming.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -257,6 +261,13 @@ private struct BuiltinProfileDetail: View {
         }
         .padding(Spacing.xl)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private func specRow(_ label: String, _ value: String) -> some View {
+    GridRow {
+        Text(label).foregroundStyle(.secondary)
+        Text(value).textSelection(.enabled)
     }
 }
 
@@ -324,6 +335,32 @@ private struct ProfileForm: View {
         }
     }
 
+    @State private var showAdvanced = false
+
+    private var autoAudioName: String { profile.isLongGOP && !profile.isMXF ? "AAC" : "PCM" }
+
+    private var rasterPreview: String {
+        let out = profile.previewDimensions(sampleW: 4096, sampleH: 2160)
+        let note = profile.resolution == "source"
+            ? "Unchanged"
+            : "Aspect ratio preserved, never upscaled"
+        return "4K DCI (4096×2160) → \(out.width)×\(out.height) · \(note)"
+    }
+
+    private var affixProblem: String? {
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-")
+        for (label, value) in [("Prefix", profile.filenamePrefix), ("Suffix", profile.filenameSuffix)] {
+            if value.count > 32 { return "\(label) can be at most 32 characters." }
+            if value.unicodeScalars.contains(where: { !allowed.contains($0) }) {
+                return "\(label) can only use letters, numbers, . _ and -."
+            }
+            if value.contains("..") { return "\(label) can't contain “..”." }
+        }
+        if profile.filenamePrefix.hasPrefix(".") { return "A prefix can't start with “.” (the proxies would be hidden)." }
+        if profile.filenameSuffix.hasSuffix(".") { return "A suffix can't end with “.”." }
+        return nil
+    }
+
     private var mbps: Binding<Double> {
         Binding(
             get: { Double(profile.bitrateKbps) / 1000 },
@@ -369,7 +406,45 @@ private struct ProfileForm: View {
                 }
             }
 
-            Section("Bitrate") {
+            Section {
+                Picker("Frame size", selection: $profile.resolution) {
+                    Text("Same as source").tag("source")
+                    Text("Half (1/2)").tag("half")
+                    Text("Quarter (1/4)").tag("quarter")
+                    Divider()
+                    Text("Fit 1080p (1920×1080)").tag("fit_1080p")
+                    Text("Fit 720p (1280×720)").tag("fit_720p")
+                    Divider()
+                    Text("Custom max size").tag("custom")
+                }
+                if profile.resolution == "custom" {
+                    LabeledContent("Max size") {
+                        HStack(spacing: Spacing.xs) {
+                            TextField("Width", value: $profile.maxWidth, format: .number.grouping(.never))
+                                .multilineTextAlignment(.trailing)
+                                .frame(width: 70)
+                            Text("×").foregroundStyle(.secondary)
+                            TextField("Height", value: $profile.maxHeight, format: .number.grouping(.never))
+                                .multilineTextAlignment(.trailing)
+                                .frame(width: 70)
+                        }
+                    }
+                    if let problem = profile.customSizeProblem {
+                        Text(problem)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                }
+            } header: {
+                Text("Raster Size")
+            } footer: {
+                Text(rasterPreview)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+
+            Section("Bitrate & Encoding") {
                 if profile.takesBitrate {
                     Picker("Bitrate", selection: $profile.bitrateMode) {
                         Text("Auto").tag("auto")
@@ -408,29 +483,100 @@ private struct ProfileForm: View {
                         }
                     }
                 } else {
-                    Text("\(codecLabel) is a fixed-rate codec: its flavour and the frame size set the data rate.")
+                    Text("\(codecLabel) is a fixed-rate codec: its flavour and the frame size set the data rate, so there's no bitrate to choose.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
             Section {
-                Picker("Frame size", selection: $profile.resolution) {
-                    Text("Same as source").tag("source")
-                    Text("Half").tag("half")
-                    Text("Quarter").tag("quarter")
+                Picker("Channels", selection: $profile.audioChannelMode) {
+                    Text("Same as source").tag("same_as_source")
+                    Text("Discrete mono tracks").tag("mono_tracks")
+                    Text("Stereo mixdown").tag("stereo")
+                    Divider()
+                    Text("No audio").tag("none")
                 }
-                Picker("Audio", selection: $profile.audioCodec) {
-                    Text("Automatic").tag("auto")
-                    if !profile.isMXF {
-                        Text("AAC").tag("aac")
+                if profile.exportsAudio {
+                    Picker("Codec", selection: $profile.audioCodec) {
+                        Text("Automatic (\(autoAudioName))").tag("auto")
+                        if !profile.isMXF {
+                            Text("AAC").tag("aac")
+                        }
+                        Text("PCM").tag("lpcm")
                     }
-                    Text("PCM").tag("lpcm")
+                    if profile.audioIsPCM {
+                        Picker("Bit depth", selection: $profile.audioBitDepth) {
+                            Text("Automatic").tag(0)
+                            Text("16-bit").tag(16)
+                            Text("24-bit").tag(24)
+                        }
+                    }
+                    Picker("Sample rate", selection: $profile.audioSampleRate) {
+                        Text("Automatic").tag(0)
+                        Text("48 kHz").tag(48000)
+                        Text("44.1 kHz").tag(44100)
+                    }
                 }
             } header: {
-                Text("Picture and Sound")
+                Text("Audio")
             } footer: {
-                Text("Frame rate, aspect ratio and file names always match the source so Premiere can attach the proxies. Automatic audio is AAC with H.264/H.265 in QuickTime or MP4, PCM otherwise.")
+                Text("Premiere Pro needs proxies to match the camera original's audio channel layout. Use Discrete Mono Tracks if your camera wraps mono channels in stereo or adaptive tracks.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Section {
+                LabeledContent("Prefix") {
+                    TextField("Prefix", text: $profile.filenamePrefix, prompt: Text("none"))
+                        .labelsHidden()
+                        .multilineTextAlignment(.trailing)
+                }
+                LabeledContent("Suffix") {
+                    HStack(spacing: Spacing.xs) {
+                        if profile.filenameSuffix.isEmpty {
+                            Button("+ _Proxy") { profile.filenameSuffix = "_Proxy" }
+                                .controlSize(.small)
+                                .buttonStyle(.bordered)
+                        }
+                        TextField("Suffix", text: $profile.filenameSuffix, prompt: Text("none"))
+                            .labelsHidden()
+                            .multilineTextAlignment(.trailing)
+                    }
+                }
+                if let problem = affixProblem {
+                    Text(problem)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            } header: {
+                Text("File Naming")
+            } footer: {
+                Text("A001C001.MXF → \(profile.namingExample(sampleStem: "A001C001"))")
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+
+            Section {
+                DisclosureGroup("Advanced / Dailies", isExpanded: $showAdvanced) {
+                    Picker("Data burn-in", selection: $profile.dataBurnIn) {
+                        Text("Default (off)").tag("")
+                        Text("None").tag("None")
+                        Text("Same as project").tag("Same as project")
+                    }
+                    TagField(title: "Color space tag", value: $profile.colorSpaceTag,
+                             presets: ["Same as Project", "Rec.709", "Rec.709-A"])
+                    TagField(title: "Gamma tag", value: $profile.gammaTag,
+                             presets: ["Same as Project", "Rec.709-A", "Gamma 2.4"])
+                    Text("Leave these on Default for editorial proxies. They're for dailies that need burn-ins or tagged color.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } footer: {
+                Text("Frame rate and aspect ratio always match the source so Premiere can attach the proxies.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -439,6 +585,56 @@ private struct ProfileForm: View {
         .formStyle(.grouped)
         .onChange(of: profile.bitrateMode) { _, mode in
             if mode == "fixed" && profile.bitrateKbps <= 0 { profile.bitrateKbps = 10_000 }
+        }
+        .onChange(of: profile.resolution) { _, mode in
+            if mode == "custom" && profile.maxWidth == 0 && profile.maxHeight == 0 {
+                profile.maxWidth = 1920
+                profile.maxHeight = 1080
+            } else if mode != "custom" {
+                profile.maxWidth = 0
+                profile.maxHeight = 0
+            }
+        }
+        .onChange(of: profile.audioCodec) { _, _ in
+            // Bit depth only applies to PCM.
+            if !profile.audioIsPCM { profile.audioBitDepth = 0 }
+        }
+        .onChange(of: profile.audioChannelMode) { _, mode in
+            if mode == "none" {
+                profile.audioBitDepth = 0
+                profile.audioSampleRate = 0
+            }
+        }
+    }
+}
+
+// MARK: - Optional Resolve tag (color space / gamma)
+
+/// A text field with a menu of common Resolve tag names. Empty = leave alone.
+private struct TagField: View {
+    let title: String
+    @Binding var value: String
+    let presets: [String]
+
+    var body: some View {
+        LabeledContent(title) {
+            HStack(spacing: Spacing.xs) {
+                TextField(title, text: $value, prompt: Text("Default"))
+                    .labelsHidden()
+                    .multilineTextAlignment(.trailing)
+                Menu {
+                    Button("Default (leave alone)") { value = "" }
+                    Divider()
+                    ForEach(presets, id: \.self) { preset in
+                        Button(preset) { value = preset }
+                    }
+                } label: {
+                    Image(systemName: "chevron.up.chevron.down")
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+            }
         }
     }
 }

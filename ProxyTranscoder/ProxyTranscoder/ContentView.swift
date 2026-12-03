@@ -34,5 +34,16 @@ struct ContentView: View {
             OutputProfilesEditor()
                 .environment(appState)
         }
+        .alert(
+            "Bridge Log",
+            isPresented: Binding(
+                get: { appState.errorBanner != nil },
+                set: { if !$0 { appState.errorBanner = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) { appState.errorBanner = nil }
+        } message: {
+            Text(appState.errorBanner ?? "")
+        }
     }
 }

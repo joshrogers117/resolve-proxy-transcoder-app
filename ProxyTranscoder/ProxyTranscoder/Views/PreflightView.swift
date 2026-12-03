@@ -23,8 +23,18 @@ struct PreflightView: View {
                     columns: [GridItem(.adaptive(minimum: 160), spacing: Spacing.md)],
                     spacing: Spacing.md
                 ) {
-                    StatCard(title: "Cards", value: "\(pf.totalCards)", icon: "sdcard")
-                    StatCard(title: "Clips", value: "\(pf.totalClips)", icon: "film")
+                    StatCard(
+                        title: "Cards",
+                        value: appState.selectedCardCount == pf.totalCards
+                            ? "\(pf.totalCards)"
+                            : "\(appState.selectedCardCount) of \(pf.totalCards)",
+                        icon: "sdcard"
+                    )
+                    StatCard(
+                        title: "To Render",
+                        value: "\(pf.clipsToRender ?? pf.totalClips) clips",
+                        icon: "film"
+                    )
                     StatCard(
                         title: "Estimated",
                         value: formatGB(pf.estimatedSizeGb),
@@ -77,7 +87,9 @@ struct PreflightView: View {
 
                 RenderSettingsCard(check: pf.profileCheck)
 
-                OutputCard(outputPath: pf.outputPath)
+                OutputCard(pf: pf)
+
+                RenderOptionsCard(pf: pf)
             }
             .padding(Spacing.xl)
         }
@@ -87,7 +99,23 @@ struct PreflightView: View {
     }
 
     private var actionBar: some View {
-        HStack {
+        HStack(spacing: Spacing.sm) {
+            if appState.isRefreshingPreflight {
+                ProgressView().controlSize(.small)
+                Text("Updating…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if let error = appState.refreshError {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .lineLimit(2)
+            } else if let pf = preflight {
+                Text(renderSummary(pf))
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
             Spacer()
             Button {
                 Task { await appState.startRender() }
@@ -103,6 +131,18 @@ struct PreflightView: View {
         .padding(.vertical, Spacing.md)
         .background(.thinMaterial)
         .overlay(Divider(), alignment: .top)
+    }
+
+    private func renderSummary(_ pf: PreflightResult) -> String {
+        let toRender = pf.clipsToRender ?? pf.totalClips
+        let proxied = pf.clipsProxied ?? 0
+        var text = "\(toRender) clip\(toRender == 1 ? "" : "s") to render"
+        if proxied > 0 {
+            text += appState.forceRerender
+                ? " · \(proxied) proxied clip\(proxied == 1 ? "" : "s") will be redone"
+                : " · \(proxied) already proxied"
+        }
+        return text
     }
 
     /// Format a GB value, scaling up to TB or PB when the number grows large.
@@ -348,11 +388,9 @@ private struct RenderSettingsCard: View {
                     Spacer()
                 }
 
-                if let summary = check?.summary ?? appState.selectedProfile?.summary {
-                    Text(summary)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
+                if let profile = appState.selectedProfile {
+                    SpecStrip(profile: profile)
+                        .help(check?.summary ?? profile.summary ?? "")
                 }
 
                 statusRow
@@ -392,11 +430,64 @@ private struct RenderSettingsCard: View {
     }
 }
 
+// MARK: - Spec Summary Strip
+
+/// The proxy spec at a glance: container, codec, raster, audio and naming.
+private struct SpecStrip: View {
+    let profile: OutputProfile
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: Spacing.xs) { pills }
+            VStack(alignment: .leading, spacing: Spacing.xs) {
+                HStack(spacing: Spacing.xs) { firstRow }
+                HStack(spacing: Spacing.xs) { secondRow }
+            }
+        }
+    }
+
+    @ViewBuilder private var pills: some View {
+        firstRow
+        secondRow
+    }
+
+    @ViewBuilder private var firstRow: some View {
+        Chip(text: "\(profile.containerLabel) \(profile.outputExtension)", symbol: "shippingbox")
+            .help("Container")
+        Chip(text: [profile.displayCodec, profile.bitrateLabel, profile.encodingProfile.isEmpty ? nil : profile.encodingProfile]
+                .compactMap { $0 }.joined(separator: " · "),
+             symbol: "film")
+            .help("Codec")
+        Chip(text: profile.rasterLabel, symbol: "aspectratio")
+            .help("Frame size (aspect ratio always kept)")
+    }
+
+    @ViewBuilder private var secondRow: some View {
+        Chip(text: profile.audioLabel,
+             symbol: profile.exportsAudio ? "waveform" : "speaker.slash")
+            .help("Audio")
+        if profile.renamesOutput {
+            Chip(text: profile.namingExample(), symbol: "textformat", tone: .accent)
+                .help("Proxy file names (Premiere relinks by name; keep the prefix/suffix in mind when attaching)")
+        }
+    }
+}
+
 // MARK: - Output
 
 private struct OutputCard: View {
     @Environment(AppState.self) private var appState
-    let outputPath: String
+    let pf: PreflightResult
+    @State private var showFolders = false
+
+    /// Selected cards grouped by their proxy folder.
+    private var destinations: [(folder: String, cards: [CardInfo])] {
+        let selected = pf.cards.filter { appState.isCardSelected($0) }
+        let grouped = Dictionary(grouping: selected) { $0.proxyFolder ?? "" }
+        return grouped
+            .map { (folder: $0.key, cards: $0.value.sorted { $0.cardId < $1.cardId }) }
+            .sorted { $0.folder < $1.folder }
+    }
 
     var body: some View {
         SectionCard(title: "Output", symbol: "folder") {
@@ -411,8 +502,79 @@ private struct OutputCard: View {
                 if appState.outputMode == "custom_root" {
                     CustomOutputRow()
                 } else {
-                    PathRow(path: outputPath)
+                    Text("Each camera folder gets a sibling “_Proxy” folder.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
+
+                if !destinations.isEmpty {
+                    DisclosureGroup(isExpanded: $showFolders) {
+                        VStack(alignment: .leading, spacing: Spacing.sm) {
+                            ForEach(destinations, id: \.folder) { dest in
+                                VStack(alignment: .leading, spacing: 2) {
+                                    if dest.folder.isEmpty {
+                                        Text("Decided at render start")
+                                            .font(.callout)
+                                            .foregroundStyle(.secondary)
+                                    } else {
+                                        PathRow(path: dest.folder)
+                                    }
+                                    Text(dest.cards.map(\.displayLabel).joined(separator: ", "))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(2)
+                                        .padding(.leading, Spacing.sm)
+                                }
+                            }
+                        }
+                        .padding(.top, Spacing.xs)
+                    } label: {
+                        Text("Where proxies will go · \(destinations.count) folder\(destinations.count == 1 ? "" : "s")")
+                            .font(.callout)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Render Options
+
+private struct RenderOptionsCard: View {
+    @Environment(AppState.self) private var appState
+    let pf: PreflightResult
+
+    private var hasProxied: Bool {
+        (pf.clipsProxied ?? 0) > 0 || !(pf.skippedCards ?? []).isEmpty || appState.forceRerender
+    }
+
+    var body: some View {
+        @Bindable var state = appState
+        SectionCard(title: "Render Options", symbol: "gearshape") {
+            VStack(alignment: .leading, spacing: Spacing.md) {
+                if hasProxied {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Toggle("Re-render already proxied clips", isOn: $state.forceRerender)
+                            .toggleStyle(.checkbox)
+                        Text(appState.forceRerender
+                             ? "Every selected clip renders again. Existing proxies are only replaced once the new file verifies."
+                             : "Off: clips with a finished proxy are skipped and only the rest render.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.leading, 20)
+                    }
+                }
+
+                LabeledContent("Resolve project") {
+                    Picker("Resolve project", selection: $state.resolveProjectMode) {
+                        Text("New project per run").tag("new")
+                        Text("Reuse “Proxy Transcoder” project").tag("reuse")
+                    }
+                    .labelsHidden()
+                    .fixedSize()
+                }
+                .font(.callout)
             }
         }
     }

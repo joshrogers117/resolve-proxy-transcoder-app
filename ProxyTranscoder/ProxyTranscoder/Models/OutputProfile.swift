@@ -14,9 +14,21 @@ struct OutputProfile: Codable, Identifiable, Hashable {
     var bitrateMode: String       // auto | fixed
     var bitrateKbps: Int
     var encodingProfile: String   // "" = Resolve's default
-    var resolution: String        // source | half | quarter
+    var resolution: String        // source | half | quarter | fit_1080p | fit_720p | custom
     var audioCodec: String        // auto | aac | lpcm
     var builtin: Bool
+
+    // v2 fields (all default to the original behaviour).
+    var maxWidth: Int             // resolution == "custom" only; 0 = no limit
+    var maxHeight: Int
+    var audioChannelMode: String  // same_as_source | mono_tracks | stereo | none
+    var audioBitDepth: Int        // PCM only; 0 = Resolve's default
+    var audioSampleRate: Int      // 0 = Resolve's default
+    var filenamePrefix: String    // proxy = {prefix}{stem}{suffix}{ext}
+    var filenameSuffix: String
+    var dataBurnIn: String        // "" | "None" | "Same as project"
+    var colorSpaceTag: String     // "" = leave alone
+    var gammaTag: String
 
     // Derived by the bridge (output only).
     var family: String?
@@ -31,6 +43,47 @@ struct OutputProfile: Codable, Identifiable, Hashable {
         case encodingProfile = "encoding_profile"
         case audioCodec = "audio_codec"
         case fileExtension = "extension"
+        case maxWidth = "max_width"
+        case maxHeight = "max_height"
+        case audioChannelMode = "audio_channel_mode"
+        case audioBitDepth = "audio_bit_depth"
+        case audioSampleRate = "audio_sample_rate"
+        case filenamePrefix = "filename_prefix"
+        case filenameSuffix = "filename_suffix"
+        case dataBurnIn = "data_burn_in"
+        case colorSpaceTag = "color_space_tag"
+        case gammaTag = "gamma_tag"
+    }
+
+    /// Tolerant decoding: an older bridge or a minimal payload (just the
+    /// original fields, or even fewer) still decodes, with the same defaults
+    /// output_profiles.py uses.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? id
+        format = try c.decodeIfPresent(String.self, forKey: .format) ?? "mov"
+        codec = try c.decodeIfPresent(String.self, forKey: .codec) ?? "H264"
+        codecLabel = try c.decodeIfPresent(String.self, forKey: .codecLabel) ?? ""
+        bitrateMode = try c.decodeIfPresent(String.self, forKey: .bitrateMode) ?? "auto"
+        bitrateKbps = try c.decodeIfPresent(Int.self, forKey: .bitrateKbps) ?? 0
+        encodingProfile = try c.decodeIfPresent(String.self, forKey: .encodingProfile) ?? ""
+        resolution = try c.decodeIfPresent(String.self, forKey: .resolution) ?? "source"
+        audioCodec = try c.decodeIfPresent(String.self, forKey: .audioCodec) ?? "auto"
+        builtin = try c.decodeIfPresent(Bool.self, forKey: .builtin) ?? false
+        maxWidth = try c.decodeIfPresent(Int.self, forKey: .maxWidth) ?? 0
+        maxHeight = try c.decodeIfPresent(Int.self, forKey: .maxHeight) ?? 0
+        audioChannelMode = try c.decodeIfPresent(String.self, forKey: .audioChannelMode) ?? "same_as_source"
+        audioBitDepth = try c.decodeIfPresent(Int.self, forKey: .audioBitDepth) ?? 0
+        audioSampleRate = try c.decodeIfPresent(Int.self, forKey: .audioSampleRate) ?? 0
+        filenamePrefix = try c.decodeIfPresent(String.self, forKey: .filenamePrefix) ?? ""
+        filenameSuffix = try c.decodeIfPresent(String.self, forKey: .filenameSuffix) ?? ""
+        dataBurnIn = try c.decodeIfPresent(String.self, forKey: .dataBurnIn) ?? ""
+        colorSpaceTag = try c.decodeIfPresent(String.self, forKey: .colorSpaceTag) ?? ""
+        gammaTag = try c.decodeIfPresent(String.self, forKey: .gammaTag) ?? ""
+        family = try c.decodeIfPresent(String.self, forKey: .family)
+        fileExtension = try c.decodeIfPresent(String.self, forKey: .fileExtension)
+        summary = try c.decodeIfPresent(String.self, forKey: .summary)
     }
 
     static let defaultID = "builtin.h264-auto"
@@ -50,6 +103,138 @@ struct OutputProfile: Codable, Identifiable, Hashable {
 
     var isMXF: Bool {
         fileExtension == ".mxf" || format.lowercased().contains("mxf")
+    }
+
+    // MARK: Presentation helpers (mirror output_profiles.py)
+
+    /// The proxy file extension, falling back to the container id.
+    var outputExtension: String {
+        if let ext = fileExtension, !ext.isEmpty { return ext }
+        switch format.lowercased() {
+        case "mp4": return ".mp4"
+        case let f where f.contains("mxf"): return ".mxf"
+        default: return ".mov"
+        }
+    }
+
+    var containerLabel: String {
+        switch outputExtension {
+        case ".mp4": return "MP4"
+        case ".mxf": return "MXF OP1A"
+        default: return "QuickTime"
+        }
+    }
+
+    var displayCodec: String { codecLabel.isEmpty ? codec : codecLabel }
+
+    /// Auto audio is AAC alongside H.264/H.265 in QuickTime/MP4, else PCM
+    /// (Resolve's default for ProRes/DNx/MXF). Mirrors `audio_codec_value`.
+    var effectiveAudioIsAAC: Bool {
+        switch audioCodec {
+        case "aac": return true
+        case "lpcm": return false
+        default: return isLongGOP && !isMXF
+        }
+    }
+
+    /// Whether bit depth applies (the proxy's audio is PCM).
+    var audioIsPCM: Bool { !effectiveAudioIsAAC }
+
+    var exportsAudio: Bool { audioChannelMode != "none" }
+
+    var renamesOutput: Bool { !filenamePrefix.isEmpty || !filenameSuffix.isEmpty }
+
+    var rasterLabel: String {
+        switch resolution {
+        case "source": return "Source size"
+        case "half": return "Half size"
+        case "quarter": return "Quarter size"
+        case "fit_1080p": return "Fit 1080p"
+        case "fit_720p": return "Fit 720p"
+        case "custom":
+            if maxWidth > 0 && maxHeight > 0 { return "Fit \(maxWidth)×\(maxHeight)" }
+            if maxWidth > 0 { return "Max \(maxWidth) wide" }
+            if maxHeight > 0 { return "Max \(maxHeight) high" }
+            return "Custom size"
+        default: return resolution
+        }
+    }
+
+    var channelModeLabel: String {
+        switch audioChannelMode {
+        case "mono_tracks": return "Mono tracks"
+        case "stereo": return "Stereo mix"
+        case "none": return "No audio"
+        default: return "Source channels"
+        }
+    }
+
+    /// e.g. "PCM 24-bit 48 kHz · Mono tracks", "AAC · Source channels", "No audio".
+    var audioLabel: String {
+        guard exportsAudio else { return "No audio" }
+        var text = effectiveAudioIsAAC ? "AAC" : "PCM"
+        if audioIsPCM && audioBitDepth > 0 { text += " \(audioBitDepth)-bit" }
+        if audioSampleRate > 0 {
+            let khz = Double(audioSampleRate) / 1000
+            text += khz == khz.rounded() ? " \(Int(khz)) kHz" : String(format: " %.1f kHz", khz)
+        }
+        return "\(text) · \(channelModeLabel)"
+    }
+
+    var bitrateLabel: String? {
+        guard takesBitrate else { return nil }
+        if bitrateMode == "fixed" {
+            let mbps = Double(bitrateKbps) / 1000
+            return mbps == mbps.rounded() ? "\(Int(mbps)) Mbps" : String(format: "%.1f Mbps", mbps)
+        }
+        return isLongGOP ? "Auto bitrate" : nil
+    }
+
+    /// The proxy file name for a source clip stem: "A001C001_Proxy.mov".
+    func namingExample(sampleStem: String = "A001C001") -> String {
+        "\(filenamePrefix)\(sampleStem)\(filenameSuffix)\(outputExtension)"
+    }
+
+    /// What a source frame size becomes (mirrors `output_dimensions`):
+    /// aspect kept, even dimensions, fit/custom modes never upscale.
+    func previewDimensions(sampleW: Int = 4096, sampleH: Int = 2160) -> (width: Int, height: Int) {
+        let w = sampleW, h = sampleH
+        guard w > 0, h > 0 else { return (w, h) }
+        func even(_ v: Double) -> Int { max(2, Int((v / 2).rounded()) * 2) }
+        switch resolution {
+        case "half": return (even(Double(w) / 2), even(Double(h) / 2))
+        case "quarter": return (even(Double(w) / 4), even(Double(h) / 4))
+        case "fit_1080p", "fit_720p", "custom":
+            let box: (Int, Int)
+            switch resolution {
+            case "fit_1080p": box = (1920, 1080)
+            case "fit_720p": box = (1280, 720)
+            default: box = (maxWidth, maxHeight)
+            }
+            let sw = box.0 > 0 ? Double(box.0) / Double(w) : 1
+            let sh = box.1 > 0 ? Double(box.1) / Double(h) : 1
+            let scale = min(sw, sh, 1)
+            if scale >= 1 { return (w, h) }
+            var outW = even(Double(w) * scale), outH = even(Double(h) * scale)
+            if box.0 > 0 { outW = min(outW, box.0) }
+            if box.1 > 0 { outH = min(outH, box.1) }
+            return (outW, outH)
+        default:
+            return (w, h)
+        }
+    }
+
+    /// Custom size is valid when at least one side is set and each set side
+    /// is even and 64...8192 (same rule the bridge enforces).
+    var customSizeProblem: String? {
+        guard resolution == "custom" else { return nil }
+        if maxWidth == 0 && maxHeight == 0 { return "Set a maximum width or height." }
+        for (label, v) in [("Width", maxWidth), ("Height", maxHeight)] where v != 0 {
+            if v < 64 || v > 8192 || v % 2 != 0 {
+                return "\(label) must be an even number from 64 to 8192."
+            }
+        }
+        return nil
     }
 
     /// A user copy of this profile with a fresh id.
@@ -116,11 +301,21 @@ struct ProfileCheckResponse: Codable {
     let profileCheck: ProfileCheck
     let estimatedSizeGb: Double?
     let spaceError: String?
+    // Proxy states are re-detected for the new profile's file names, so the
+    // counts can change with it (optional: absent on a profile error).
+    let clipsToRender: Int?
+    let clipsProxied: Int?
+    let skippedCards: [SkippedCardInfo]?
+    let cards: [CardInfo]?
 
     enum CodingKeys: String, CodingKey {
         case profileCheck = "profile_check"
         case estimatedSizeGb = "estimated_size_gb"
         case spaceError = "space_error"
+        case clipsToRender = "clips_to_render"
+        case clipsProxied = "clips_proxied"
+        case skippedCards = "skipped_cards"
+        case cards
     }
 }
 

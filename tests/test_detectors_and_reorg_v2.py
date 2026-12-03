@@ -1099,6 +1099,25 @@ class BridgeStateTests(TempDirCase):
             self.assertEqual(res["clips_to_render"], 4)
             self.assertEqual(res["skipped_cards"], [])
 
+    def test_refresh_destination_applies_and_clears_assignments(self):
+        folder = os.path.join(self.job, "Mystery")
+        write(os.path.join(folder, "clip.mov"), movie_bytes())
+        self.bridge.handle_scan({"path": self.job})
+        res = self.bridge.handle_refresh_destination({
+            "output_mode": "sibling",
+            "output_path": self.job,
+            "assignments": [{"source": folder, "camera_label": "FX6"}],
+        })
+        self.assertEqual(res["cards"][0]["camera_label"], "FX6")
+        self.assertIn("FX6", res["camera_summary"])
+        # Clearing assignments restores the original Unidentified label.
+        res2 = self.bridge.handle_refresh_destination({
+            "output_mode": "sibling",
+            "output_path": self.job,
+            "assignments": [],
+        })
+        self.assertEqual(res2["cards"][0]["camera_label"], "Unidentified")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -660,7 +660,9 @@ def handle_preflight(params):
                 proxy_mod._evaluate_card_review(card)
         # Resolve's refinement is now the identity assignments restore to.
         proxy_mod.snapshot_card_identity(card)
-    if _state.get("reorg_assignments"):
+    if "assignments" in params:
+        _state["reorg_assignments"] = params.get("assignments")
+    if _state.get("reorg_assignments") is not None:
         proxy_mod.apply_card_assignments(cards, _state["reorg_assignments"])
 
     # Run preflight
@@ -704,6 +706,9 @@ def handle_refresh_destination(params):
         profile = profiles_mod.default_profile()
 
     selected_sources, force_rerender = _selection_params(params)
+    if "assignments" in params:
+        _state["reorg_assignments"] = params.get("assignments")
+        proxy_mod.apply_card_assignments(cards, _state["reorg_assignments"])
     output_path = (params.get("output_path") or _state.get("output_path")
                    or str(Path(cards[0].card_folder).parent))
     _state["output_path"] = output_path
