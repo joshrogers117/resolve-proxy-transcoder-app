@@ -8,8 +8,8 @@ per file, never the media) to tell a finished proxy from an unfinished one:
 
   * QuickTime / MP4: every top-level atom fits in the file, there is a `moov`
     (the index QuickTime writes when the render finishes) and an `mdat`, and
-    there's a video track. The video track's duration is returned so callers
-    can compare it with the source clip, and sound tracks are counted (with
+    there's a video track. The video track's duration and frame rate are
+    returned so callers can compare them with the source clip, and sound tracks are counted (with
     their channels) so a render that silently dropped audio can be flagged.
   * MXF OP1A: there's a header partition and a footer partition (written when
     the render finishes), found through the Random Index Pack at the end of
@@ -33,6 +33,9 @@ class ProxyProbe:
     # and their total channel count.
     audio_tracks: Optional[int] = None
     audio_channels: Optional[int] = None
+    # QuickTime/MP4 only: the video track's frame rate (stts + mdhd
+    # timescale, snapped to a standard rate), None when it can't be read.
+    fps: Optional[float] = None
 
 
 def _bad(problem: str) -> ProxyProbe:
@@ -63,6 +66,20 @@ def duration_matches(proxy_sec: Optional[float], source_sec: Optional[float],
     frame = 1.0 / fps if fps and fps > 0 else 1.0 / 24
     tolerance = max(3 * frame, 0.005 * source_sec, 0.15)
     return abs(proxy_sec - source_sec) <= tolerance
+
+
+# A proxy is rendered at the source rate, so any real difference is a wrong
+# render. 0.02 fps catches 24 vs 23.976 (0.024 apart) while absorbing
+# container rounding such as 23.976 vs 23.98.
+FPS_TOLERANCE = 0.02
+
+
+def fps_matches(proxy_fps: Optional[float], source_fps: Optional[float]) -> bool:
+    """True when the proxy's frame rate matches its source's, or when either
+    rate is unknown (nothing to compare)."""
+    if not proxy_fps or not source_fps or proxy_fps <= 0 or source_fps <= 0:
+        return True
+    return abs(float(proxy_fps) - float(source_fps)) <= FPS_TOLERANCE + 1e-9
 
 
 # ---------------------------------------------------------------------------
@@ -122,21 +139,71 @@ def _child(f, start: int, end: int, wanted: bytes) -> Optional[Tuple[int, int]]:
     return None
 
 
-def _media_duration(f, mdhd_body: int) -> Optional[float]:
-    """mdhd: version(1) flags(3) then times; returns duration / timescale."""
+def _mdhd(f, mdhd_body: int) -> Tuple[Optional[int], Optional[int]]:
+    """mdhd: version(1) flags(3) then times; returns (timescale, duration)."""
     f.seek(mdhd_body)
     b = f.read(32)
     if len(b) < 24:
-        return None
+        return None, None
     if b[0] == 1:
         if len(b) < 32:
-            return None
-        timescale, duration = _be32(b[20:24]), _be64(b[24:32])
-    else:
-        timescale, duration = _be32(b[12:16]), _be32(b[16:20])
+            return None, None
+        return _be32(b[20:24]), _be64(b[24:32])
+    return _be32(b[12:16]), _be32(b[16:20])
+
+
+# Standard rates a computed fps snaps to (same table as media_probe).
+_STANDARD_RATES = (
+    23.976, 24.0, 25.0, 29.97, 30.0, 47.952, 48.0, 50.0,
+    59.94, 60.0, 95.904, 96.0, 100.0, 119.88, 120.0, 239.76, 240.0,
+)
+_FPS_SNAP_EPSILON = 0.01
+_MAX_STTS_ENTRIES = 4096      # 32 KB: a rendered proxy has one entry
+
+
+def _snap_fps(fps: float) -> float:
+    for rate in _STANDARD_RATES:
+        if abs(fps - rate) <= _FPS_SNAP_EPSILON:
+            return rate
+    return round(fps, 3)
+
+
+def _video_fps(f, mdia: Tuple[int, int], timescale: Optional[int]) -> Optional[float]:
+    """Frame rate from the video track's stts (time-to-sample) and the mdhd
+    timescale. Reads at most _MAX_STTS_ENTRIES entries; a longer table falls
+    back to the first entry's delta (the nominal rate)."""
     if not timescale:
         return None
-    return duration / float(timescale)
+    minf = _child(f, mdia[0], mdia[1], b"minf")
+    stbl = minf and _child(f, minf[0], minf[1], b"stbl")
+    stts = stbl and _child(f, stbl[0], stbl[1], b"stts")
+    if not stts:
+        return None
+    f.seek(stts[0])
+    hdr = f.read(8)
+    if len(hdr) < 8:
+        return None
+    count = _be32(hdr[4:8])
+    if count < 1:
+        return None
+    readable = min(count, _MAX_STTS_ENTRIES, max(0, (stts[1] - stts[0] - 8) // 8))
+    table = f.read(readable * 8)
+    entries = len(table) // 8
+    if entries < 1:
+        return None
+    if entries < count:
+        delta = _be32(table[4:8])
+        fps = timescale / delta if delta else None
+    else:
+        samples = total = 0
+        for i in range(entries):
+            n, delta = _be32(table[i * 8:i * 8 + 4]), _be32(table[i * 8 + 4:i * 8 + 8])
+            samples += n
+            total += n * delta
+        fps = samples * timescale / total if samples and total else None
+    if not fps or not 0 < fps < 1000:
+        return None
+    return _snap_fps(fps)
 
 
 # A sound track whose sample entry can't be read is counted as stereo.
@@ -195,6 +262,7 @@ def _probe_quicktime(path: str) -> ProxyProbe:
 
         moov_body, moov_end = top[b"moov"]
         video_sec: Optional[float] = None
+        video_fps: Optional[float] = None
         has_video = False
         audio_tracks = 0
         audio_channels = 0
@@ -224,9 +292,15 @@ def _probe_quicktime(path: str) -> ProxyProbe:
                 has_video = True
                 mdhd = _child(f, mdia[0], mdia[1], b"mdhd")
                 if mdhd:
-                    d = _media_duration(f, mdhd[0])
-                    if d is not None:
+                    timescale, duration = _mdhd(f, mdhd[0])
+                    if timescale and duration is not None:
+                        d = duration / float(timescale)
                         video_sec = d if video_sec is None else max(video_sec, d)
+                    if video_fps is None:
+                        try:
+                            video_fps = _video_fps(f, mdia, timescale)
+                        except ValueError:   # odd sample table: rate unknown
+                            video_fps = None
         except ValueError as e:
             return _bad(f"has a damaged movie index: it {e}")
         if not has_video:
@@ -234,7 +308,8 @@ def _probe_quicktime(path: str) -> ProxyProbe:
         if video_sec is not None and video_sec <= 0:
             return _bad("has an empty video track")
         return ProxyProbe(True, video_sec, None,
-                          audio_tracks=audio_tracks, audio_channels=audio_channels)
+                          audio_tracks=audio_tracks, audio_channels=audio_channels,
+                          fps=video_fps)
 
 
 # ---------------------------------------------------------------------------

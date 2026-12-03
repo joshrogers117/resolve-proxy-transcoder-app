@@ -1222,5 +1222,606 @@ class BridgeLogTests(unittest.TestCase):
         self.assertIn("profile=profile", src[src.index("def _profile_check_and_estimate"):])
 
 
+
+# ===========================================================================
+# Overnight Phase A: ch1_2_mono audio, viewing LUTs, pad scaling, proxy fps
+# verification, sidecar XML metadata
+# ===========================================================================
+
+from media_probe import parse_sony_fps, probe_sidecar_metadata, sony_codec_label  # noqa: E402
+from proxy_verify import fps_matches  # noqa: E402
+
+
+class Ch12MonoAudioTests(unittest.TestCase):
+
+    def test_schema_accepts_new_mode_and_keeps_old_ones(self):
+        for mode in ("same_as_source", "mono_tracks", "ch1_2_mono", "stereo", "none"):
+            self.assertEqual(profile(audio_channel_mode=mode).audio_channel_mode, mode)
+        with self.assertRaises(op.ProfileError):
+            profile(audio_channel_mode="ch1_4_mono")
+
+    def test_build_mapping(self):
+        m = op.build_audio_mapping("ch1_2_mono", 8)
+        self.assertEqual(m, {"track_mapping": {
+            "1": {"channel_idx": [1], "mute": False, "type": "mono"},
+            "2": {"channel_idx": [2], "mute": False, "type": "mono"}}})
+        self.assertEqual(op.build_audio_mapping("ch1_2_mono", 1), {"track_mapping": {
+            "1": {"channel_idx": [1], "mute": False, "type": "mono"}}})
+        self.assertIsNone(op.build_audio_mapping("ch1_2_mono", 0))
+        json.dumps(op.build_audio_mapping("ch1_2_mono", 4))
+
+    def test_apply_audio_mapping(self):
+        items = [_MappedItem("a.mxf", embedded=8), _MappedItem("b.mxf", embedded=1)]
+        self.assertEqual(engine._apply_audio_mapping(items, "ch1_2_mono", 4), [])
+        self.assertEqual(sorted(items[0].mapping["track_mapping"]), ["1", "2"])
+        self.assertEqual(sorted(items[1].mapping["track_mapping"]), ["1"])
+        warns = engine._apply_audio_mapping([SimpleNamespace()], "ch1_2_mono", 4)
+        self.assertIn("ch 1-2 mono tracks", warns[0])
+
+    def test_describe_and_estimate(self):
+        p = profile(audio_channel_mode="ch1_2_mono", audio_codec="lpcm")
+        self.assertIn("ch 1-2 mono", op.describe(p))
+        clip8 = SimpleNamespace(duration_sec=60, width=1920, height=1080, fps=24,
+                                audio_channels=8)
+        clip2 = SimpleNamespace(duration_sec=60, width=1920, height=1080, fps=24,
+                                audio_channels=2)
+        clip1 = SimpleNamespace(duration_sec=60, width=1920, height=1080, fps=24,
+                                audio_channels=1)
+        self.assertAlmostEqual(op.estimate_output_gb(p, [clip8]),
+                               op.estimate_output_gb(p, [clip2]))
+        self.assertLess(op.estimate_output_gb(p, [clip1]), op.estimate_output_gb(p, [clip2]))
+        self.assertLess(op.estimate_output_gb(p, [clip8]),
+                        op.estimate_output_gb(profile(audio_codec="lpcm"), [clip8]))
+
+
+class LutSchemaTests(unittest.TestCase):
+
+    def test_defaults_and_old_profiles_load(self):
+        p = profile()
+        self.assertEqual((p.lut_mode, p.lut_path, p.scale_mode), ("none", "", "fit"))
+        self.assertFalse(p.applies_lut)
+        # An old saved profile (no v3 keys) still loads unchanged.
+        self.assertEqual(op.normalize_profile(dict(
+            id="user.old", name="Old", format="mov", codec="H264",
+            audio_channel_mode="stereo")).lut_mode, "none")
+
+    def test_custom_path_validation(self):
+        p = profile(lut_mode="custom", lut_path="/Luts/Show Rec709.cube")
+        self.assertEqual(p.lut_path, "/Luts/Show Rec709.cube")
+        for ext in (".3dl", ".ILUT", ".olut"):
+            profile(lut_mode="custom", lut_path=f"/l/x{ext}")
+        for bad in ("", None, "/l/x.png", "/l/x\x00.cube", "/l/\nx.cube",
+                    "/" + "a" * 520 + ".cube"):
+            with self.subTest(bad=bad), self.assertRaises(op.ProfileError):
+                profile(lut_mode="custom", lut_path=bad)
+        with self.assertRaises(op.ProfileError):
+            profile(lut_mode="burn")
+
+    def test_path_reset_unless_custom(self):
+        self.assertEqual(profile(lut_mode="sidecar", lut_path="/l/x.cube").lut_path, "")
+        self.assertEqual(profile(lut_mode="none", lut_path="/l/x.cube").lut_path, "")
+
+    def test_describe(self):
+        self.assertIn("Sidecar LUT", op.describe(profile(lut_mode="sidecar")))
+        self.assertIn("LUT: Show.cube",
+                      op.describe(profile(lut_mode="custom", lut_path="/a/b/Show.cube")))
+        self.assertNotIn("LUT", op.describe(profile()))
+
+    def test_round_trip_through_save(self):
+        tmp = tempfile.mkdtemp(prefix="ptx_lut_save_")
+        try:
+            path = Path(tmp) / "profiles.json"
+            raw = dict(id="user.lut", name="LUT", format="mov", codec="H264",
+                       lut_mode="custom", lut_path="/l/a.cube", scale_mode="pad",
+                       resolution="fit_1080p")
+            op.save_profiles([raw], "user.lut", path=path)
+            loaded = op.profile_from_param("user.lut", path=path)
+            self.assertEqual((loaded.lut_mode, loaded.lut_path, loaded.scale_mode),
+                             ("custom", "/l/a.cube", "pad"))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class FindSidecarLutTests(unittest.TestCase):
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp(prefix="ptx_lut_"))
+
+    def tearDown(self):
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def test_venice_layout(self):
+        clip = self.d / "A999C001_220101FH.mxf"
+        clip.write_bytes(b"x")
+        (self.d / "A999C001_220101FHL01.cube").write_text("LUT_3D_SIZE 2\n")
+        (self.d / "A999C001_220101FHM01.xml").write_text("<x/>")
+        self.assertEqual(op.find_sidecar_lut(clip).name, "A999C001_220101FHL01.cube")
+
+    def test_case_insensitive_deterministic_and_none(self):
+        clip = self.d / "a001c002.MXF"
+        clip.write_bytes(b"x")
+        self.assertIsNone(op.find_sidecar_lut(clip))
+        (self.d / "A001C002L02.CUBE").write_text("x")
+        (self.d / "A001C002L01.cube").write_text("x")
+        (self.d / "A001C003L01.cube").write_text("x")   # another clip's
+        self.assertEqual(op.find_sidecar_lut(clip).name, "A001C002L01.cube")
+        self.assertIsNone(op.find_sidecar_lut(self.d / "missing" / "x.mxf"))
+
+
+class _GraphItem:
+    """Timeline item fake: media pool path + node graph SetLUT."""
+
+    def __init__(self, path, graph_ok=True, legacy_ok=None, no_graph=False):
+        self.path, self.graph_ok, self.legacy_ok = path, graph_ok, legacy_ok
+        self.no_graph = no_graph
+        self.graph_luts, self.legacy_luts = [], []
+
+    def GetName(self):
+        return os.path.basename(self.path)
+
+    def GetMediaPoolItem(self):
+        return SimpleNamespace(GetClipProperty=lambda k: self.path if k == "File Path" else "")
+
+    def GetNodeGraph(self, layerIdx=None):
+        if self.no_graph:
+            return None
+        item = self
+
+        class _G:
+            def SetLUT(self, node, lut):
+                item.graph_luts.append((node, lut))
+                return item.graph_ok
+        return _G()
+
+    def SetLUT(self, node, lut):
+        self.legacy_luts.append((node, lut))
+        return bool(self.legacy_ok)
+
+
+class _LutTimeline:
+    def __init__(self, items, settings_ok=True):
+        self.items, self.settings, self.settings_ok = items, {}, settings_ok
+
+    def GetItemListInTrack(self, kind, index):
+        return list(self.items) if (kind, index) == ("video", 1) else []
+
+    def SetSetting(self, key, value):
+        if not self.settings_ok:
+            return False
+        self.settings[key] = value
+        return True
+
+
+class ApplyLutTests(unittest.TestCase):
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp(prefix="ptx_applylut_"))
+        self.refreshed = 0
+
+    def tearDown(self):
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def project(self):
+        def refresh():
+            self.refreshed += 1
+            return True
+        return SimpleNamespace(RefreshLUTList=refresh)
+
+    def clip(self, stem, lut=True):
+        p = self.d / f"{stem}.mxf"
+        p.write_bytes(b"x")
+        if lut:
+            (self.d / f"{stem}L01.cube").write_text("x")
+        return str(p)
+
+    def test_none_does_nothing(self):
+        item = _GraphItem(self.clip("A"))
+        self.assertEqual(engine._apply_luts(self.project(), _LutTimeline([item]), profile()), [])
+        self.assertEqual(item.graph_luts, [])
+        self.assertEqual(self.refreshed, 0)
+
+    def test_sidecar_applies_per_clip_and_warns_for_missing(self):
+        a, b = _GraphItem(self.clip("A001")), _GraphItem(self.clip("A002", lut=False))
+        warns = engine._apply_luts(self.project(), _LutTimeline([a, b]),
+                                   profile(lut_mode="sidecar"))
+        self.assertEqual(self.refreshed, 1)
+        self.assertEqual(a.graph_luts, [(1, str(self.d / "A001L01.cube"))])
+        self.assertEqual(b.graph_luts, [])
+        self.assertEqual(len(warns), 1)
+        self.assertIn("No sidecar .cube LUT beside A002.mxf", warns[0])
+
+    def test_custom_applies_same_file_everywhere(self):
+        lut = self.d / "Show.cube"
+        lut.write_text("x")
+        items = [_GraphItem(self.clip("A", lut=False)), _GraphItem(self.clip("B", lut=False))]
+        warns = engine._apply_luts(self.project(), _LutTimeline(items),
+                                   profile(lut_mode="custom", lut_path=str(lut)))
+        self.assertEqual(warns, [])
+        self.assertTrue(all(i.graph_luts == [(1, str(lut))] for i in items))
+
+    def test_custom_missing_file_is_a_warning(self):
+        item = _GraphItem(self.clip("A"))
+        warns = engine._apply_luts(self.project(), _LutTimeline([item]),
+                                   profile(lut_mode="custom", lut_path="/nope/x.cube"))
+        self.assertIn("wasn't found", warns[0])
+        self.assertEqual(item.graph_luts, [])
+
+    def test_graph_refused_falls_back_to_legacy_then_warns(self):
+        fallback = _GraphItem(self.clip("A"), graph_ok=False, legacy_ok=True)
+        refused = _GraphItem(self.clip("B"), graph_ok=False, legacy_ok=False)
+        no_graph = _GraphItem(self.clip("C"), no_graph=True, legacy_ok=True)
+        warns = engine._apply_luts(self.project(), _LutTimeline([fallback, refused, no_graph]),
+                                   profile(lut_mode="sidecar"))
+        self.assertEqual(len(fallback.legacy_luts), 1)
+        self.assertEqual(len(no_graph.legacy_luts), 1)
+        self.assertEqual(len(warns), 1)
+        self.assertIn("Resolve refused the LUT for B.mxf", warns[0])
+
+    def test_unreadable_timeline_is_a_warning(self):
+        tl = SimpleNamespace(GetItemListInTrack=lambda *a: (_ for _ in ()).throw(RuntimeError("x")))
+        warns = engine._apply_luts(SimpleNamespace(), tl, profile(lut_mode="sidecar"))
+        self.assertIn("rendered without a LUT", warns[0])
+
+
+class ScaleModeTests(unittest.TestCase):
+
+    def test_schema(self):
+        self.assertEqual(profile().scale_mode, "fit")
+        self.assertEqual(profile(scale_mode="pad").scale_mode, "pad")
+        with self.assertRaises(op.ProfileError):
+            profile(scale_mode="crop")
+
+    def test_fit_keeps_aspect(self):
+        p = profile(resolution="fit_1080p")
+        self.assertEqual(op.output_dimensions(p, 8640, 5760), (1620, 1080))
+
+    def test_pad_is_exact_box(self):
+        p = profile(resolution="fit_1080p", scale_mode="pad")
+        self.assertTrue(p.pads_to_box)
+        self.assertEqual(op.output_dimensions(p, 8640, 5760), (1920, 1080))
+        self.assertEqual(op.output_dimensions(p, 4096, 2160), (1920, 1080))
+        self.assertEqual(op.output_dimensions(
+            profile(resolution="fit_720p", scale_mode="pad"), 3840, 2160), (1280, 720))
+        self.assertEqual(op.output_dimensions(
+            profile(resolution="custom", max_width=2048, max_height=858, scale_mode="pad"),
+            3840, 2160), (2048, 858))
+        # Never upscales a source already inside the box.
+        self.assertEqual(op.output_dimensions(p, 1280, 720), (1280, 720))
+
+    def test_pad_is_fit_where_it_cannot_apply(self):
+        for kw in (dict(resolution="source"), dict(resolution="half"),
+                   dict(resolution="quarter"),
+                   dict(resolution="custom", max_width=1920)):
+            pad = profile(scale_mode="pad", **kw)
+            fit = profile(scale_mode="fit", **kw)
+            self.assertFalse(pad.pads_to_box)
+            self.assertEqual(op.output_dimensions(pad, 8640, 5760),
+                             op.output_dimensions(fit, 8640, 5760))
+
+    def test_describe(self):
+        self.assertIn("pad 1080p", op.describe(profile(resolution="fit_1080p", scale_mode="pad")))
+        self.assertIn("fit 1080p", op.describe(profile(resolution="fit_1080p")))
+        self.assertIn("pad 2048x858", op.describe(profile(
+            resolution="custom", max_width=2048, max_height=858, scale_mode="pad")))
+
+    def test_apply_pad_scaling(self):
+        tl = _LutTimeline([])
+        p = profile(resolution="fit_1080p", scale_mode="pad")
+        self.assertEqual(engine._apply_pad_scaling(SimpleNamespace(), tl, p, 8640, 5760), [])
+        self.assertEqual(tl.settings, {"timelineInputResMismatchBehavior": "scaleToFit",
+                                       "timelineOutputResMismatchBehavior": "scaleToFit"})
+        # Same aspect (16:9 into 1080p) or fit mode: nothing set.
+        tl2 = _LutTimeline([])
+        engine._apply_pad_scaling(SimpleNamespace(), tl2, p, 3840, 2160)
+        engine._apply_pad_scaling(SimpleNamespace(), tl2, profile(resolution="fit_1080p"),
+                                  8640, 5760)
+        self.assertEqual(tl2.settings, {})
+        # Timeline refuses: project is tried; both refuse -> warning.
+        proj_settings = {}
+        proj = SimpleNamespace(SetSetting=lambda k, v: proj_settings.update({k: v}) or True)
+        self.assertEqual(engine._apply_pad_scaling(
+            proj, _LutTimeline([], settings_ok=False), p, 8640, 5760), [])
+        self.assertEqual(proj_settings["timelineOutputResMismatchBehavior"], "scaleToFit")
+        warns = engine._apply_pad_scaling(SimpleNamespace(), _LutTimeline([], settings_ok=False),
+                                          p, 8640, 5760)
+        self.assertIn("scale entire image to fit", warns[0])
+
+
+class _LutRenderTimeline(_Timeline):
+    def __init__(self, events, name):
+        super().__init__(events, name)
+        self.track = []
+
+    def GetItemListInTrack(self, kind, index):
+        return list(self.track)
+
+
+class _LutRenderPool(EmptyTimelinePool):
+    def CreateEmptyTimeline(self, name):
+        self.project.events.append(("create_empty", name))
+        tl = _LutRenderTimeline(self.project.events, name)
+        self.timelines.append(tl)
+        return tl
+
+    def AppendToTimeline(self, items):
+        tl = self.project.current_timeline
+        tl.track = [_GraphItem(p) for p in self.last_paths]
+        return super().AppendToTimeline(items)
+
+
+class _LutRenderProject(EmptyTimelineProject):
+    def __init__(self, events):
+        super().__init__(events)
+        self.pool = _LutRenderPool(self)
+        self.lut_refreshes = 0
+
+    def RefreshLUTList(self):
+        self.lut_refreshes += 1
+        return True
+
+
+class LutAndPadRenderTests(EngineCase):
+    """render_proxies applies the LUT / pad scaling before queueing."""
+
+    def test_sidecar_lut_render(self):
+        first = Path(self.card.clips[0].path)
+        lut = first.with_name(first.stem + "L01.cube")
+        lut.write_text("x")
+        proj = _LutRenderProject(self.events)
+        _, results = self.render(proj, profile(lut_mode="sidecar"))
+        r = results[0]
+        self.assertTrue(r.success, r.error)
+        self.assertEqual(proj.lut_refreshes, 1)
+        track = proj.pool.timelines[0].track
+        self.assertEqual(track[0].graph_luts, [(1, str(lut))])
+        self.assertTrue(all(i.graph_luts == [] for i in track[1:]))
+        self.assertTrue(any("No sidecar .cube LUT" in w for w in r.warnings), r.warnings)
+
+    def test_pad_render_sets_scaling_and_box(self):
+        proj = _LutRenderProject(self.events)
+        for c in self.card.clips:
+            c.width, c.height = 8640, 5760
+        _, results = self.render(proj, profile(resolution="fit_1080p", scale_mode="pad"))
+        self.assertTrue(results[0].success, results[0].error)
+        self.assertEqual(proj.pool.timelines[0].settings["timelineOutputResMismatchBehavior"],
+                         "scaleToFit")
+        self.assertEqual((proj.settings["FormatWidth"], proj.settings["FormatHeight"]),
+                         (1920, 1080))
+
+    def test_default_profile_touches_neither(self):
+        proj = _LutRenderProject(self.events)
+        _, results = self.render(proj)
+        self.assertTrue(results[0].success)
+        self.assertEqual(proj.lut_refreshes, 0)
+        self.assertNotIn("timelineOutputResMismatchBehavior", proj.pool.timelines[0].settings)
+
+
+class ProxyFpsTests(unittest.TestCase):
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="ptx_fps_")
+
+    def tearDown(self):
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def test_probe_reads_fps(self):
+        for fps in (23.976, 24.0, 25.0, 29.97, 59.94):
+            with self.subTest(fps=fps):
+                path = fx.write_proxy_file(self.d, "A", fps=fps)
+                self.assertEqual(probe_proxy(path).fps, fps)
+        self.assertIsNone(probe_proxy(fx.write_proxy_file(self.d, "B")).fps)
+        self.assertIsNone(probe_proxy(fx.write_proxy_file(self.d, "C", ext=".mxf")).fps)
+
+    def test_fps_matches(self):
+        self.assertFalse(fps_matches(24.0, 23.976))
+        self.assertFalse(fps_matches(23.976, 24.0))
+        self.assertFalse(fps_matches(29.97, 30.0))
+        self.assertTrue(fps_matches(23.976, 23.98))
+        self.assertTrue(fps_matches(23.976, 24000 / 1001))
+        self.assertTrue(fps_matches(None, 24.0))
+        self.assertTrue(fps_matches(24.0, None))
+        self.assertTrue(fps_matches(0, 24.0))
+
+    def _clip(self, fps):
+        src = Path(self.d) / "src" / "A001C001.mov"
+        src.parent.mkdir(exist_ok=True)
+        src.write_bytes(b"x")
+        os.utime(src, (1, 1))
+        return SimpleNamespace(path=str(src), filename=src.name, fps=fps,
+                               duration_sec=10.0)
+
+    def test_proxy_problem_rejects_wrong_rate(self):
+        path = Path(fx.write_proxy_file(self.d, "A001C001", fps=24.0))
+        problem = engine._proxy_problem(path, self._clip(23.976))
+        self.assertEqual(problem, "is 24 fps but the source is 23.976 fps")
+        self.assertIsNone(engine._proxy_problem(path, self._clip(24.0)))
+        self.assertIsNone(engine._proxy_problem(path, self._clip(None)))
+        # A proxy with no readable rate is still judged on the other checks.
+        plain = Path(fx.write_proxy_file(self.d, "A001C002"))
+        self.assertIsNone(engine._proxy_problem(plain, self._clip(23.976)))
+
+    def test_detection_marks_wrong_rate_proxy_bad(self):
+        root = tempfile.mkdtemp(prefix="ptx_fps_scan_")
+        try:
+            cam = os.path.join(root, "20261110", "Videos", "C400")
+            fx.make_canon_cinema_card(cam, model="C400", letter="F", xfvc=2)
+            cards = scan_input_folder(root)
+            card = cards[0]
+            for c in card.clips:
+                c.fps, c.duration_sec = 23.976, 10.0
+            pdir = derive_proxy_dir(card)
+            stems = [Path(c.filename).stem for c in card.clips]
+            fx.write_proxy_file(pdir, stems[0], fps=23.976)
+            fx.write_proxy_file(pdir, stems[1], fps=24.0)
+            run_preflight_checks(cards, root, root, 0)
+            states = {Path(c.filename).stem: (c.proxy_state, c.proxy_problem)
+                      for c in card.clips}
+            self.assertEqual(states[stems[0]][0], "ok")
+            self.assertEqual(states[stems[1]][0], "bad")
+            self.assertIn("24 fps", states[stems[1]][1])
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+
+_NRT_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<NonRealTimeMeta xmlns="urn:schemas-professionalDisc:nonRealTimeMeta:ver.2.30">
+  <Duration value="244"/>
+  <VideoFormat>
+    <VideoFrame videoCodec="F55_X-OCN_ST_8.6K_3:2" captureFps="23.98p" formatFps="23.98p"/>
+    <VideoLayout pixel="8640" numOfVerticalLine="5760" aspectRatio="3:2"/>
+  </VideoFormat>
+  <AudioFormat numOfChannel="4"/>
+  <Device manufacturer="Sony" modelName="MPC-3628"/>
+</NonRealTimeMeta>
+"""
+
+_FX6_NRT_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<NonRealTimeMeta xmlns="urn:schemas-professionalDisc:nonRealTimeMeta:ver.2.20">
+  <Duration value="1500"/>
+  <VideoFormat>
+    <VideoFrame videoCodec="AVC_3840_2160_HP@L51" captureFps="25p" formatFps="25p"/>
+  </VideoFormat>
+  <AudioFormat numOfChannel="4"/>
+</NonRealTimeMeta>
+"""
+
+
+def _mediapro(materials):
+    rows = "".join(
+        f'<Material uri="./Clip/{stem}/{stem}.mxf" type="MXF" dur="{dur}" fps="{fps}" '
+        f'ch="{ch}" videoType="F55_X-OCN_ST_8.6K_3:2"/>'
+        for stem, dur, fps, ch in materials)
+    return ('<?xml version="1.0" encoding="UTF-8"?>'
+            '<MediaProfile xmlns="http://xmlns.sony.net/pro/metadata/mediaprofile">'
+            f'<Contents>{rows}</Contents></MediaProfile>')
+
+
+class SidecarMetadataTests(unittest.TestCase):
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp(prefix="ptx_sidecar_"))
+
+    def tearDown(self):
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def _venice(self, stems, with_m01=True, with_mediapro=True):
+        card = self.d / "A999CL77"
+        paths = []
+        for stem in stems:
+            folder = card / "Clip" / stem
+            folder.mkdir(parents=True)
+            (folder / f"{stem}.mxf").write_bytes(b"\x06\x0e\x2b\x34" + b"\x00" * 64)
+            if with_m01:
+                (folder / f"{stem}M01.xml").write_text(_NRT_XML)
+            paths.append(folder / f"{stem}.mxf")
+        if with_mediapro:
+            (card / "MEDIAPRO.xml").write_text(
+                _mediapro([(s, 204, "23.98p", 4) for s in stems]))
+        return paths
+
+    def test_parse_sony_fps(self):
+        cases = {"23.98p": 23.976, "29.97p": 29.97, "59.94p": 59.94, "24p": 24.0,
+                 "25p": 25.0, "50p": 50.0, "60p": 60.0, "47.95p": 47.952,
+                 "59.94i": 29.97, "50i": 25.0}
+        for text, want in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(parse_sony_fps(text), want)
+        for bad in ("", None, "fast", "0p"):
+            self.assertIsNone(parse_sony_fps(bad))
+
+    def test_codec_labels(self):
+        self.assertEqual(sony_codec_label("F55_X-OCN_ST_8.6K_3:2"), "X-OCN ST")
+        self.assertEqual(sony_codec_label("F55_X-OCN_LT_8.6K_17:9"), "X-OCN LT")
+        self.assertEqual(sony_codec_label("AVC_3840_2160_HP@L51"), "H.264")
+        self.assertEqual(sony_codec_label("HEVC_3840_2160_M10@L51"), "H.265")
+        self.assertIsNone(sony_codec_label(""))
+
+    def test_sony_m01(self):
+        clip = self._venice(["A999C001_220101FH"], with_mediapro=False)[0]
+        m = probe_sidecar_metadata(clip)
+        self.assertEqual((m.width, m.height, m.fps, m.codec, m.audio_channels),
+                         (8640, 5760, 23.976, "X-OCN ST", 4))
+        self.assertAlmostEqual(m.duration_sec, 244 / 23.976, places=6)
+
+    def test_sony_m01_raster_from_codec(self):
+        folder = self.d / "XDROOT"
+        folder.mkdir()
+        clip = folder / "C0001.MXF"
+        clip.write_bytes(b"x")
+        (folder / "C0001M01.XML").write_text(_FX6_NRT_XML)
+        m = probe_sidecar_metadata(clip)
+        self.assertEqual((m.width, m.height, m.fps, m.codec, m.audio_channels),
+                         (3840, 2160, 25.0, "H.264", 4))
+        self.assertAlmostEqual(m.duration_sec, 60.0)
+
+    def test_mediapro_only_and_cached_once_per_card(self):
+        stems = ["A999C001_220101FH", "A999C002_220101G6"]
+        clips = self._venice(stems, with_m01=False)
+        ctx = {}
+        metas = [probe_sidecar_metadata(c, context=ctx) for c in clips]
+        for m in metas:
+            self.assertEqual((m.width, m.height, m.fps, m.codec, m.audio_channels),
+                             (8640, 5760, 23.976, "X-OCN ST", 4))
+            self.assertAlmostEqual(m.duration_sec, 204 / 23.976, places=6)
+        cache = ctx["_sidecar_mediapro_cache"]
+        card = str(self.d / "A999CL77")
+        self.assertIn(card, cache)
+        self.assertEqual(len(cache[card]), 2)
+        # A second lookup reuses the parsed table (file gone, still answers).
+        (self.d / "A999CL77" / "MEDIAPRO.xml").unlink()
+        self.assertIsNotNone(probe_sidecar_metadata(clips[0], context=ctx))
+        self.assertIsNone(probe_sidecar_metadata(clips[0], context={}))
+
+    def test_canon_newsml(self):
+        clip = self.d / "A001C001_261110AB_CANON.MXF"
+        clip.write_bytes(b"x")
+        clip.with_suffix(".XML").write_text(
+            '<?xml version="1.0"?><newsMessage xmlns="http://iptc.org/std/nar/2006-10-01/">'
+            '<itemSet><newsItem><contentSet>'
+            '<remoteContent href="A001C001_261110AB_CANON_Proxy.MP4" rendition="rnd:lowRes" '
+            'width="1920" height="1080" videoframerate="23.976" duration="10"/>'
+            '<remoteContent href="A001C001_261110AB_CANON.MXF" rendition="rnd:highRes" '
+            'width="4096" height="2160" videoframerate="23.976" duration="1200" '
+            'durationunit="timeUnit:editUnit" audiochannels="4" videocodec="XF-AVC"/>'
+            '</contentSet></newsItem></itemSet></newsMessage>')
+        m = probe_sidecar_metadata(clip)
+        self.assertEqual((m.width, m.height, m.fps, m.audio_channels, m.codec),
+                         (4096, 2160, 23.976, 4, "XF-AVC"))
+        self.assertAlmostEqual(m.duration_sec, 1200 / 23.976, places=6)
+
+    def test_canon_video_audio_elements(self):
+        clip = self.d / "B001C002.MXF"
+        clip.write_bytes(b"x")
+        clip.with_suffix(".xml").write_text(
+            '<clip><video><width>3840</width><height>2160</height>'
+            '<frameRate>25</frameRate></video><audio channels="2"/></clip>')
+        m = probe_sidecar_metadata(clip)
+        self.assertEqual((m.width, m.height, m.fps, m.audio_channels), (3840, 2160, 25.0, 2))
+
+    def test_never_raises_on_junk(self):
+        clip = self.d / "C0001.MXF"
+        clip.write_bytes(b"x")
+        self.assertIsNone(probe_sidecar_metadata(clip))
+        (self.d / "C0001M01.XML").write_text("<NonRealTimeMeta><Duration value=")
+        (self.d / "C0001.XML").write_text('<!DOCTYPE x [<!ENTITY a "aaaa">]><x>&a;</x>')
+        self.assertIsNone(probe_sidecar_metadata(clip))
+        self.assertIsNone(probe_sidecar_metadata(self.d / "nope" / "x.mxf"))
+        # The real C400 NewsML (no technical attributes) reads as nothing.
+        clip2 = self.d / "D_0001C001.MXF"
+        clip2.write_bytes(b"x")
+        clip2.with_suffix(".XML").write_text(fx._canon_newsml_xml())
+        self.assertIsNone(probe_sidecar_metadata(clip2))
+
+    def test_scan_fills_mxf_metadata(self):
+        self._venice(["A999C001_220101FH", "A999C002_220101G6"])
+        cards = scan_input_folder(str(self.d))
+        clips = [c for card in cards for c in card.clips]
+        self.assertEqual(len(clips), 2, [c.filename for c in clips])
+        for c in clips:
+            self.assertEqual((c.width, c.height, c.fps, c.audio_channels),
+                             (8640, 5760, 23.976, 4))
+            self.assertAlmostEqual(c.duration_sec, 244 / 23.976, places=6)
+
+
 if __name__ == "__main__":
     unittest.main()

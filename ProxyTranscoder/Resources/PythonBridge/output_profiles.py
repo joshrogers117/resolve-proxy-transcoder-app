@@ -142,9 +142,22 @@ MIN_CUSTOM_DIM = 64
 MAX_CUSTOM_DIM = 8192
 AUDIO_CODECS = ("auto", "aac", "lpcm")
 # same_as_source: leave Resolve's clip audio mapping alone; mono_tracks: every
-# embedded channel on its own mono track (Premiere-safe); stereo: one stereo
-# track from ch 1-2; none: no audio (ExportAudio off).
-AUDIO_CHANNEL_MODES = ("same_as_source", "mono_tracks", "stereo", "none")
+# embedded channel on its own mono track (Premiere-safe); ch1_2_mono: only
+# channels 1 and 2, each on its own mono track (drops the empty scratch
+# channels 3-8 many cinema bodies record); stereo: one stereo track from
+# ch 1-2; none: no audio (ExportAudio off).
+AUDIO_CHANNEL_MODES = ("same_as_source", "mono_tracks", "ch1_2_mono", "stereo", "none")
+# Modes that rewrite each clip's Resolve audio mapping before the timeline.
+MAPPED_AUDIO_CHANNEL_MODES = frozenset({"mono_tracks", "ch1_2_mono", "stereo"})
+# none: raw/log proxies (default). sidecar: the per-clip .cube a camera writes
+# beside the clip (Sony Venice/BURANO {stem}L01.cube). custom: one LUT file
+# chosen by the user, applied to every clip.
+LUT_MODES = ("none", "sidecar", "custom")
+LUT_EXTENSIONS = (".cube", ".3dl", ".ilut", ".olut")
+MAX_LUT_PATH = 512
+# fit: scale into the box keeping the source aspect (Premiere attaches the
+# proxy). pad: render the exact box size, letterboxed/pillarboxed (dailies).
+SCALE_MODES = ("fit", "pad")
 AUDIO_BIT_DEPTHS = (0, 16, 24)          # 0 = Resolve's default
 AUDIO_SAMPLE_RATES = (0, 44100, 48000)  # 0 = Resolve's default
 DATA_BURN_IN_VALUES = ("", "None", "Same as project")
@@ -183,6 +196,24 @@ class OutputProfile:
     data_burn_in: str = ""      # "" = leave alone | "None" | "Same as project"
     color_space_tag: str = ""   # "" = leave alone, else a Resolve tag name
     gamma_tag: str = ""
+    # v3 fields, defaults again = old behaviour.
+    lut_mode: str = "none"      # see LUT_MODES
+    lut_path: str = ""          # lut_mode == "custom" only
+    scale_mode: str = "fit"     # see SCALE_MODES
+
+    @property
+    def applies_lut(self) -> bool:
+        return self.lut_mode in ("sidecar", "custom")
+
+    @property
+    def pads_to_box(self) -> bool:
+        """True when scale_mode 'pad' actually changes the frame: a fit box
+        with both dimensions (fit_1080p / fit_720p / custom W x H)."""
+        if self.scale_mode != "pad":
+            return False
+        if self.resolution in FIT_BOXES:
+            return True
+        return self.resolution == "custom" and bool(self.max_width and self.max_height)
 
     @property
     def renames_output(self) -> bool:
@@ -320,6 +351,15 @@ def normalize_profile(data: dict, *, builtin: bool = False) -> OutputProfile:
     color_tag = _resolve_tag(data.get("color_space_tag"), name, "color space tag")
     gamma_tag = _resolve_tag(data.get("gamma_tag"), name, "gamma tag")
 
+    lut_mode = str(data.get("lut_mode") or "none")
+    if lut_mode not in LUT_MODES:
+        raise ProfileError(f"{name}: LUT must be one of {', '.join(LUT_MODES)}.")
+    lut_path = _lut_path(data.get("lut_path"), name) if lut_mode == "custom" else ""
+
+    scale_mode = str(data.get("scale_mode") or "fit")
+    if scale_mode not in SCALE_MODES:
+        raise ProfileError(f"{name}: scaling must be one of {', '.join(SCALE_MODES)}.")
+
     return OutputProfile(
         id=pid, name=name, format=fmt, codec=codec, codec_label=codec_label,
         bitrate_mode=mode, bitrate_kbps=kbps,
@@ -330,7 +370,48 @@ def normalize_profile(data: dict, *, builtin: bool = False) -> OutputProfile:
         audio_sample_rate=sample_rate,
         filename_prefix=prefix, filename_suffix=suffix,
         data_burn_in=burn_in, color_space_tag=color_tag, gamma_tag=gamma_tag,
+        lut_mode=lut_mode, lut_path=lut_path, scale_mode=scale_mode,
     )
+
+
+def _lut_path(value, name: str) -> str:
+    """A custom LUT file path: non-empty, a LUT extension, no control
+    characters, at most MAX_LUT_PATH. Existence is checked at render time
+    (the file may live on a drive that isn't mounted while editing)."""
+    text = "" if value is None else str(value).strip()
+    if not text:
+        raise ProfileError(f"{name}: choose a LUT file for the custom LUT.")
+    if _CONTROL_RE.search(text):
+        raise ProfileError(f"{name}: the LUT path has characters that aren't allowed.")
+    if len(text) > MAX_LUT_PATH:
+        raise ProfileError(f"{name}: the LUT path is longer than {MAX_LUT_PATH} characters.")
+    if not text.casefold().endswith(LUT_EXTENSIONS):
+        raise ProfileError(
+            f"{name}: the LUT must be a {', '.join(LUT_EXTENSIONS)} file.")
+    return text
+
+
+def find_sidecar_lut(clip_path) -> Optional[Path]:
+    """The camera's per-clip LUT beside a clip: a '{stem}*.cube' file in the
+    clip's folder, matched case-insensitively (Sony Venice 2 writes
+    A999C001_220101FHL01.cube next to A999C001_220101FH.mxf). Sorted by name
+    so the choice is deterministic; None when there isn't one or the folder
+    can't be read."""
+    try:
+        p = Path(clip_path)
+        stem = p.stem.casefold()
+        if not stem:
+            return None
+        hits = sorted(
+            (e for e in p.parent.iterdir()
+             if e.name.casefold().startswith(stem)
+             and e.suffix.casefold() == ".cube"
+             and not e.name.startswith(".")
+             and e.is_file()),
+            key=lambda e: e.name.casefold())
+    except OSError:
+        return None
+    return hits[0] if hits else None
 
 
 def _int_field(data: dict, key: str, name: str, label: str) -> int:
@@ -467,7 +548,9 @@ def output_dimensions(profile: OutputProfile, width: int, height: int) -> Tuple[
 
     source: unchanged. half/quarter: divided, rounded to even. fit_1080p /
     fit_720p / custom: scaled DOWN to fit the box (never up: a source already
-    inside the box is left as it is), rounded to even, never below 2."""
+    inside the box is left as it is), rounded to even, never below 2.
+    scale_mode 'pad' with a W x H box: exactly the box (the picture is fit
+    inside it with bars), unless the source already fits inside it."""
     w, h = int(width or 0), int(height or 0)
     if not w or not h or profile.resolution == "source":
         return w, h
@@ -475,6 +558,13 @@ def output_dimensions(profile: OutputProfile, width: int, height: int) -> Tuple[
         div = RESOLUTIONS[profile.resolution]
         return _even(w / div), _even(h / div)
     box_w, box_h = _fit_box(profile)
+    if profile.pads_to_box:
+        # Exact box frame (letterboxed/pillarboxed by Resolve's scale-to-fit),
+        # never larger than the source in both directions: a source already
+        # inside the box keeps its own size.
+        if w <= box_w and h <= box_h:
+            return w, h
+        return box_w, box_h
     scale = min(box_w / w if box_w else 1.0, box_h / h if box_h else 1.0, 1.0)
     if scale >= 1.0:
         return w, h
@@ -538,8 +628,10 @@ def build_audio_mapping(mode: str, embedded_channels: int) -> Optional[dict]:
     or None to leave the clip's mapping alone.
 
     mono_tracks: channel i -> its own mono track i (1..N), so Premiere sees
-    discrete channels. stereo: one stereo track from ch 1-2 (ch 1 twice for a
-    mono source). Anything else, or a clip with no audio: None."""
+    discrete channels. ch1_2_mono: channels 1 and 2 only, each its own mono
+    track (one track for a mono source). stereo: one stereo track from ch 1-2
+    (ch 1 twice for a mono source). Anything else, or a clip with no audio:
+    None."""
     try:
         n = int(embedded_channels or 0)
     except (TypeError, ValueError):
@@ -550,6 +642,10 @@ def build_audio_mapping(mode: str, embedded_channels: int) -> Optional[dict]:
         return {"track_mapping": {
             str(i): {"channel_idx": [i], "mute": False, "type": "mono"}
             for i in range(1, n + 1)}}
+    if mode == "ch1_2_mono":
+        return {"track_mapping": {
+            str(i): {"channel_idx": [i], "mute": False, "type": "mono"}
+            for i in range(1, min(n, 2) + 1)}}
     if mode == "stereo":
         return {"track_mapping": {
             "1": {"channel_idx": [1, 2] if n >= 2 else [1, 1],
@@ -561,10 +657,13 @@ def _raster_text(profile: OutputProfile) -> str:
     fixed = {"source": "source size", "half": "half size", "quarter": "quarter size",
              "fit_1080p": "fit 1080p", "fit_720p": "fit 720p"}
     if profile.resolution in fixed:
-        return fixed[profile.resolution]
+        text = fixed[profile.resolution]
+        if profile.pads_to_box:
+            text = text.replace("fit ", "pad ")
+        return text
     w, h = profile.max_width, profile.max_height
     if w and h:
-        return f"fit {w}x{h}"
+        return f"{'pad' if profile.pads_to_box else 'fit'} {w}x{h}"
     return f"max {w} wide" if w else f"max {h} high"
 
 
@@ -594,8 +693,14 @@ def describe(profile: OutputProfile, format_label: str = "", codec_label: str = 
         parts.append(text)
         if profile.audio_channel_mode == "mono_tracks":
             parts.append("mono tracks")
+        elif profile.audio_channel_mode == "ch1_2_mono":
+            parts.append("ch 1-2 mono")
         elif profile.audio_channel_mode == "stereo":
             parts.append("stereo")
+    if profile.lut_mode == "sidecar":
+        parts.append("Sidecar LUT")
+    elif profile.lut_mode == "custom":
+        parts.append(f"LUT: {os.path.basename(profile.lut_path) or profile.lut_path}")
     if profile.renames_output:
         parts.append(f"{profile.filename_prefix}<clip>{profile.filename_suffix}")
     return " · ".join(parts)
@@ -913,6 +1018,8 @@ def estimate_output_gb(profile: OutputProfile, clips: Sequence,
         ch = getattr(c, "audio_channels", None) or _FALLBACK_CHANNELS
         if profile.audio_channel_mode == "stereo":
             ch = 2
+        elif profile.audio_channel_mode == "ch1_2_mono":
+            ch = min(ch, 2)
         out_w, out_h = output_dimensions(profile, w, h)
         kbps = video_kbps_estimate(resolved, out_w, out_h, fps) + per_ch * ch
         total_bits += kbps * 1000 * dur

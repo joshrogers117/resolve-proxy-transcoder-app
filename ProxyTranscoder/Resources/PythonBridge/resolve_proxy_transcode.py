@@ -59,7 +59,12 @@ from detectors import (
 
 # Local container metadata (resolution / fps / codec / audio) read at scan time
 # without Resolve (see media_probe.py)
-from media_probe import probe_media_metadata, PROBE_EXTENSIONS
+from media_probe import (
+    probe_media_metadata,
+    probe_sidecar_metadata,
+    PROBE_EXTENSIONS,
+    SIDECAR_PROBE_EXTENSIONS,
+)
 
 # Render format / codec / bitrate profiles (see output_profiles.py)
 from output_profiles import (
@@ -69,17 +74,20 @@ from output_profiles import (
     ProfileUnverifiable,
     apply_to_project as _apply_output_profile,
     auto_bitrate_kbps,
+    MAPPED_AUDIO_CHANNEL_MODES,
     build_audio_mapping,
     default_profile,
     estimate_output_gb,
     expected_proxy_stem,
+    find_sidecar_lut,
+    output_dimensions,
     resolve_for_project as _resolve_profile_for_project,
     static_resolution as _static_profile_resolution,
     with_fixed_bitrate,
 )
 
 # Is a proxy file finished, and how long is it? (see proxy_verify.py)
-from proxy_verify import probe_proxy, duration_matches
+from proxy_verify import probe_proxy, duration_matches, fps_matches
 
 # ============================================================================
 # LOGGING
@@ -690,11 +698,15 @@ def _is_unidentified_card(card: "CardInfo") -> bool:
             and card.camera_label in (UNIDENTIFIED_LABEL, UNIDENTIFIED_CAMERA_TYPE))
 
 
-def _apply_probe_metadata(clip: "MediaClip") -> None:
+def _apply_probe_metadata(clip: "MediaClip", context: Optional[dict] = None) -> None:
     """Fill a clip's resolution / fps / duration / codec / audio channels from
-    its container header (no Resolve). Fields the probe can't read stay None;
+    its container header (no Resolve), or, for MXF / CRM clips, from the
+    camera's XML sidecars (Sony M01 / MEDIAPRO, Canon NewsML; MEDIAPRO parsed
+    once per card through `context`). Fields nothing can read stay None;
     preflight's Resolve read may still fill or refine them."""
     meta = probe_media_metadata(clip.path)
+    if meta is None and clip.extension in SIDECAR_PROBE_EXTENSIONS:
+        meta = probe_sidecar_metadata(clip.path, context=context)
     if meta is None:
         return
     for attr in ("width", "height", "fps", "duration_sec", "codec", "audio_channels"):
@@ -879,8 +891,8 @@ def scan_input_folder(input_path: str) -> List[CardInfo]:
             detection_candidates=list(getattr(detection, "candidates", []) or []),
             conflict_reason=getattr(detection, "conflict_reason", None),
         )
-        if clip.extension in PROBE_EXTENSIONS:
-            _apply_probe_metadata(clip)
+        if clip.extension in PROBE_EXTENSIONS or clip.extension in SIDECAR_PROBE_EXTENSIONS:
+            _apply_probe_metadata(clip, detection_context)
 
         # Group by (camera_type, card_id, card_folder) to prevent offload collisions
         composite_key = f"{cam_type}_{card_id}_{card_folder}"
@@ -1261,7 +1273,9 @@ def _proxy_problem(path: Path, clip: MediaClip, size: Optional[int] = None,
     In order: non-trivial size (#48 #77), not genuinely older than its source
     (HOLE 5, with camera clock skew tolerance), a finished container
     (proxy_verify: QuickTime moov/mdat/video track, MXF footer), and, when the
-    source length is known (after preflight), the same length. Problems read
+    source length is known (after preflight), the same length and, when
+    both rates are known, the same frame rate (24 never passes for 23.976).
+    Problems read
     after the file name: "A001C003.mov is cut short: ..."."""
     try:
         if size is None or mtime is None:
@@ -1288,6 +1302,8 @@ def _proxy_problem(path: Path, clip: MediaClip, size: Optional[int] = None,
     if not duration_matches(probe.duration_sec, clip.duration_sec, clip.fps):
         return (f"is {probe.duration_sec:.1f} s long but the source is "
                 f"{clip.duration_sec:.1f} s")
+    if not fps_matches(probe.fps, clip.fps):
+        return f"is {probe.fps:g} fps but the source is {clip.fps:g} fps"
     return None
 
 
@@ -5268,9 +5284,9 @@ def _embedded_audio_channels(item, fallback: int) -> int:
 def _apply_audio_mapping(items, mode: str, fallback_channels: int) -> List[str]:
     """Set each imported clip's audio mapping for the profile's channel mode,
     BEFORE its timeline is made (the timeline's tracks follow the mapping).
-    Only for mono_tracks / stereo; same_as_source leaves Resolve's mapping
-    alone. Returns warnings; never raises."""
-    if mode not in ("mono_tracks", "stereo"):
+    Only for mono_tracks / ch1_2_mono / stereo; same_as_source leaves
+    Resolve's mapping alone. Returns warnings; never raises."""
+    if mode not in MAPPED_AUDIO_CHANNEL_MODES:
         return []
     unsupported = 0
     refused: List[str] = []
@@ -5289,7 +5305,8 @@ def _apply_audio_mapping(items, mode: str, fallback_channels: int) -> List[str]:
             ok = False
         if not ok:
             refused.append(_item_name(item))
-    label = "mono tracks" if mode == "mono_tracks" else "stereo"
+    label = {"mono_tracks": "mono tracks", "ch1_2_mono": "ch 1-2 mono tracks"}.get(
+        mode, "stereo")
     warnings = []
     if unsupported:
         warnings.append(f"This Resolve can't set clip audio mapping from a script, so "
@@ -5300,6 +5317,125 @@ def _apply_audio_mapping(items, mode: str, fallback_channels: int) -> List[str]:
         warnings.append(f"Resolve refused the {label} audio mapping for "
                         f"{', '.join(refused[:3])}{more}; those kept their source layout.")
     return warnings
+
+
+def _timeline_item_path(item) -> Optional[str]:
+    """Source file path of a timeline item (its media pool clip's
+    'File Path'), or None."""
+    try:
+        mpi = item.GetMediaPoolItem()
+        path = mpi.GetClipProperty("File Path") if mpi else None
+    except Exception:
+        return None
+    if isinstance(path, dict):   # some Resolve builds return {prop: value}
+        path = path.get("File Path")
+    return str(path) if path else None
+
+
+def _set_item_lut(item, lut_path: str) -> bool:
+    """LUT on node 1 of a timeline item's grade. Resolve 21's canonical call
+    is Graph.SetLUT(nodeIndex, lutPath) via TimelineItem.GetNodeGraph();
+    TimelineItem.SetLUT(nodeIndex, lutPath) is the deprecated form, tried as
+    a fallback for older Resolves. Never raises."""
+    getter = getattr(item, "GetNodeGraph", None)
+    if callable(getter):
+        try:
+            graph = getter()
+            if graph is not None and graph.SetLUT(1, lut_path):
+                return True
+        except Exception as e:
+            log.debug(f"Graph.SetLUT failed for {_item_name(item)}: {e}")
+    setter = getattr(item, "SetLUT", None)
+    if callable(setter):
+        try:
+            return bool(setter(1, lut_path))
+        except Exception as e:
+            log.debug(f"TimelineItem.SetLUT failed for {_item_name(item)}: {e}")
+    return False
+
+
+def _names_text(names: List[str]) -> str:
+    more = f" (and {len(names) - 3} more)" if len(names) > 3 else ""
+    return f"{', '.join(names[:3])}{more}"
+
+
+def _apply_luts(project, timeline, profile: OutputProfile) -> List[str]:
+    """Put the profile's viewing LUT on every clip of the timeline's first
+    video track: the per-clip camera .cube beside each source (sidecar) or
+    one user-chosen file (custom). Returns warnings; never raises, and a LUT
+    problem never stops the job (the proxy renders without that LUT)."""
+    if not profile.applies_lut:
+        return []
+    warnings: List[str] = []
+    custom = None
+    if profile.lut_mode == "custom":
+        custom = profile.lut_path
+        if not custom or not os.path.isfile(custom):
+            return [f"The custom LUT {custom or '(none)'} wasn't found, so these "
+                    "proxies were rendered without a LUT."]
+    # Resolve only applies LUTs it has discovered; harmless when it has.
+    refresher = getattr(project, "RefreshLUTList", None)
+    if callable(refresher):
+        try:
+            refresher()
+        except Exception as e:
+            log.debug(f"RefreshLUTList failed: {e}")
+    try:
+        items = list(timeline.GetItemListInTrack("video", 1) or [])
+    except Exception as e:
+        return [f"Couldn't read the timeline's clips to apply the LUT ({e}); "
+                "rendered without a LUT."]
+    no_sidecar: List[str] = []
+    refused: List[str] = []
+    for item in items:
+        lut = custom
+        if lut is None:
+            src = _timeline_item_path(item)
+            found = find_sidecar_lut(src) if src else None
+            if found is None:
+                no_sidecar.append(Path(src).name if src else _item_name(item))
+                continue
+            lut = str(found)
+        if not _set_item_lut(item, lut):
+            refused.append(f"{_item_name(item)} ({os.path.basename(lut)})")
+    if no_sidecar:
+        warnings.append(f"No sidecar .cube LUT beside {_names_text(no_sidecar)}; "
+                        "rendered without a LUT.")
+    if refused:
+        warnings.append(f"Resolve refused the LUT for {_names_text(refused)}; "
+                        "rendered without it.")
+    return warnings
+
+
+def _aspect_differs(a_w: int, a_h: int, b_w: int, b_h: int) -> bool:
+    if not (a_w and a_h and b_w and b_h):
+        return True    # unknown: assume it does, so bars beat a stretch
+    return abs(a_w / a_h - b_w / b_h) > 0.005
+
+
+def _apply_pad_scaling(project, timeline, profile: OutputProfile,
+                       width: int, height: int) -> List[str]:
+    """scale_mode 'pad': the proxy is the exact box size with the whole
+    picture fit inside it (letterbox/pillarbox, no crop, no stretch). The
+    timeline is the source size and the render is the box size, so Resolve's
+    mismatched-resolution behaviour decides how the picture lands in the
+    frame: 'scaleToFit' ("Scale entire image to fit") for both input and
+    output scaling. Only when the box's aspect differs from the source's.
+    Returns warnings; never raises."""
+    if not profile.pads_to_box:
+        return []
+    out_w, out_h = output_dimensions(profile, width, height)
+    if not _aspect_differs(width, height, out_w, out_h):
+        return []
+    ok = True
+    for key in ("timelineInputResMismatchBehavior", "timelineOutputResMismatchBehavior"):
+        if not (_set_setting(timeline, key, "scaleToFit")
+                or _set_setting(project, key, "scaleToFit")):
+            ok = False
+    if ok:
+        return []
+    return [f"Resolve didn't take 'scale entire image to fit' for the {out_w}x{out_h} "
+            "padded frame; check the proxies for cropping or stretching."]
 
 
 def _open_render_project(pm, project_mode: str):
@@ -5548,6 +5684,15 @@ def render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
                 timeline_frames[tl_name] = total
         except Exception as e:
             log.warning(f"  Could not get frame count for '{tl_name}': {e}")
+
+        # Viewing LUT (sidecar / custom) and exact-frame padding, both on the
+        # filled timeline before the job is queued. Non-fatal: problems are
+        # result warnings, the proxy still renders.
+        for w in (_apply_luts(project, timeline, profile)
+                  + _apply_pad_scaling(project, timeline, profile,
+                                       spec.width, spec.height)):
+            result.warnings.append(w)
+            log.warning(f"  {spec.timeline_name}: {w}")
 
         # Output directory: the finalized, card-scoped proxy dir for the actual
         # output_mode (set by _finalize_spec_proxy_dirs above). This MUST match

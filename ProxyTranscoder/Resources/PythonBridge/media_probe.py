@@ -12,14 +12,26 @@ never read, and only the few small atoms that describe tracks are loaded
 ``probe_media_metadata`` never raises for a bad file: a truncated, corrupt or
 non-QuickTime file returns None (nothing usable) or a MediaMetadata with only
 the fields it could read. Callers treat every field as optional.
+
+``probe_sidecar_metadata`` does the same for clips whose container isn't read
+here (MXF, Canon CRM) from the small XML sidecars cameras write beside them:
+Sony's per-clip NonRealTimeMeta ``{stem}M01.XML``, Sony's card-level
+``MEDIAPRO.XML`` (parsed once per card through a caller-supplied cache) and
+Canon's per-clip NewsML ``{stem}.XML``. Resolve's own read at preflight stays
+authoritative; this only lets the scan show size / rate / length right away.
 """
 
 import os
+import re
 import struct
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from typing import Iterator, List, Optional, Tuple
+from pathlib import Path
+from typing import Dict, Iterator, List, Optional, Tuple
 
 PROBE_EXTENSIONS = frozenset({".mov", ".mp4", ".m4v"})
+# Clips whose metadata may come from an XML sidecar instead of the container.
+SIDECAR_PROBE_EXTENSIONS = frozenset({".mxf", ".crm"})
 
 _MAX_TOP_LEVEL_ATOMS = 256
 _MAX_CHILD_ATOMS = 512
@@ -280,4 +292,327 @@ def probe_media_metadata(path) -> Optional[MediaMetadata]:
     try:
         return _probe_quicktime(str(path))
     except (OSError, ValueError, struct.error, IndexError):
+        return None
+
+
+
+# ---------------------------------------------------------------------------
+# XML sidecars (Sony NonRealTimeMeta / MEDIAPRO, Canon NewsML)
+# ---------------------------------------------------------------------------
+
+_MAX_CLIP_XML_BYTES = 512 * 1024        # per-clip sidecars are a few KB
+_MAX_MEDIAPRO_BYTES = 8 * 1024 * 1024   # one <Material> per clip on the card
+_MEDIAPRO_LEVELS = 3                    # Venice: card/Clip/<stem>/<stem>.mxf
+_MEDIAPRO_CACHE_KEY = "_sidecar_mediapro_cache"
+_MAX_SIDECAR_DIM = 16384
+
+# Sony videoType / videoCodec raster tokens whose size isn't spelled out.
+# Checked against a real Venice 2 card (M01 VideoLayout 8640 x 5760).
+_SONY_RASTER_TOKENS = {
+    "8.6k_3:2": (8640, 5760),
+}
+
+
+def _local(tag) -> str:
+    """Element/attribute name without its namespace, casefolded."""
+    tag = str(tag or "")
+    return tag.rsplit("}", 1)[-1].casefold()
+
+
+def _attrs(el) -> Dict[str, str]:
+    return {_local(k): str(v) for k, v in el.attrib.items()}
+
+
+def _parse_xml(path: Path, cap: int):
+    """Root element of a small XML file, or None (missing, too big, bad)."""
+    try:
+        if path.stat().st_size > cap:
+            return None
+        with open(path, "rb") as fh:
+            data = fh.read(cap + 1)
+        if len(data) > cap or b"<!ENTITY" in data:
+            return None   # never expand entities from an untrusted card
+        return ET.fromstring(data)
+    except (OSError, ET.ParseError, ValueError):
+        return None
+
+
+def _to_float(value) -> Optional[float]:
+    try:
+        v = float(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return v if v == v and v not in (float("inf"), float("-inf")) else None
+
+
+def _to_int(value) -> Optional[int]:
+    v = _to_float(value)
+    return int(v) if v is not None and v.is_integer() else None
+
+
+def parse_sony_fps(text) -> Optional[float]:
+    """Sony rate tokens: '23.98p' -> 23.976, '29.97p' -> 29.97, '24p' -> 24.0,
+    '59.94i' -> 29.97 (two fields a frame). None for anything else."""
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([pPiI]?)\s*", str(text or ""))
+    if not m:
+        return None
+    fps = float(m.group(1))
+    if m.group(2).lower() == "i":
+        fps /= 2.0
+    if not 0 < fps < 1000:
+        return None
+    for rate in _STANDARD_RATES:   # 23.98 -> 23.976, 47.95 -> 47.952 ...
+        if abs(fps - rate) <= 0.006:
+            return rate
+    return _snap_fps(fps)
+
+
+def _sony_raster(video_type: str) -> Tuple[Optional[int], Optional[int]]:
+    """(width, height) from a Sony videoCodec/videoType: '3840_2160' style
+    pairs, or a known token such as 8.6K_3:2."""
+    text = str(video_type or "")
+    m = re.search(r"(?<!\d)(\d{3,5})[_x](\d{3,5})(?!\d)", text)
+    if m:
+        w, h = int(m.group(1)), int(m.group(2))
+        if 0 < w <= _MAX_SIDECAR_DIM and 0 < h <= _MAX_SIDECAR_DIM:
+            return w, h
+    low = text.casefold()
+    for token, size in _SONY_RASTER_TOKENS.items():
+        if token in low:
+            return size
+    return None, None
+
+
+def sony_codec_label(video_type) -> Optional[str]:
+    """A readable codec from a Sony videoCodec/videoType:
+    'F55_X-OCN_ST_8.6K_3:2' -> 'X-OCN ST', 'AVC_3840_2160_HP@L51' -> 'H.264',
+    'HEVC_...' -> 'H.265', 'F55_RAW_...' -> 'RAW'. None when empty."""
+    text = str(video_type or "").strip()
+    if not text:
+        return None
+    up = text.upper()
+    m = re.search(r"X-?OCN[_ -]?(ST|LT|XT|STD)?", up)
+    if m:
+        return f"X-OCN {m.group(1)}" if m.group(1) else "X-OCN"
+    if "HEVC" in up:
+        return "H.265"
+    if "AVC" in up:
+        return "H.264"
+    if "PRORES" in up:
+        return "ProRes"
+    if "RAW" in up:
+        return "RAW"
+    cleaned = re.sub(r"[^A-Za-z0-9 ._:@+-]", "", text)[:40]
+    return cleaned or None
+
+
+def _sane_channels(n: Optional[int]) -> Optional[int]:
+    return n if n is not None and 0 <= n <= _MAX_AUDIO_CHANNELS else None
+
+
+def _sane_dims(w, h) -> Tuple[Optional[int], Optional[int]]:
+    if w and h and 0 < w <= _MAX_SIDECAR_DIM and 0 < h <= _MAX_SIDECAR_DIM:
+        return w, h
+    return None, None
+
+
+def _find_child_file(folder: Path, names) -> Optional[Path]:
+    for name in names:
+        candidate = folder / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _sony_nrt_metadata(clip: Path) -> Optional[MediaMetadata]:
+    """Sony per-clip NonRealTimeMeta {stem}M01.XML."""
+    xml = _find_child_file(clip.parent, (f"{clip.stem}M01.XML", f"{clip.stem}M01.xml"))
+    root = _parse_xml(xml, _MAX_CLIP_XML_BYTES) if xml else None
+    if root is None or _local(root.tag) != "nonrealtimemeta":
+        return None
+    meta = MediaMetadata()
+    frames = None
+    width = height = None
+    for el in root.iter():
+        name = _local(el.tag)
+        a = _attrs(el)
+        if name == "duration" and frames is None:
+            frames = _to_int(a.get("value"))
+        elif name == "videoframe":
+            meta.fps = parse_sony_fps(a.get("formatfps") or a.get("capturefps")) or meta.fps
+            codec = a.get("videocodec")
+            if codec:
+                meta.codec = sony_codec_label(codec)
+                if width is None:
+                    width, height = _sony_raster(codec)
+        elif name == "videolayout":
+            w, h = _to_int(a.get("pixel")), _to_int(a.get("numofverticalline"))
+            if w and h:
+                width, height = w, h
+        elif name == "audioformat":
+            meta.audio_channels = _sane_channels(_to_int(a.get("numofchannel")))
+    meta.width, meta.height = _sane_dims(width, height)
+    if frames and frames > 0 and meta.fps:
+        meta.duration_sec = frames / meta.fps
+    return None if meta.is_empty() else meta
+
+
+def _parse_mediapro(path: Path) -> Dict[str, Dict[str, str]]:
+    """{clip file name (casefolded): Material attributes} from MEDIAPRO.XML."""
+    root = _parse_xml(path, _MAX_MEDIAPRO_BYTES)
+    out: Dict[str, Dict[str, str]] = {}
+    if root is None or _local(root.tag) != "mediaprofile":
+        return out
+    for el in root.iter():
+        if _local(el.tag) != "material":
+            continue
+        a = _attrs(el)
+        uri = a.get("uri") or ""
+        name = uri.replace("\\", "/").rsplit("/", 1)[-1].casefold()
+        if name and name not in out:
+            out[name] = a
+    return out
+
+
+def _mediapro_entry(clip: Path, context: Optional[dict]) -> Optional[Dict[str, str]]:
+    """The MEDIAPRO.XML <Material> for this clip, from the nearest MEDIAPRO
+    within _MEDIAPRO_LEVELS folders up. Parsed once per folder (cache in
+    `context`), not once per clip."""
+    cache = None
+    if context is not None:
+        cache = context.setdefault(_MEDIAPRO_CACHE_KEY, {})
+    folder = clip.parent
+    for _ in range(_MEDIAPRO_LEVELS):
+        key = str(folder)
+        if cache is not None and key in cache:
+            table = cache[key]
+        else:
+            mp = _find_child_file(folder, ("MEDIAPRO.XML", "MEDIAPRO.xml", "mediapro.xml"))
+            table = _parse_mediapro(mp) if mp else None
+            if cache is not None:
+                cache[key] = table
+        if table is not None:
+            return table.get(clip.name.casefold())
+        if folder.parent == folder:
+            break
+        folder = folder.parent
+    return None
+
+
+def _sony_mediapro_metadata(clip: Path, context: Optional[dict]) -> Optional[MediaMetadata]:
+    a = _mediapro_entry(clip, context)
+    if not a:
+        return None
+    meta = MediaMetadata()
+    meta.fps = parse_sony_fps(a.get("fps"))
+    video_type = a.get("videotype") or ""
+    meta.codec = sony_codec_label(video_type)
+    meta.width, meta.height = _sane_dims(*_sony_raster(video_type))
+    meta.audio_channels = _sane_channels(_to_int(a.get("ch")))
+    frames = _to_int(a.get("dur"))
+    if frames and frames > 0 and meta.fps:
+        meta.duration_sec = frames / meta.fps
+    return None if meta.is_empty() else meta
+
+
+_TIMECODE_RE = re.compile(r"^(\d{1,2}):(\d{2}):(\d{2})[:;.](\d{1,3})$")
+
+
+def _canon_duration(value: str, unit: str, fps: Optional[float]) -> Optional[float]:
+    value = str(value or "").strip()
+    if not value:
+        return None
+    m = _TIMECODE_RE.match(value)
+    if m:
+        if not fps:
+            return None
+        h, mi, sec, fr = (int(g) for g in m.groups())
+        return h * 3600 + mi * 60 + sec + fr / fps
+    v = _to_float(value)
+    if v is None or v <= 0:
+        return None
+    unit = unit.casefold()
+    if "editunit" in unit or "frame" in unit:
+        return v / fps if fps else None
+    if "millisec" in unit or unit.endswith(":ms"):
+        return v / 1000.0
+    return v   # NewsML-G2 default unit: seconds
+
+
+def _canon_newsml_metadata(clip: Path) -> Optional[MediaMetadata]:
+    """Canon per-clip NewsML(-G2) {stem}.XML: the main rendition's
+    remoteContent attributes (width, height, videoframerate, duration +
+    durationunit, audiochannels, videocodec), or <video>/<audio> elements."""
+    xml = _find_child_file(clip.parent, (f"{clip.stem}.XML", f"{clip.stem}.xml"))
+    root = _parse_xml(xml, _MAX_CLIP_XML_BYTES) if xml else None
+    if root is None:
+        return None
+    candidates = []
+    for el in root.iter():
+        name = _local(el.tag)
+        if name not in ("remotecontent", "video", "audio", "contentmeta"):
+            continue
+        a = _attrs(el)
+        # Children's text counts too: <video><width>3840</width>...</video>.
+        for child in list(el):
+            text = (child.text or "").strip()
+            if text and _local(child.tag) not in a:
+                a[_local(child.tag)] = text
+        rendition = (a.get("rendition") or "").casefold()
+        href = (a.get("href") or "").replace("\\", "/").rsplit("/", 1)[-1].casefold()
+        if "lowres" in rendition or (href and "proxy" in href and href != clip.name.casefold()):
+            continue   # the in-camera proxy's rendition, not this clip
+        rank = 0 if href == clip.name.casefold() else (1 if "highres" in rendition else 2)
+        candidates.append((rank, name, a))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda c: c[0])
+    meta = MediaMetadata()
+    duration = unit = None
+    for _rank, name, a in candidates:
+        if meta.fps is None:
+            meta.fps = parse_sony_fps(a.get("videoframerate") or a.get("framerate")
+                                      or a.get("frameratevalue"))
+        if meta.width is None:
+            meta.width, meta.height = _sane_dims(_to_int(a.get("width")),
+                                                 _to_int(a.get("height")))
+        if meta.audio_channels is None:
+            ch = a.get("audiochannels") or (a.get("channels") if name == "audio" else None)
+            meta.audio_channels = _sane_channels(_to_int(ch))
+        if meta.codec is None:
+            codec = a.get("videocodec") or (a.get("codec") if name == "video" else None)
+            if codec:
+                meta.codec = re.sub(r"[^A-Za-z0-9 ._:@+-]", "", codec)[:40] or None
+        if duration is None and a.get("duration"):
+            duration, unit = a.get("duration"), a.get("durationunit") or ""
+    if duration is not None:
+        meta.duration_sec = _canon_duration(duration, unit or "", meta.fps)
+    return None if meta.is_empty() else meta
+
+
+def _merge(into: Optional[MediaMetadata], other: Optional[MediaMetadata]) -> Optional[MediaMetadata]:
+    if into is None:
+        return other
+    if other is not None:
+        for attr in ("width", "height", "duration_sec", "fps", "codec", "audio_channels"):
+            if getattr(into, attr) is None and getattr(other, attr) is not None:
+                setattr(into, attr, getattr(other, attr))
+    return into
+
+
+def probe_sidecar_metadata(path, context: Optional[dict] = None) -> Optional[MediaMetadata]:
+    """Metadata from the XML sidecars a camera writes beside a clip: Sony
+    {stem}M01.XML first, gaps filled from the card's MEDIAPRO.XML (cached in
+    `context` per folder), then Canon's NewsML {stem}.XML. None when no
+    sidecar says anything. Never raises."""
+    try:
+        clip = Path(path)
+        meta = _sony_nrt_metadata(clip)
+        if meta is None or any(getattr(meta, a) is None for a in
+                               ("width", "fps", "duration_sec", "audio_channels")):
+            meta = _merge(meta, _sony_mediapro_metadata(clip, context))
+        if meta is None:
+            meta = _canon_newsml_metadata(clip)
+        return meta
+    except Exception:   # a sidecar must never break the scan
         return None
