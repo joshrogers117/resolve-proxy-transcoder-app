@@ -221,9 +221,10 @@ def _is_p2_companion_dir(path) -> bool:
 # holding DCIM/ is NOT one card, and DCIM/ itself is used as the card.
 _DCIM_CARD_ROOT_COMPANIONS = frozenset({
     "dcim", "nikon", "misc", "private", "xfvc", "canonmsc", "avf_info",
-    "nc_flst", "_reports",
+    "nc_flst", "_reports", "contents", "crm", "system volume information",
+    "lost.dir",
 })
-_CARD_ROOT_SIDECAR_MAX_BYTES = 1024 * 1024
+_EIGHT_DIGIT_DATE_RE = re.compile(r"^\d{8}$")
 
 
 def _ancestors_within(fp: Path, scan_root=None) -> List[Path]:
@@ -243,7 +244,8 @@ def _ancestors_within(fp: Path, scan_root=None) -> List[Path]:
 
 def _is_card_root_with_only_companions(folder: Path) -> bool:
     """folder holds only camera-card companions of its DCIM/: the known card
-    folders, hidden entries, *_Reports folders and small non-media files."""
+    folders, hidden entries, *_Reports folders and non-media files (a
+    firmware .bin or a big sidecar never disqualifies a real card root)."""
     media_exts = set(VIDEO_EXTENSIONS) | set(PHOTO_EXTENSIONS) | AUDIO_EXTENSIONS
     try:
         entries = list(os.scandir(folder))
@@ -264,12 +266,30 @@ def _is_card_root_with_only_companions(folder: Path) -> bool:
             return False
         if os.path.splitext(low)[1] in media_exts:
             return False
-        try:
-            if e.stat(follow_symlinks=False).st_size > _CARD_ROOT_SIDECAR_MAX_BYTES:
-                return False
-        except OSError:
-            return False
     return True
+
+
+def _is_organized_video_container(folder: Path) -> bool:
+    """folder is a level of an already-organized tree, never a card root:
+    `Videos/<camera>` itself, or `Videos/<camera>/<YYYYMMDD>`. Climbing into
+    it would plan a self-nested move on a re-run."""
+    if folder.parent.name.casefold() == "videos":
+        return True
+    return bool(_EIGHT_DIGIT_DATE_RE.match(folder.name)) and \
+        folder.parent.parent.name.casefold() == "videos"
+
+
+def _anchored_card_root(marker: Path, ancestors: List[Path]) -> str:
+    """Card folder for a clip inside `marker` (a DCIM/ or XFVC/ folder): the
+    folder holding it when that folder is strictly inside the scan, holds
+    only card companions and isn't an organized Videos/ level; else the
+    marker folder itself."""
+    card_root = marker.parent
+    if (card_root in ancestors
+            and not _is_organized_video_container(card_root)
+            and _is_card_root_with_only_companions(card_root)):
+        return str(card_root)
+    return str(marker)
 
 
 def _dcim_card_folder(fp: Path, scan_root=None) -> Optional[str]:
@@ -281,10 +301,7 @@ def _dcim_card_folder(fp: Path, scan_root=None) -> Optional[str]:
     dcim = next((p for p in ancestors if p.name.upper() == "DCIM"), None)
     if dcim is None:
         return None
-    card_root = dcim.parent
-    if card_root in ancestors and _is_card_root_with_only_companions(card_root):
-        return str(card_root)
-    return str(dcim)
+    return _anchored_card_root(dcim, ancestors)
 
 
 def _find_card_folder(file_path: str, cam_type: str, scan_root=None) -> str:
@@ -350,7 +367,7 @@ def _find_card_folder(file_path: str, cam_type: str, scan_root=None) -> str:
         ancestors = _ancestors_within(fp, scan_root)
         for parent in ancestors:
             if parent.name.upper() == "XFVC":
-                return str(parent.parent)
+                return _anchored_card_root(parent, ancestors)
         return str(fp.parent)
 
     if cam_type == "Nikon":
@@ -1957,14 +1974,18 @@ def _find_audio_folders(
         # ancestor when that ancestor's whole subtree is pure audio + sidecars;
         # otherwise we stop and keep the lower, pure level.
         card_root = audio_path
+        organized_recorder = None
         for parent in audio_path.parents:
             if parent == input_dir or not parent.is_relative_to(input_dir):
                 break
             # Already organized ({date}/Audio/{recorder}/{roll}): the roll is
             # the card; never climb into Audio/ or an Audio/{recorder} folder
             # holding every roll of that recorder.
-            if (parent.name.casefold() == "audio"
-                    or parent.parent.name.casefold() == "audio"):
+            if parent.name.casefold() == "audio":
+                break
+            if parent.parent.name.casefold() == "audio":
+                if parent == card_root.parent:
+                    organized_recorder = parent.name
                 break
             is_reel = bool(_SOUND_ROLL_PATTERN.match(parent.name)
                            or _REEL_PATTERN.match(parent.name)
@@ -2013,6 +2034,11 @@ def _find_audio_folders(
 
         # Extract metadata
         recorder = _detect_recorder_model(card_root)
+        # A roll already filed under Audio/{recorder}/ whose own name carries
+        # no recorder clue keeps the recorder folder it is filed under, so a
+        # re-run sees it in place instead of moving it to Unknown_Recorder.
+        if organized_recorder and (not recorder or recorder == "Unknown_Recorder"):
+            recorder = sanitize_label(organized_recorder, fallback="Unknown_Recorder")
         date = _extract_date_from_ancestors(card_root, scan_root=input_dir)
 
         # Fallback: check MHL files for offload date (written by the
@@ -2202,7 +2228,12 @@ def _find_photo_folders(
             # ignorable entry.)
             card_root = dcim_dir
             dcim_parent = dcim_dir.parent
-            organized_parent = dcim_parent.parent.name.casefold() == "photos"
+            # Already filed: Photos/{camera}/DCIM (standard / date_only) or
+            # Photos/{camera}/{YYYYMMDD}/DCIM (camera_first).
+            organized_parent = (
+                dcim_parent.parent.name.casefold() == "photos"
+                or (bool(_EIGHT_DIGIT_DATE_RE.match(dcim_parent.name))
+                    and dcim_parent.parent.parent.name.casefold() == "photos"))
             try:
                 other_entries = [
                     e for e in dcim_parent.iterdir()
@@ -3061,6 +3092,7 @@ def build_reorganize_plan(
         date, clip_date, ancestor_date = _select_card_date(card, card_path,
                                                            scan_root=input_dir)
         clock_reset = False
+        clock_reset_warning = None   # (date_warnings entry, warnings line)
 
         # Camera clock-reset check: a clip-filename date far from the dated
         # shoot-day folder the card sits in (Venice 2 cards stamped 220101
@@ -3074,7 +3106,7 @@ def build_reorganize_plan(
 
                 def _fmt(d):
                     return f"{d[:4]}-{d[4:6]}-{d[6:]}"
-                plan.date_warnings.append({
+                clock_reset_warning = ({
                     "source": card.card_folder,
                     "card_id": card.card_id,
                     "camera_label": card.camera_label,
@@ -3082,12 +3114,11 @@ def build_reorganize_plan(
                     "suggested_date": ancestor_date,
                     "reason": (f"Camera clock may be reset ({_fmt(clip_date)}) "
                                f"— folder date is {_fmt(ancestor_date)}"),
-                })
-                plan.warnings.append(
+                }, (
                     f"Card '{card.card_id}' ({card.camera_label}): clip dates "
                     f"say {_fmt(clip_date)} but it sits in a {_fmt(ancestor_date)} "
                     f"folder — camera clock may be reset. Set the date to "
-                    f"{_fmt(ancestor_date)} if that is the shoot day.")
+                    f"{_fmt(ancestor_date)} if that is the shoot day."))
 
         if getattr(card, "date_override_error", None):
             plan.blocked.append({
@@ -3148,6 +3179,13 @@ def build_reorganize_plan(
         if card_in_place:
             plan.already_organized_count += 1
             occupied_dests[_resolved_key(dest)] = str(card_path)
+
+        # Clock-reset advisory, unless the card is already filed under its
+        # folder date (a clean re-run on an organized tree says nothing).
+        if clock_reset_warning is not None and not (
+                card_in_place and date == ancestor_date):
+            plan.date_warnings.append(clock_reset_warning[0])
+            plan.warnings.append(clock_reset_warning[1])
 
         # SAFETY GATE (finding #67): never plan a move whose destination is
         # nested inside the source (or vice versa). This happens when the scanned
@@ -3414,6 +3452,21 @@ def build_reorganize_plan(
         if _paths_same(af["path"], dest):
             plan.already_organized_count += 1
             occupied_dests[_resolved_key(dest)] = af["path"]
+        elif _is_self_nested_move(audio_path, dest):
+            plan.blocked.append({
+                "source": af["path"],
+                "destination": str(dest),
+                "media_type": "audio",
+                "camera_model": recorder_model,
+                "reel": reel,
+                "date": date,
+                "reason": "self-nested move (destination is inside the source "
+                          "folder; choose a parent folder as the input instead)",
+            })
+            plan.warnings.append(
+                f"Audio folder '{audio_path.name}' was not moved (destination "
+                f"is inside it). Review manually.")
+            continue
         else:
             plan.moves.append(ReorgMove(
                 source=af["path"],
@@ -3471,6 +3524,23 @@ def build_reorganize_plan(
         if _paths_same(pf_info["path"], dest):
             plan.already_organized_count += 1
             occupied_dests[_resolved_key(dest)] = pf_info["path"]
+            continue
+        # Same gate as video cards (finding #67): never rename a folder
+        # into its own subtree.
+        if _is_self_nested_move(photo_path, dest):
+            plan.blocked.append({
+                "source": pf_info["path"],
+                "destination": str(dest),
+                "media_type": "photo",
+                "camera_model": camera_model,
+                "reel": photo_path.name,
+                "date": date,
+                "reason": "self-nested move (destination is inside the source "
+                          "folder; choose a parent folder as the input instead)",
+            })
+            plan.warnings.append(
+                f"Photo folder '{photo_path.name}' was not moved (destination "
+                f"is inside it). Review manually.")
             continue
         plan.moves.append(ReorgMove(
             source=pf_info["path"],

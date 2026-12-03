@@ -21,7 +21,7 @@ struct OutputProfile: Codable, Identifiable, Hashable {
     // v2 fields (all default to the original behaviour).
     var maxWidth: Int             // resolution == "custom" only; 0 = no limit
     var maxHeight: Int
-    var audioChannelMode: String  // same_as_source | mono_tracks | stereo | none
+    var audioChannelMode: String  // same_as_source | mono_tracks | ch1_2_mono | stereo | none
     var audioBitDepth: Int        // PCM only; 0 = Resolve's default
     var audioSampleRate: Int      // 0 = Resolve's default
     var filenamePrefix: String    // proxy = {prefix}{stem}{suffix}{ext}
@@ -29,6 +29,11 @@ struct OutputProfile: Codable, Identifiable, Hashable {
     var dataBurnIn: String        // "" | "None" | "Same as project"
     var colorSpaceTag: String     // "" = leave alone
     var gammaTag: String
+
+    // v3 fields (Phase A; default to the original behaviour).
+    var scaleMode: String         // fit | pad (pad = exact box, letterbox/pillarbox)
+    var lutMode: String           // none | sidecar | custom
+    var lutPath: String           // lut_mode == "custom" only
 
     // Derived by the bridge (output only).
     var family: String?
@@ -53,6 +58,9 @@ struct OutputProfile: Codable, Identifiable, Hashable {
         case dataBurnIn = "data_burn_in"
         case colorSpaceTag = "color_space_tag"
         case gammaTag = "gamma_tag"
+        case scaleMode = "scale_mode"
+        case lutMode = "lut_mode"
+        case lutPath = "lut_path"
     }
 
     /// Tolerant decoding: an older bridge or a minimal payload (just the
@@ -81,6 +89,9 @@ struct OutputProfile: Codable, Identifiable, Hashable {
         dataBurnIn = try c.decodeIfPresent(String.self, forKey: .dataBurnIn) ?? ""
         colorSpaceTag = try c.decodeIfPresent(String.self, forKey: .colorSpaceTag) ?? ""
         gammaTag = try c.decodeIfPresent(String.self, forKey: .gammaTag) ?? ""
+        scaleMode = try c.decodeIfPresent(String.self, forKey: .scaleMode) ?? "fit"
+        lutMode = try c.decodeIfPresent(String.self, forKey: .lutMode) ?? "none"
+        lutPath = try c.decodeIfPresent(String.self, forKey: .lutPath) ?? ""
         family = try c.decodeIfPresent(String.self, forKey: .family)
         fileExtension = try c.decodeIfPresent(String.self, forKey: .fileExtension)
         summary = try c.decodeIfPresent(String.self, forKey: .summary)
@@ -144,15 +155,49 @@ struct OutputProfile: Codable, Identifiable, Hashable {
 
     var renamesOutput: Bool { !filenamePrefix.isEmpty || !filenameSuffix.isEmpty }
 
+    /// Pad scaling only applies to a full target box (fit 1080p/720p, or a
+    /// custom size with both sides set).
+    var supportsPadScaling: Bool {
+        switch resolution {
+        case "fit_1080p", "fit_720p": return true
+        case "custom": return maxWidth > 0 && maxHeight > 0
+        default: return false
+        }
+    }
+
+    /// The box is padded (letterbox/pillarbox) to the exact target frame.
+    var padsToFrame: Bool { scaleMode == "pad" && supportsPadScaling }
+
+    var usesLUT: Bool {
+        lutMode == "sidecar" || (lutMode == "custom" && !lutPath.isEmpty)
+    }
+
+    /// "Sidecar LUT", "Show_LUT.cube", or nil when no LUT is applied.
+    var lutLabel: String? {
+        switch lutMode {
+        case "sidecar": return "Sidecar LUT"
+        case "custom" where !lutPath.isEmpty: return (lutPath as NSString).lastPathComponent
+        default: return nil
+        }
+    }
+
+    /// The profile uses any of the dailies-only options (LUT, burn-in,
+    /// color tags), so the advanced section opens by default. A file name
+    /// prefix/suffix alone (an editorial "_Proxy" profile) doesn't count.
+    var usesDailiesOptions: Bool {
+        lutMode != "none" || !dataBurnIn.isEmpty || !colorSpaceTag.isEmpty || !gammaTag.isEmpty
+    }
+
     var rasterLabel: String {
+        let verb = padsToFrame ? "Pad" : "Fit"
         switch resolution {
         case "source": return "Source size"
         case "half": return "Half size"
         case "quarter": return "Quarter size"
-        case "fit_1080p": return "Fit 1080p"
-        case "fit_720p": return "Fit 720p"
+        case "fit_1080p": return "\(verb) 1080p"
+        case "fit_720p": return "\(verb) 720p"
         case "custom":
-            if maxWidth > 0 && maxHeight > 0 { return "Fit \(maxWidth)×\(maxHeight)" }
+            if maxWidth > 0 && maxHeight > 0 { return "\(verb) \(maxWidth)×\(maxHeight)" }
             if maxWidth > 0 { return "Max \(maxWidth) wide" }
             if maxHeight > 0 { return "Max \(maxHeight) high" }
             return "Custom size"
@@ -163,6 +208,7 @@ struct OutputProfile: Codable, Identifiable, Hashable {
     var channelModeLabel: String {
         switch audioChannelMode {
         case "mono_tracks": return "Mono tracks"
+        case "ch1_2_mono": return "Ch 1–2 Mono"
         case "stereo": return "Stereo mix"
         case "none": return "No audio"
         default: return "Source channels"
@@ -205,11 +251,22 @@ struct OutputProfile: Codable, Identifiable, Hashable {
         case "half": return (even(Double(w) / 2), even(Double(h) / 2))
         case "quarter": return (even(Double(w) / 4), even(Double(h) / 4))
         case "fit_1080p", "fit_720p", "custom":
-            let box: (Int, Int)
+            var box: (Int, Int)
             switch resolution {
             case "fit_1080p": box = (1920, 1080)
             case "fit_720p": box = (1280, 720)
             default: box = (maxWidth, maxHeight)
+            }
+            if padsToFrame {
+                // A preset box turns portrait for portrait footage; a custom
+                // W×H stays as typed. A source already inside the box with
+                // the box's aspect keeps its own size (never upscaled).
+                if resolution != "custom" && h > w && box.0 > box.1 { box = (box.1, box.0) }
+                if w <= box.0 && h <= box.1
+                    && abs(Double(w) / Double(h) - Double(box.0) / Double(box.1)) <= 0.01 {
+                    return (w, h)
+                }
+                return (box.0, box.1)
             }
             let sw = box.0 > 0 ? Double(box.0) / Double(w) : 1
             let sh = box.1 > 0 ? Double(box.1) / Double(h) : 1

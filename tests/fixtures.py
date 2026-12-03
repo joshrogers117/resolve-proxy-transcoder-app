@@ -1099,7 +1099,8 @@ def _qt_sound_trak(duration_sec, channels, timescale=48000):
     return _qt_atom(b"trak", _qt_atom(b"mdia", mdhd + hdlr + minf))
 
 
-def _qt_proxy_header(duration_sec, audio_channels=0, fps=None, stts_entries=None):
+def _qt_proxy_header(duration_sec, audio_channels=0, fps=None, stts_entries=None,
+                     stts_timescale=None):
     """ftyp + a moov with one video track whose mdhd says duration_sec, plus
     one sound track of ``audio_channels`` channels when that's > 0. ``fps``
     adds a minf/stbl/stts sample table at that frame rate (None, the
@@ -1112,6 +1113,8 @@ def _qt_proxy_header(duration_sec, audio_channels=0, fps=None, stts_entries=None
             timescale, delta = int(round(fps * 1.001)) * 1000, 1001
         else:
             timescale, delta = int(round(fps)) * 100, 100
+    if stts_timescale:
+        timescale = stts_timescale
     dur = int(round(duration_sec * timescale))
     mvhd = _qt_atom(b"mvhd", b"\x00\x00\x00\x00" + struct.pack(">IIII", 0, 0, timescale, dur) + b"\x00" * 80)
     mdhd = _qt_atom(b"mdhd", b"\x00\x00\x00\x00" + struct.pack(">IIII", 0, 0, timescale, dur) + b"\x00\x00\x00\x00")
@@ -1144,7 +1147,7 @@ def _mxf_partition(kind):
 
 def write_proxy_file(proxy_dir, stem, size_bytes=9 * 1024, ext=".mov",
                      duration_sec=10.0, broken=None, audio_channels=0, fps=None,
-                     stts_entries=None):
+                     stts_entries=None, stts_timescale=None):
     """Write a fake proxy ``{proxy_dir}/{stem}{ext}`` of about ``size_bytes``.
 
     It is a minimal FINISHED container, so proxy verification accepts it:
@@ -1162,7 +1165,8 @@ def write_proxy_file(proxy_dir, stem, size_bytes=9 * 1024, ext=".mov",
     .mov/.mp4 (0, the default, writes video only, as before). ``fps`` gives
     the .mov/.mp4 video track a sample table at that frame rate;
     ``stts_entries`` ([(count, delta), ...], timescale 24000 unless ``fps``
-    set it) writes that exact time-to-sample table instead.
+    set it) writes that exact time-to-sample table instead; ``stts_timescale``
+    overrides the track timescale (600 / 1000 NTSC tables).
     Creates ``proxy_dir`` if needed. Returns the proxy file path.
     """
     _mkdir(proxy_dir)
@@ -1184,7 +1188,8 @@ def write_proxy_file(proxy_dir, stem, size_bytes=9 * 1024, ext=".mov",
             data += footer + rip
     else:
         header = b"" if broken == "no_moov" else _qt_proxy_header(duration_sec, audio_channels, fps,
-                                                                       stts_entries)
+                                                                       stts_entries,
+                                                                       stts_timescale)
         if broken == "no_moov":
             header = _qt_atom(b"ftyp", b"qt  \x00\x00\x02\x00qt  ")
         mdat_len = max(8, size_bytes - len(header))

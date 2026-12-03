@@ -564,6 +564,7 @@ def _names_text(names: List[str]) -> str:
 # ---------------------------------------------------------------------------
 
 LUT_STAGING_DIRNAME = "_ProxyTranscoder"
+LUT_STAGING_STALE_SEC = 7 * 24 * 3600   # other runs' folders older than this are swept
 _MAC_RESOLVE_LUT_ROOT = "/Library/Application Support/Blackmagic Design/DaVinci Resolve/LUT"
 
 
@@ -607,6 +608,9 @@ class LutStager:
         self.staged_count = 0
         self.dirty = False                   # staged since the last refresh
         self.refreshed = False
+        self._swept = False
+        self.any_queued = False              # set by _render_proxies
+        self.project = None                  # the render project, once open
 
     @property
     def run_dir(self) -> Path:
@@ -623,9 +627,9 @@ class LutStager:
             rel = _rel_inside(candidate, self.root)
             if rel is not None and candidate.is_file():
                 return rel, None     # already one of Resolve's LUTs
-            if not os.path.isfile(text):
-                return None, f"the LUT {text} wasn't found in Resolve's LUT folder ({self.root})"
-            p = Path(os.path.abspath(text))
+            # A relative path only ever means "inside Resolve's LUT folder",
+            # never the bridge's working directory.
+            return None, f"the LUT {text} wasn't found in Resolve's LUT folder ({self.root})"
         if not p.is_file():
             return None, f"the LUT {text} wasn't found"
         rel = _rel_inside(p, self.root)
@@ -640,9 +644,13 @@ class LutStager:
         digest = hashlib.sha1(key.encode("utf-8", "surrogateescape")).hexdigest()[:10]
         name = f"{digest}_{src.name}"
         dest = self.run_dir / name
+        self._sweep_stale()
         try:
             self.run_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(str(src), str(dest))
+            # copyfile, not copy2: a LUT off an archived card can carry the
+            # Finder "Locked" (UF_IMMUTABLE) flag, which would make the staged
+            # copy undeletable by cleanup().
+            shutil.copyfile(str(src), str(dest))
         except OSError as e:
             msg = (f"couldn't copy the LUT {src.name} into Resolve's LUT folder "
                    f"({self.root}): {e.strerror or e}. Make that folder writable "
@@ -655,8 +663,31 @@ class LutStager:
         self.dirty = True
         return rel, None
 
+    def _sweep_stale(self) -> None:
+        """Best effort, once per run: remove other runs' staging folders
+        older than LUT_STAGING_STALE_SEC (left by a crash or a queue-only
+        run). Never raises."""
+        if self._swept:
+            return
+        self._swept = True
+        base = self.root / LUT_STAGING_DIRNAME
+        cutoff = time.time() - LUT_STAGING_STALE_SEC
+        try:
+            entries = list(os.scandir(base))
+        except OSError:
+            return
+        for e in entries:
+            try:
+                if e.name == self.run_id or not e.is_dir(follow_symlinks=False):
+                    continue
+                if e.stat(follow_symlinks=False).st_mtime < cutoff:
+                    shutil.rmtree(e.path, ignore_errors=True)
+            except OSError:
+                continue
+
     def refresh(self, project) -> None:
-        """project.RefreshLUTList() once for everything staged so far."""
+        """project.RefreshLUTList() once for everything staged so far. Stays
+        dirty (retried next time) when the refresh fails."""
         if self.refreshed and not self.dirty:
             return
         refresher = getattr(project, "RefreshLUTList", None)
@@ -665,6 +696,7 @@ class LutStager:
                 refresher()
             except Exception as e:
                 log.debug(f"RefreshLUTList failed: {e}")
+                return
         self.refreshed, self.dirty = True, False
 
     def cleanup(self) -> None:
@@ -815,12 +847,18 @@ def render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
                    output_mode: str = "sibling",
                    profile: Optional[OutputProfile] = None,
                    project_mode: str = "new",
-                   force_rerender: bool = False) -> List[RenderResult]:
+                   force_rerender: bool = False,
+                   cancel_check=None) -> List[RenderResult]:
     """Create the Resolve project, timelines and render jobs (see
     _render_proxies). LUTs the profile needs are staged into Resolve's LUT
     folder for this run and removed in `finally` once rendering is over
-    (auto_render). Queued-only jobs (no auto_render) still need them when the
-    user renders later, so those staged LUTs are left in place."""
+    (auto_render) or when nothing was queued. Queued-only jobs (no
+    auto_render) still need them when the user renders later, so those staged
+    LUTs are left in place, and so are they while Resolve is still rendering
+    (an exception mid-render must not pull a LUT out from under it).
+
+    cancel_check: optional callable; True just before StartRendering means
+    the jobs stay queued-but-unrendered and nothing is started."""
     eff = profile or default_profile()
     lut_stager = LutStager() if eff.applies_lut else None
     try:
@@ -830,14 +868,28 @@ def render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
                                output_mode=output_mode, profile=profile,
                                project_mode=project_mode,
                                force_rerender=force_rerender,
-                               lut_stager=lut_stager)
+                               lut_stager=lut_stager,
+                               cancel_check=cancel_check)
     finally:
         if lut_stager is not None:
-            if auto_render or not lut_stager.staged_count:
+            if _still_rendering(lut_stager.project):
+                log.warning(f"Resolve is still rendering; staged LUTs left in "
+                            f"{lut_stager.run_dir}.")
+            elif auto_render or not lut_stager.any_queued or not lut_stager.staged_count:
                 lut_stager.cleanup()
             else:
                 log.info(f"Staged LUTs left in {lut_stager.run_dir} for the queued "
                          "render jobs; delete the folder after rendering.")
+
+
+def _still_rendering(project) -> bool:
+    """project.IsRenderingInProgress(), False when unknown. Never raises."""
+    if project is None:
+        return False
+    try:
+        return bool(project.IsRenderingInProgress())
+    except Exception:
+        return False
 
 
 def _render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
@@ -847,7 +899,8 @@ def _render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
                     profile: Optional[OutputProfile] = None,
                     project_mode: str = "new",
                     force_rerender: bool = False,
-                    lut_stager: Optional[LutStager] = None) -> List[RenderResult]:
+                    lut_stager: Optional[LutStager] = None,
+                    cancel_check=None) -> List[RenderResult]:
     """
     Create Resolve project, timelines, and render jobs for proxy transcoding.
 
@@ -904,6 +957,8 @@ def _render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
             log.warning(f"Output profile not verified up front ({e}); "
                         "relying on the per-job format/codec check")
     project, project_name, created_project = _open_render_project(pm, project_mode)
+    if lut_stager is not None:
+        lut_stager.project = project
     if not project:
         log.error(f"Could not open or create project '{project_name}'")
         return []
@@ -1155,10 +1210,26 @@ def _render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
     # Summary
     queued = sum(1 for r in results if r.success)
     failed = sum(1 for r in results if not r.success)
+    if lut_stager is not None:
+        lut_stager.any_queued = queued > 0
     log.info(f"\n{'='*60}")
     log.info(f"RENDER QUEUE: {queued} jobs queued, {failed} failed")
     log.info(f"Project: {project_name}")
     log.info(f"{'='*60}")
+
+    # Cancelled while the timelines were being built: start nothing.
+    if auto_render and queued > 0 and cancel_check is not None and cancel_check():
+        log.info("Render cancelled before it started; nothing was rendered.")
+        for r in results:
+            if r.success:
+                r.success = False
+                r.error = "Cancelled before rendering started"
+            if r._staging_dir:
+                try:
+                    os.rmdir(r._staging_dir)    # only if still empty
+                except OSError:
+                    pass
+        return results
 
     # Auto-render if requested
     if auto_render and queued > 0:

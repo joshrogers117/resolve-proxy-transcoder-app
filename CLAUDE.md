@@ -294,7 +294,7 @@ echo '{"id":1,"method":"scan","params":{"path":"/path/to/cards"}}' | python3 Pro
 A synthetic-fixture test harness lives in `tests/` (stdlib `unittest`). Tests build temp dirs with tiny stub media via `fixtures.py` — they **never touch real footage**. `write_proxy_file()` writes a minimal FINISHED container (QuickTime with a timed video track, or MXF with footer + RIP); `broken=` / `duration_sec=` simulate crashed, cut-off or short renders. Run:
 
 ```bash
-python3 -m unittest discover -s tests   # currently 558 tests
+python3 -m unittest discover -s tests   # currently 585 tests
 ```
 
 Suites: `test_detection`, `test_misidentification`, `test_assignments`, `test_dates`, `test_proxy_scan`, `test_reorg_safety`, `test_safety`, `test_longtail`, `test_iphone`, `test_canon_cinema`, `test_in_camera_proxies`, `test_output_profiles`, `test_resume_verify`, `test_engine_v2`, `test_detectors_and_reorg_v2`. The audit findings, implementation plan, and coverage map live in `docs/audit/` (`AUDIT-FINDINGS.md`, `IMPLEMENTATION-PLAN.md`).

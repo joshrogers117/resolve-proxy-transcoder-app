@@ -416,6 +416,38 @@ struct ReorgBlockedInfo: Codable, Identifiable {
     }
 }
 
+/// A card whose clip-filename date is far from its dated ancestor folder —
+/// typically a camera that booted with a reset clock (Venice 2 → 2022-01-01).
+/// Advisory: the clip date still routes the card until the user sets a date.
+struct ReorgDateWarning: Codable, Identifiable, Hashable {
+    let source: String
+    let cardId: String
+    let cameraLabel: String
+    let detectedDate: String
+    let suggestedDate: String
+    let reason: String
+
+    var id: String { "\(source)#\(cardId)" }
+
+    enum CodingKeys: String, CodingKey {
+        case source, reason
+        case cardId = "card_id"
+        case cameraLabel = "camera_label"
+        case detectedDate = "detected_date"
+        case suggestedDate = "suggested_date"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        source = try c.decode(String.self, forKey: .source)
+        cardId = try c.decodeIfPresent(String.self, forKey: .cardId) ?? ""
+        cameraLabel = try c.decodeIfPresent(String.self, forKey: .cameraLabel) ?? ""
+        detectedDate = try c.decodeIfPresent(String.self, forKey: .detectedDate) ?? ""
+        suggestedDate = try c.decodeIfPresent(String.self, forKey: .suggestedDate) ?? ""
+        reason = try c.decodeIfPresent(String.self, forKey: .reason) ?? ""
+    }
+}
+
 struct ReorgPlanResult: Codable {
     let jobName: String
     let rootPath: String
@@ -426,6 +458,10 @@ struct ReorgPlanResult: Codable {
     let blocked: [ReorgBlockedInfo]?
     /// standard | date_only | camera_first (absent from older bridges).
     let folderTemplate: String?
+    /// Camera clock-reset suspects (absent from older bridges → []).
+    let dateWarnings: [ReorgDateWarning]
+    /// Folders already at their planned destination (no move needed).
+    let alreadyOrganizedCount: Int
 
     enum CodingKeys: String, CodingKey {
         case moves, warnings, conflicts, blocked
@@ -433,6 +469,22 @@ struct ReorgPlanResult: Codable {
         case rootPath = "root_path"
         case needsReview = "needs_review"
         case folderTemplate = "folder_template"
+        case dateWarnings = "date_warnings"
+        case alreadyOrganizedCount = "already_organized_count"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        jobName = try c.decode(String.self, forKey: .jobName)
+        rootPath = try c.decode(String.self, forKey: .rootPath)
+        moves = try c.decode([ReorgMoveInfo].self, forKey: .moves)
+        warnings = try c.decodeIfPresent([String].self, forKey: .warnings) ?? []
+        conflicts = try c.decodeIfPresent([ReorgConflictInfo].self, forKey: .conflicts)
+        needsReview = try c.decodeIfPresent([ReorgNeedsReviewInfo].self, forKey: .needsReview)
+        blocked = try c.decodeIfPresent([ReorgBlockedInfo].self, forKey: .blocked)
+        folderTemplate = try c.decodeIfPresent(String.self, forKey: .folderTemplate)
+        dateWarnings = try c.decodeIfPresent([ReorgDateWarning].self, forKey: .dateWarnings) ?? []
+        alreadyOrganizedCount = try c.decodeIfPresent(Int.self, forKey: .alreadyOrganizedCount) ?? 0
     }
 }
 
@@ -540,6 +592,13 @@ final class AppState {
     var showReorganize: Bool = false
     /// The reorganize plan is being built for the sheet.
     var isBuildingReorgPlan: Bool = false
+    /// Bumped before every plan request (and when a plan arrives another
+    /// way); a response whose generation is no longer current is dropped, so
+    /// an older, slower request can never overwrite a newer plan.
+    var reorgPlanGeneration: Int = 0
+    /// Plan requests still waiting on the bridge (isBuildingReorgPlan stays
+    /// true until the last one returns).
+    @ObservationIgnored private var reorgPlanBuildsInFlight: Int = 0
 
     // Camera assignments (Phase 5): keyed by card source path → chosen model label.
     var cameraAssignments: [String: String] = [:] {
@@ -1033,16 +1092,30 @@ final class AppState {
     func openReorganize() async {
         guard !previewMode, step == .ready else { return }
         reorgPlan = nil
+        reorgPlanGeneration += 1     // drop any plan still in flight
         isBuildingReorgPlan = true
         showReorganize = true
-        defer { isBuildingReorgPlan = false }
+        defer { isBuildingReorgPlan = reorgPlanBuildsInFlight > 0 }
         await detectJobName()
         await buildReorgPlan()
     }
 
+    /// Build (or rebuild) the Organize preview. Each call takes a new
+    /// generation; only the newest response is applied, and only while the
+    /// sheet is still open. isBuildingReorgPlan stays set until every request
+    /// has returned, which keeps Organize disabled while a plan the user
+    /// hasn't seen yet is on its way.
     func buildReorgPlan(jobName: String? = nil) async {
         guard !previewMode, let folder = selectedFolder else { return }
         errorMessage = nil
+        reorgPlanGeneration += 1
+        let generation = reorgPlanGeneration
+        reorgPlanBuildsInFlight += 1
+        isBuildingReorgPlan = true
+        defer {
+            reorgPlanBuildsInFlight = max(0, reorgPlanBuildsInFlight - 1)
+            isBuildingReorgPlan = reorgPlanBuildsInFlight > 0
+        }
 
         do {
             var params: [String: Any] = ["path": folder.path]
@@ -1056,9 +1129,11 @@ final class AppState {
                 method: "reorganize_plan",
                 params: params
             )
+            guard generation == reorgPlanGeneration, showReorganize else { return }
             reorgPlan = plan
             reorgJobName = plan.jobName
         } catch {
+            guard generation == reorgPlanGeneration, showReorganize else { return }
             showReorganize = false
             errorBanner = "Couldn't plan the reorganization: \(error.localizedDescription)"
         }
@@ -1099,6 +1174,7 @@ final class AppState {
             // The job name changed and the rebuilt plan still has unresolved
             // items — re-present it for review rather than reporting success.
             if result.replanRequired == true, let plan = result.plan {
+                reorgPlanGeneration += 1
                 reorgPlan = plan
                 reorgJobName = plan.jobName
                 reorgNeedsReplan = true
@@ -1382,7 +1458,9 @@ final class AppState {
     /// (collision) items do NOT block execution — the engine leaves them out of
     /// the executable moves (they stay where they are) until resolved.
     var canExecuteReorganize: Bool {
-        guard reorgPlan != nil else { return false }
+        // Never while a rebuilt plan is on its way: Return right after
+        // "Fix All" must not execute a plan the user hasn't seen.
+        guard reorgPlan != nil, !isBuildingReorgPlan else { return false }
         return pendingReviewCount == 0
     }
 
@@ -1431,6 +1509,18 @@ final class AppState {
         }
     }
 
+    /// Apply several shoot-date overrides at once (e.g. "Fix All" on the
+    /// clock-reset banner) and rebuild the reorganize preview ONCE, instead
+    /// of one overlapping plan request per card.
+    func applyDateOverrides(_ overrides: [String: String]) async {
+        guard !overrides.isEmpty else { return }
+        for (source, date) in overrides {
+            setDateOverride(source: source, date: date)
+        }
+        guard !previewMode else { return }
+        await buildReorgPlan(jobName: reorgJobName)
+    }
+
     /// True when the user labeled this source's camera.
     func hasLabel(source: String) -> Bool {
         !(cameraAssignments[source]?.isEmpty ?? true)
@@ -1475,6 +1565,7 @@ final class AppState {
         refreshError = nil
         isRefreshingPreflight = false
         reorgPlan = nil
+        reorgPlanGeneration += 1
         reorgJobName = ""
         reorgProgress = 0
         reorgMessage = ""

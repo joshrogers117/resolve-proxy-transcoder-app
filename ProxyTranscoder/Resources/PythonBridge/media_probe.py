@@ -606,13 +606,23 @@ def _canon_duration(value: str, unit: str, fps: Optional[float]) -> Optional[flo
 _NEWSML_ROOTS = {"newsitem", "newsmessage", "catalog", "clipmetadata"}
 
 
-def _newsml_skipped(el) -> bool:
-    """A <remoteContent> describing a proxy / thumbnail / still, not the clip."""
+def _newsml_href_name(a: dict) -> str:
+    """The casefolded file name a NewsML href points at ('' when none)."""
+    return (a.get("href") or "").replace("\\", "/").rsplit("/", 1)[-1].casefold()
+
+
+def _newsml_skipped(el, clip_name_cf: str = "") -> bool:
+    """A <remoteContent> describing a proxy / thumbnail / still, not the clip
+    (by rendition, content type, or an href naming a proxy file other than
+    the clip itself). Skipping it prunes its <video>/<audio> children too."""
     if _local(el.tag) != "remotecontent":
         return False
     a = _attrs(el)
     rendition = (a.get("rendition") or "").casefold()
     if any(k in rendition for k in ("lowres", "thumbnail", "proxy")):
+        return True
+    href = _newsml_href_name(a)
+    if href and "proxy" in href and href != clip_name_cf:
         return True
     return (a.get("contenttype") or "").casefold().startswith("image/")
 
@@ -627,12 +637,13 @@ def _canon_newsml_metadata(clip: Path) -> Optional[MediaMetadata]:
     root = _parse_xml(xml, _MAX_CLIP_XML_BYTES) if xml else None
     if root is None or _local(root.tag) not in _NEWSML_ROOTS:
         return None
+    clip_name_cf = clip.name.casefold()
     candidates = []
     stack = [root]
     walk = []
     while stack:
         node = stack.pop()
-        if _newsml_skipped(node):
+        if _newsml_skipped(node, clip_name_cf):
             continue
         walk.append(node)
         stack.extend(reversed(list(node)))
@@ -647,10 +658,10 @@ def _canon_newsml_metadata(clip: Path) -> Optional[MediaMetadata]:
             if text and _local(child.tag) not in a:
                 a[_local(child.tag)] = text
         rendition = (a.get("rendition") or "").casefold()
-        href = (a.get("href") or "").replace("\\", "/").rsplit("/", 1)[-1].casefold()
-        if "lowres" in rendition or (href and "proxy" in href and href != clip.name.casefold()):
+        href = _newsml_href_name(a)
+        if "lowres" in rendition or (href and "proxy" in href and href != clip_name_cf):
             continue   # the in-camera proxy's rendition, not this clip
-        rank = 0 if href == clip.name.casefold() else (1 if "highres" in rendition else 2)
+        rank = 0 if href == clip_name_cf else (1 if "highres" in rendition else 2)
         candidates.append((rank, name, a))
     if not candidates:
         return None

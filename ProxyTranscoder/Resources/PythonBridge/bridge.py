@@ -577,6 +577,56 @@ def _remember_preflight(pf, source_path, output_mode, output_base,
     _state["force_rerender"] = force_rerender
 
 
+# Ecosystem types a Resolve-refined clip model may replace on its card.
+_GENERIC_CARD_TYPES = (
+    "Canon_MXF", "Canon_CRM", "Canon_MP4",
+    "ARRI", "Sony", "RED", "Blackmagic",
+    "DJI", "Panasonic", "GoPro", "Nikon", "Atomos",
+    "Fujifilm", "Insta360",
+)
+
+
+def _refine_card_from_clips(card):
+    """Refresh a card's camera_type/label from its clips' Resolve-refined
+    models (mixed models flag review instead). Call on the card's DETECTED
+    identity (restore_card_identity first); the caller snapshots it."""
+    # Update card-level camera_type/label from the refined clip data.
+    # Do NOT blindly trust clips[0]: if clips on this card refined to
+    # DIFFERENT models, keep the ecosystem label and flag the card for
+    # review (mixed-model) rather than mislabeling all footage with the
+    # first clip's model (finding #17).
+    if card.clips:
+        refined_models = sorted({
+            (c.camera_type or "").strip()
+            for c in card.clips
+            if (c.camera_type or "").strip()
+        })
+        if len(refined_models) > 1:
+            # Clips disagree — refuse to auto-name the card by one model.
+            card.needs_review = True
+            card.review_reason = "mixed-model:" + "/".join(refined_models)
+            card.suggested_label = card.camera_label or card.camera_type
+            # Surface the distinct clip models as candidates for the UI.
+            existing = {cl for _ct, cl in (card.candidates or [])}
+            for m in refined_models:
+                if m not in existing:
+                    card.candidates.append((card.camera_type, m))
+        else:
+            refined_type = card.clips[0].camera_type
+            # Only overwrite if current type is still generic.
+            if refined_type and card.camera_type in _GENERIC_CARD_TYPES \
+                    and refined_type != card.camera_type:
+                card.camera_type = refined_type
+                card.camera_label = refined_type
+                # Propagate detection from first clip to card level
+                if card.clips[0].detection:
+                    card.detection = card.clips[0].detection
+            # Re-evaluate the review gate with refined labels so a card
+            # that is now confidently named clears review, and one that is
+            # still generic stays flagged.
+            proxy_mod._evaluate_card_review(card)
+
+
 def handle_preflight(params):
     """Run preflight checks. Requires Resolve connection to read clip properties."""
     if proxy_mod is None:
@@ -634,51 +684,11 @@ def handle_preflight(params):
 
     # Update cards with enriched clips and refresh card-level labels
     clip_idx = 0
-    GENERIC_TYPES = (
-        "Canon_MXF", "Canon_CRM", "Canon_MP4",
-        "ARRI", "Sony", "RED", "Blackmagic",
-        "DJI", "Panasonic", "GoPro", "Nikon", "Atomos",
-        "Fujifilm", "Insta360",
-    )
     for card in cards:
         count = len(card.clips)
         card.clips = all_clips[clip_idx:clip_idx + count]
         clip_idx += count
-        # Update card-level camera_type/label from the refined clip data.
-        # Do NOT blindly trust clips[0]: if clips on this card refined to
-        # DIFFERENT models, keep the ecosystem label and flag the card for
-        # review (mixed-model) rather than mislabeling all footage with the
-        # first clip's model (finding #17).
-        if card.clips:
-            refined_models = sorted({
-                (c.camera_type or "").strip()
-                for c in card.clips
-                if (c.camera_type or "").strip()
-            })
-            if len(refined_models) > 1:
-                # Clips disagree — refuse to auto-name the card by one model.
-                card.needs_review = True
-                card.review_reason = "mixed-model:" + "/".join(refined_models)
-                card.suggested_label = card.camera_label or card.camera_type
-                # Surface the distinct clip models as candidates for the UI.
-                existing = {cl for _ct, cl in (card.candidates or [])}
-                for m in refined_models:
-                    if m not in existing:
-                        card.candidates.append((card.camera_type, m))
-            else:
-                refined_type = card.clips[0].camera_type
-                # Only overwrite if current type is still generic.
-                if refined_type and card.camera_type in GENERIC_TYPES \
-                        and refined_type != card.camera_type:
-                    card.camera_type = refined_type
-                    card.camera_label = refined_type
-                    # Propagate detection from first clip to card level
-                    if card.clips[0].detection:
-                        card.detection = card.clips[0].detection
-                # Re-evaluate the review gate with refined labels so a card
-                # that is now confidently named clears review, and one that is
-                # still generic stays flagged.
-                proxy_mod._evaluate_card_review(card)
+        _refine_card_from_clips(card)
         # Resolve's refinement is now the identity assignments restore to.
         proxy_mod.snapshot_card_identity(card)
     if "assignments" in params:
@@ -803,7 +813,35 @@ def handle_render(params, req_id):
         # the clips: read the selected cards' unread clips now, so timelines
         # and proxy verification use Resolve's fps / size / audio, not only
         # the scan-time header guesses.
-        _read_unread_clip_props(resolve, cards, selected_sources)
+        unread = _read_unread_clip_props(resolve, cards, selected_sources)
+        if unread:
+            # Same card-label refresh preflight does: a generic card whose
+            # clips Resolve just named gets that model (on its DETECTED
+            # identity; the assignments go back on top).
+            read_ids = {id(c) for c in unread}
+            for card in cards:
+                if any(id(c) in read_ids for c in card.clips):
+                    proxy_mod.restore_card_identity(card)
+                    _refine_card_from_clips(card)
+                    proxy_mod.snapshot_card_identity(card)
+            proxy_mod.apply_card_assignments(cards, assignments)
+
+        def cancelled_response(plan=None):
+            log.info("Render cancelled before it started")
+            return {
+                "results": [],
+                "cancelled": True,
+                "profile_name": profile.name,
+                "profile_summary": profiles_mod.describe(profile),
+                "total_rendered": 0,
+                "total_failed": 0,
+                "clips_already_done": plan.clips_already_done if plan else 0,
+                "unusable_removed": plan.unusable_removed if plan else 0,
+            }
+
+        # Cancelled while Resolve read the clips: nothing touched yet.
+        if _cancel_render.is_set():
+            return cancelled_response()
 
         # Resume: re-detect proxies now, replace only unusable ones, and build
         # timelines from the clips that still need a proxy.
@@ -813,6 +851,8 @@ def handle_render(params, req_id):
                                         selected_sources=selected_sources,
                                         force_rerender=force_rerender,
                                         scan_root=_state.get("scan_path"))
+        if _cancel_render.is_set():
+            return cancelled_response(plan)
         specs = plan.specs
         if not specs:
             return {
@@ -871,7 +911,14 @@ def handle_render(params, req_id):
             # Staged + verified + atomically swapped in, so a failed re-render
             # never truncates a good proxy and an old one can't pass as new.
             force_rerender=force_rerender,
+            # Checked right before StartRendering: a cancel while timelines
+            # were being built never starts Resolve's render.
+            cancel_check=_cancel_render.is_set,
         )
+        if _cancel_render.is_set() and not any(r.output_clip_count for r in results):
+            response = cancelled_response(plan)
+            response["results"] = [serialize_render_result(r) for r in results]
+            return response
 
         # Results already have post-render cleanup applied by render_proxies()
         total_rendered = sum(r.output_clip_count for r in results)

@@ -78,8 +78,11 @@ FPS_TOLERANCE = 0.02
 # footage and must match exactly (24 never passes for 23.976). A source away
 # from all of them is variable frame rate (an iPhone's 29.831 average), which
 # Resolve renders at the nearest standard rate.
-_STANDARD_RATES = (23.976, 24.0, 25.0, 29.97, 30.0, 47.952, 48.0, 50.0,
-                   59.94, 60.0, 100.0, 119.88, 120.0)
+# Also the table a computed fps snaps to (same as media_probe).
+_STANDARD_RATES = (
+    23.976, 24.0, 25.0, 29.97, 30.0, 47.952, 48.0, 50.0,
+    59.94, 60.0, 95.904, 96.0, 100.0, 119.88, 120.0, 239.76, 240.0,
+)
 _STANDARD_RATE_SLOP = 0.02
 
 
@@ -182,11 +185,6 @@ def _mdhd(f, mdhd_body: int) -> Tuple[Optional[int], Optional[int]]:
     return _be32(b[12:16]), _be32(b[16:20])
 
 
-# Standard rates a computed fps snaps to (same table as media_probe).
-_STANDARD_RATES = (
-    23.976, 24.0, 25.0, 29.97, 30.0, 47.952, 48.0, 50.0,
-    59.94, 60.0, 95.904, 96.0, 100.0, 119.88, 120.0, 239.76, 240.0,
-)
 _FPS_SNAP_EPSILON = 0.01
 _MAX_STTS_ENTRIES = 65536     # 512 KB: a rendered proxy has one entry
 
@@ -221,9 +219,12 @@ def _video_fps(f, mdia: Tuple[int, int], timescale: Optional[int]) -> Optional[f
     entries = len(table) // 8
     if entries < 1:
         return None
-    # The modal delta (covering MORE than half the samples) is the rate: a
-    # held last frame or a single odd frame can't skew it. The weighted
-    # average is the fallback when no delta covers half the samples.
+    # The modal delta and its +-1 tick neighbours (covering MORE than half
+    # the samples) give the rate: a held last frame or a single odd frame
+    # can't skew it, while NTSC at a coarse timescale (600: 25/25/25/25/25
+    # ... with a 24 or 26 every few frames for 23.976 / 29.97, or 1000 for
+    # 30.0 as 33/33/34) averages to the exact rate instead of reading as the
+    # mode alone. The weighted average of everything is the fallback.
     by_delta: Dict[int, int] = {}
     samples = total = 0
     for i in range(entries):
@@ -235,9 +236,12 @@ def _video_fps(f, mdia: Tuple[int, int], timescale: Optional[int]) -> Optional[f
         total += n * delta
     fps = None
     if by_delta:
-        mode, covered = max(by_delta.items(), key=lambda kv: (kv[1], -kv[0]))
-        if covered * 2 > samples:
-            fps = timescale / mode
+        mode, _covered = max(by_delta.items(), key=lambda kv: (kv[1], -kv[0]))
+        near = [(d, n) for d, n in by_delta.items() if abs(d - mode) <= 1]
+        near_n = sum(n for _, n in near)
+        near_ticks = sum(d * n for d, n in near)
+        if near_n * 2 > samples and near_ticks:
+            fps = timescale * near_n / near_ticks
         elif total:
             fps = samples * timescale / total
     if not fps or not 0 < fps < 1000:

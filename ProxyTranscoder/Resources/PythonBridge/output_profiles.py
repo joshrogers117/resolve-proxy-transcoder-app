@@ -403,27 +403,58 @@ def _sidecar_lut_stem_matches(lut_stem: str, clip_stem: str) -> bool:
             or rest[0] in ("_", "-", "."))
 
 
+# Clip extensions (mirrors models.VIDEO_EXTENSIONS, which imports this
+# module): another clip in the folder can own a separator-style LUT.
+_SIDECAR_CLIP_EXTENSIONS = frozenset({
+    ".mxf", ".mp4", ".mov", ".r3d", ".braw", ".ari",
+    ".crm", ".rmf", ".dng", ".nev", ".insv",
+})
+
+
 def find_sidecar_lut(clip_path) -> Optional[Path]:
     """The camera's per-clip LUT beside a clip: a '{stem}*.cube' file in the
     clip's folder, matched case-insensitively (Sony Venice 2 writes
-    A999C001_220101FHL01.cube next to A999C001_220101FH.mxf). Sorted by name
-    so the choice is deterministic; None when there isn't one or the folder
-    can't be read."""
+    A999C001_220101FHL01.cube next to A999C001_220101FH.mxf).
+
+    Preference: the exact '{stem}.cube', then '{stem}L01.cube', then a
+    separator match ('{stem}_…', '-', '.'). A separator match that belongs
+    to a DIFFERENT clip in the same folder (A001C001.mov must not take
+    A001C001_220101FHL01.cube while A001C001_220101FH.mxf sits beside it) is
+    never used. Sorted by name within a tier so the choice is deterministic;
+    None when there isn't one or the folder can't be read."""
     try:
         p = Path(clip_path)
         stem = p.stem.casefold()
         if not stem:
             return None
-        hits = sorted(
-            (e for e in p.parent.iterdir()
-             if _sidecar_lut_stem_matches(e.stem.casefold(), stem)
-             and e.suffix.casefold() == ".cube"
-             and not e.name.startswith(".")
-             and e.is_file()),
-            key=lambda e: e.name.casefold())
+        entries = [e for e in p.parent.iterdir()
+                   if not e.name.startswith(".") and e.is_file()]
     except OSError:
         return None
-    return hits[0] if hits else None
+    other_clip_stems = {
+        e.stem.casefold() for e in entries
+        if e.suffix.casefold() in _SIDECAR_CLIP_EXTENSIONS
+        and e.stem.casefold() != stem
+    }
+    tiers: Dict[int, List[Path]] = {0: [], 1: [], 2: []}
+    for e in entries:
+        if e.suffix.casefold() != ".cube":
+            continue
+        lut_stem = e.stem.casefold()
+        if not _sidecar_lut_stem_matches(lut_stem, stem):
+            continue
+        rest = lut_stem[len(stem):]
+        if rest == "":
+            tiers[0].append(e)
+        elif re.fullmatch(r"l\d{1,3}", rest):
+            tiers[1].append(e)
+        elif not any(len(o) > len(stem) and _sidecar_lut_stem_matches(lut_stem, o)
+                     for o in other_clip_stems):
+            tiers[2].append(e)
+    for tier in (0, 1, 2):
+        if tiers[tier]:
+            return sorted(tiers[tier], key=lambda e: e.name.casefold())[0]
+    return None
 
 
 def _int_field(data: dict, key: str, name: str, label: str) -> int:
@@ -938,21 +969,26 @@ def apply_to_project(project, resolved: ResolvedProfile, *, width: int, height: 
         # a uniquified name would break the exact-stem post-render check.
         "UseUniqueFilenames": False,
     }
-    if profile.resolution != "source":
-        # A loaded preset that renders at source resolution would ignore the
-        # target size.
-        settings["RenderAtSourceResolution"] = False
-    if profile.pads_to_box:
-        # Sizing/blanking must apply to the output so the picture is fit
-        # inside the exact box (Resolve 21.2 render settings keys).
-        settings["DisableSizingAndBlankingOutput"] = False
     if profile.container.network_optimization:
         settings["NetworkOptimization"] = True
     if not project.SetRenderSettings(settings):
         warnings.append("Resolve reported a problem applying the render settings; "
                         "check the output folder and frame size of this timeline.")
 
-    # The rest go one call each, so one refused value can't drop the others.
+    # The rest go one call each, so one refused value can't drop the others
+    # (and a key an older Resolve doesn't know can't fail TargetDir/size).
+    if profile.resolution != "source":
+        # A loaded preset that renders at source resolution would ignore the
+        # target size.
+        if not project.SetRenderSettings({"RenderAtSourceResolution": False}):
+            warnings.append("Resolve refused turning off Render at Source "
+                            "Resolution; check this proxy's frame size.")
+    if profile.pads_to_box:
+        # Sizing/blanking must apply to the output so the picture is fit
+        # inside the exact box (Resolve 21.2 render settings keys).
+        if not project.SetRenderSettings({"DisableSizingAndBlankingOutput": False}):
+            warnings.append("Resolve refused applying sizing to the output; the "
+                            "letterbox/pillarbox padding may be missing.")
     if export_audio:
         audio = audio_codec_value(profile, resolved.family)
         if audio and not project.SetRenderSettings({"AudioCodec": audio}):

@@ -1675,7 +1675,10 @@ class ClockResetRerunTests(TempDirCase):
         self.assertEqual(plan2.moves, [], [(m.source, m.destination) for m in plan2.moves])
         self.assertEqual(plan2.blocked, [], plan2.warnings)
         self.assertEqual(plan2.already_organized_count, 1)
-        self.assertEqual(len(plan2.date_warnings), 1)     # advisory note kept
+        # Already filed under its folder date: a clean re-run says nothing.
+        self.assertEqual(plan2.date_warnings, [])
+        self.assertFalse(any("clock may be reset" in w for w in plan2.warnings),
+                         plan2.warnings)
 
 
 class PhaseCPolishTests(unittest.TestCase):
@@ -1689,3 +1692,91 @@ class PhaseCPolishTests(unittest.TestCase):
         self.assertIn("_mod = sys.modules.get(__name__)", src)
         import resolve_backend
         self.assertIs(resolve_backend._engine(), engine)
+
+
+# ===========================================================================
+# Phase E polish: re-run stability on organized trees, card-root companions
+# ===========================================================================
+
+class PhaseEAnchorTests(TempDirCase):
+
+    def _nikon_in(self, *parts, name="DSC_0001.MOV"):
+        return write(os.path.join(self.job, *parts, name), _nikon_mov())
+
+    def test_big_firmware_bin_at_card_root_is_a_companion(self):
+        clip = self._nikon_in("Z8_A", "DCIM", "100NZ8__")
+        write(os.path.join(self.job, "Z8_A", "FIRMWARE.BIN"), b"\0" * (2 * 1024 * 1024))
+        for d in ("System Volume Information", "LOST.DIR", "CONTENTS", "CRM"):
+            os.makedirs(os.path.join(self.job, "Z8_A", d))
+        self.assertEqual(engine._find_card_folder(clip, "Nikon", scan_root=self.job),
+                         os.path.join(self.job, "Z8_A"))
+
+    def test_organized_videos_camera_dcim_is_not_climbed(self):
+        clip = self._nikon_in("20261028", "Videos", "Z8", "DCIM", "100NZ8__")
+        want = os.path.join(self.job, "20261028", "Videos", "Z8", "DCIM")
+        self.assertEqual(engine._find_card_folder(clip, "Nikon", scan_root=self.job), want)
+        # camera_first-ish Videos/<camera>/<YYYYMMDD>/DCIM: not climbed either.
+        clip2 = self._nikon_in("Videos", "Z8", "20261029", "DCIM", "100NZ8__")
+        self.assertEqual(engine._find_card_folder(clip2, "Nikon", scan_root=self.job),
+                         os.path.join(self.job, "Videos", "Z8", "20261029", "DCIM"))
+
+    def test_organized_videos_dcim_rerun_counts_in_place(self):
+        self._nikon_in("20261028", "Videos", "Z8", "DCIM", "100NZ8__")
+        cards = scan_input_folder(self.job)
+        self.assertEqual(len(cards), 1)
+        plan = build_reorganize_plan(self.job, cards)
+        self.assertEqual(plan.moves, [], [(m.source, m.destination) for m in plan.moves])
+        self.assertEqual(plan.blocked, [], plan.warnings)
+        self.assertEqual(plan.already_organized_count, 1)
+
+    def test_xfvc_card_root_uses_the_same_guards(self):
+        clip = write(os.path.join(self.job, "Day1", "XFVC", "REEL_0001", "A001.MP4"),
+                     _canon_mp4())
+        os.makedirs(os.path.join(self.job, "Day1", "Notes"))
+        self.assertEqual(engine._find_card_folder(clip, "Canon_MP4", scan_root=self.job),
+                         os.path.join(self.job, "Day1", "XFVC"))
+        organized = write(os.path.join(self.job, "Videos", "R5", "XFVC", "REEL_0001",
+                                       "A002.MP4"), _canon_mp4())
+        self.assertEqual(engine._find_card_folder(organized, "Canon_MP4", scan_root=self.job),
+                         os.path.join(self.job, "Videos", "R5", "XFVC"))
+        # The XFVC parent IS the scan root: the card is XFVC itself.
+        sub = os.path.join(self.job, "Day1")
+        self.assertEqual(engine._find_card_folder(clip, "Canon_MP4", scan_root=sub),
+                         os.path.join(sub, "XFVC"))
+
+
+class PhaseERerunTests(TempDirCase):
+
+    def test_organized_audio_roll_keeps_recorder_folder(self):
+        roll = os.path.join(self.job, "20261028", "Audio", "833", "ROLL_A")
+        for n in (1, 2):
+            write(os.path.join(roll, f"T00{n}.wav"), b"RIFF" + b"\0" * 64)
+        found = engine._find_audio_folders(self.job)
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["recorder_model"], "833")
+        plan = build_reorganize_plan(self.job, scan_input_folder(self.job))
+        self.assertEqual(plan.moves, [], [(m.source, m.destination) for m in plan.moves])
+        self.assertEqual(plan.blocked, [], plan.warnings)
+        self.assertEqual(plan.already_organized_count, 1)
+
+    def test_camera_first_photos_rerun_stays_put(self):
+        dcim = os.path.join(self.job, "Photos", "Canon", "20261028", "DCIM", "100CANON")
+        for n in (1, 2):
+            write(os.path.join(dcim, f"IMG_000{n}.CR3"), b"\0" * 2048)
+        plan = build_reorganize_plan(self.job, scan_input_folder(self.job),
+                                     folder_template="camera_first")
+        self.assertEqual(plan.moves, [], [(m.source, m.destination) for m in plan.moves])
+        self.assertEqual(plan.blocked, [], plan.warnings)
+        self.assertEqual(plan.already_organized_count, 1)
+
+    def test_photo_self_nested_move_is_blocked(self):
+        # Scanning a pure stills folder directly: its planned destination
+        # sits inside itself, which must be blocked, never moved.
+        card = os.path.join(self.job, "STILLS")
+        write(os.path.join(card, "IMG_0001.CR3"), b"\0" * 2048)
+        plan = build_reorganize_plan(card, scan_input_folder(card), job_name="STILLS")
+        self.assertEqual([m for m in plan.moves if m.media_type == "photo"], [])
+        nested = [b for b in plan.blocked if b.get("media_type") == "photo"
+                  and b["reason"].startswith("self-nested")]
+        self.assertEqual(len(nested), 1, plan.blocked)
+        self.assertEqual(_real(nested[0]["source"]), _real(card))

@@ -432,6 +432,7 @@ extension OutputProfile {
         if let bitrateLabel, bitrateMode == "fixed" { parts.append(bitrateLabel) }
         parts.append(rasterLabel)
         parts.append(exportsAudio ? audioLabel.replacingOccurrences(of: " · Source channels", with: "") : "No audio")
+        if let lutLabel { parts.append(lutLabel) }
         if renamesOutput { parts.append(namingExample(sampleStem: "<clip>")) }
         return parts.joined(separator: " · ")
     }

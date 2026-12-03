@@ -13,7 +13,35 @@ enum Format {
     static func fps(_ fps: Double) -> String {
         if fps == fps.rounded() { return "\(Int(fps))" }
         let text = String(format: "%.3f", fps)
-        return text.replacingOccurrences(of: #"0+$"#, with: "", options: .regularExpression)
+        // 29.9999 prints as "30.000": drop the zeros AND a bare trailing dot.
+        guard text.contains(".") else { return text }
+        return text.replacingOccurrences(of: #"\.?0+$"#, with: "", options: .regularExpression)
+    }
+
+    /// Frame size → short raster name, only for sizes that really are that
+    /// format: 3840×2160 → "4K", 4096×2160 → "4K DCI", 1920×1080 → "1080p",
+    /// 8640 wide → "8.6K"; anything else (1920×800, 4096×1716) → "W×H".
+    static func raster(width w: Int, height h: Int) -> String {
+        switch (w, h) {
+        case (8640, _): return "8.6K"
+        case (7680, _): return "8K"
+        case (6144, _), (6048, _): return "6K"
+        case (4096, 2160): return "4K DCI"
+        case (3840, 2160): return "4K"
+        case (2048, 1080): return "2K"
+        case (_, 1080) where w <= 2048: return "1080p"
+        case (_, 720): return "720p"
+        default: return "\(w)×\(h)"
+        }
+    }
+
+    /// "8640x5760" / "8640×5760" → "8.6K"; anything unparseable is returned as-is.
+    static func rasterShort(_ resolution: String) -> String {
+        let parts = resolution.split(whereSeparator: { $0 == "x" || $0 == "×" || $0 == "X" })
+        guard parts.count == 2,
+              let w = Int(parts[0].trimmingCharacters(in: .whitespaces)),
+              let h = Int(parts[1].trimmingCharacters(in: .whitespaces)) else { return resolution }
+        return raster(width: w, height: h)
     }
 
     /// "/Users/josh/Footage/X" → "~/Footage/X"

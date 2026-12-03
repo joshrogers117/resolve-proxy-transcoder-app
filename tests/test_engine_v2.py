@@ -2312,3 +2312,335 @@ class BridgePreRenderPropsTests(EngineCase):
         import bridge
         src = __import__("inspect").getsource(bridge.handle_render)
         self.assertLess(src.index("_read_unread_clip_props("), src.index("prepare_render("))
+
+
+# ---------------------------------------------------------------------------
+# Phase E polish: NTSC fps at coarse timescales, LUT stager hardening,
+# optional render keys, sidecar LUT preference, pre-render cancel, NewsML.
+# ---------------------------------------------------------------------------
+
+def _rle_stts(timescale, fps, frames):
+    """A real encoder's stts for a CFR track at a coarse timescale: each
+    frame's time is rounded to the nearest tick, so deltas alternate."""
+    times = [round(i * timescale / fps) for i in range(frames + 1)]
+    deltas = [b - a for a, b in zip(times, times[1:])]
+    entries = []
+    for d in deltas:
+        if entries and entries[-1][1] == d:
+            entries[-1] = (entries[-1][0] + 1, d)
+        else:
+            entries.append((1, d))
+    return entries
+
+
+class NtscCoarseTimescaleFpsTests(unittest.TestCase):
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="ptx_fps3_")
+
+    def tearDown(self):
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def _fps(self, name, timescale, fps, frames=2400, extra=()):
+        entries = _rle_stts(timescale, fps, frames) + list(extra)
+        path = fx.write_proxy_file(self.d, name, stts_entries=entries,
+                                   stts_timescale=timescale)
+        return probe_proxy(path).fps
+
+    def test_timescale_600_ntsc(self):
+        self.assertEqual(self._fps("a", 600, 24000 / 1001), 23.976)
+        self.assertEqual(self._fps("b", 600, 30000 / 1001), 29.97)
+
+    def test_timescale_1000_integer_30(self):
+        self.assertEqual(self._fps("c", 1000, 30.0), 30.0)
+
+    def test_held_frame_still_ignored_at_coarse_timescale(self):
+        self.assertEqual(self._fps("d", 600, 24000 / 1001, extra=[(1, 5000)]), 23.976)
+
+    def test_single_standard_rate_table(self):
+        import proxy_verify
+        src = Path(proxy_verify.__file__).read_text()
+        self.assertEqual(src.count("\n_STANDARD_RATES = "), 1)
+        self.assertIn(239.76, proxy_verify._STANDARD_RATES)
+
+
+class LutStagerHardeningTests(unittest.TestCase):
+
+    def setUp(self):
+        self.lutroot = Path(tempfile.mkdtemp(prefix="ptx_lutroot2_"))
+        self.src = Path(tempfile.mkdtemp(prefix="ptx_lutsrc_"))
+
+    def tearDown(self):
+        for d in (self.lutroot, self.src):
+            for p in [d, *d.rglob("*")]:
+                if hasattr(os, "chflags"):
+                    try:
+                        os.chflags(p, 0)
+                    except OSError:
+                        pass
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_locked_source_copy_is_still_removable(self):
+        lut = self.src / "A001C001.cube"
+        lut.write_text("LUT_3D_SIZE 2\n")
+        if hasattr(os, "chflags") and hasattr(__import__("stat"), "UF_IMMUTABLE"):
+            import stat
+            try:
+                os.chflags(lut, stat.UF_IMMUTABLE)
+            except OSError:
+                pass
+        st = engine.LutStager(run_id="run1", root=self.lutroot)
+        ref, problem = st.resolve(str(lut))
+        self.assertIsNone(problem)
+        self.assertTrue((self.lutroot / ref).is_file())
+        st.cleanup()
+        self.assertFalse((self.lutroot / "_ProxyTranscoder").exists())
+
+    def test_uses_copyfile_not_copy2(self):
+        lut = self.src / "x.cube"
+        lut.write_text("x")
+        import resolve_backend
+        with unittest.mock.patch.object(resolve_backend.shutil, "copy2",
+                                        side_effect=AssertionError("copy2")):
+            ref, problem = engine.LutStager(run_id="r", root=self.lutroot).resolve(str(lut))
+        self.assertIsNone(problem)
+        self.assertIsNotNone(ref)
+
+    def test_relative_path_never_resolves_against_cwd(self):
+        (self.src / "rel.cube").write_text("x")
+        old = os.getcwd()
+        os.chdir(self.src)
+        try:
+            ref, problem = engine.LutStager(run_id="r", root=self.lutroot).resolve("rel.cube")
+        finally:
+            os.chdir(old)
+        self.assertIsNone(ref)
+        self.assertIn("Resolve's LUT folder", problem)
+        self.assertFalse((self.lutroot / "_ProxyTranscoder").exists())
+        # Inside the LUT root, a relative path is passed straight through.
+        (self.lutroot / "Show").mkdir()
+        (self.lutroot / "Show" / "look.cube").write_text("x")
+        ref, problem = engine.LutStager(run_id="r", root=self.lutroot).resolve("Show/look.cube")
+        self.assertEqual((ref, problem), ("Show/look.cube", None))
+
+    def test_stale_run_folders_are_swept(self):
+        base = self.lutroot / "_ProxyTranscoder"
+        old_run, new_run = base / "old_run", base / "recent_run"
+        for d in (old_run, new_run):
+            d.mkdir(parents=True)
+            (d / "a.cube").write_text("x")
+        eight_days = __import__("time").time() - 8 * 24 * 3600
+        os.utime(old_run, (eight_days, eight_days))
+        lut = self.src / "x.cube"
+        lut.write_text("x")
+        st = engine.LutStager(run_id="now", root=self.lutroot)
+        st.resolve(str(lut))
+        self.assertFalse(old_run.exists())
+        self.assertTrue(new_run.exists())
+        self.assertTrue(st.run_dir.exists())
+
+    def test_failed_refresh_stays_dirty(self):
+        def boom():
+            raise RuntimeError("no")
+        lut = self.src / "x.cube"
+        lut.write_text("x")
+        st = engine.LutStager(run_id="r", root=self.lutroot)
+        st.resolve(str(lut))
+        st.refresh(SimpleNamespace(RefreshLUTList=boom))
+        self.assertTrue(st.dirty)
+        self.assertFalse(st.refreshed)
+        calls = []
+        st.refresh(SimpleNamespace(RefreshLUTList=lambda: calls.append(1)))
+        self.assertEqual(calls, [1])
+        self.assertTrue(st.refreshed)
+        self.assertFalse(st.dirty)
+
+
+class OptionalRenderKeyTests(unittest.TestCase):
+
+    def test_size_keys_are_their_own_calls(self):
+        p = profile(resolution="fit_1080p", scale_mode="pad")
+        proj = FakeProject(refuse_keys={"RenderAtSourceResolution",
+                                        "DisableSizingAndBlankingOutput"})
+        err, warnings = op.apply_to_project(proj, resolved(p), width=3840, height=2160,
+                                           fps=23.976, target_dir="/out")
+        self.assertIsNone(err)
+        main = next(c for c in proj.settings_calls if "TargetDir" in c)
+        self.assertNotIn("RenderAtSourceResolution", main)
+        self.assertNotIn("DisableSizingAndBlankingOutput", main)
+        self.assertIn({"RenderAtSourceResolution": False}, proj.settings_calls)
+        self.assertIn({"DisableSizingAndBlankingOutput": False}, proj.settings_calls)
+        self.assertEqual(len([w for w in warnings if "refused" in w]), 2, warnings)
+        self.assertFalse(any("problem applying the render settings" in w for w in warnings))
+        self.assertTrue(next(iter(proj.settings_calls[-1])) == "VideoQuality"
+                        or "VideoQuality" not in proj.settings)
+
+
+class SidecarLutPreferenceTests(unittest.TestCase):
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp(prefix="ptx_lut2_"))
+
+    def tearDown(self):
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def _touch(self, *names):
+        for n in names:
+            (self.d / n).write_text("x")
+
+    def test_exact_then_index_then_separator(self):
+        self._touch("A001C001.mov", "A001C001_alt.cube", "A001C001L01.cube")
+        self.assertEqual(op.find_sidecar_lut(self.d / "A001C001.mov").name, "A001C001L01.cube")
+        self._touch("A001C001.cube")
+        self.assertEqual(op.find_sidecar_lut(self.d / "A001C001.mov").name, "A001C001.cube")
+
+    def test_other_clips_separator_lut_is_not_taken(self):
+        self._touch("A001C001.mov", "A001C001_220101FH.mxf", "A001C001_220101FHL01.cube")
+        self.assertIsNone(op.find_sidecar_lut(self.d / "A001C001.mov"))
+        self.assertEqual(op.find_sidecar_lut(self.d / "A001C001_220101FH.mxf").name,
+                         "A001C001_220101FHL01.cube")
+
+    def test_separator_lut_without_competing_clip_still_matches(self):
+        self._touch("A001C001.mov", "A001C001_look.cube")
+        self.assertEqual(op.find_sidecar_lut(self.d / "A001C001.mov").name, "A001C001_look.cube")
+
+
+class _NeverStartProject(RecordingProject):
+    def __init__(self, events, **kw):
+        super().__init__(events, **kw)
+        self.started = False
+        self.rendering = False
+
+    def StartRendering(self, *a, **kw):
+        self.started = True
+        return super().StartRendering(*a, **kw)
+
+    def IsRenderingInProgress(self):
+        return self.rendering
+
+
+class PreRenderCancelTests(EngineCase):
+
+    def test_cancel_check_before_start_rendering(self):
+        proj = _NeverStartProject(self.events)
+        _, results = self.render(proj, auto_render=True, cancel_check=lambda: True)
+        self.assertFalse(proj.started)
+        self.assertTrue(results)
+        self.assertTrue(all(not r.success for r in results))
+        self.assertTrue(all("Cancelled" in (r.error or "") for r in results))
+
+    def test_no_cancel_still_renders(self):
+        proj = _NeverStartProject(self.events)
+        self.render(proj, auto_render=True, cancel_check=lambda: False)
+        self.assertTrue(proj.started)
+
+
+class LutCleanupLifecycleTests(EngineCase):
+
+    def setUp(self):
+        super().setUp()
+        self.lutroot = Path(tempfile.mkdtemp(prefix="ptx_lutroot3_"))
+        self._old_env = os.environ.get("PROXY_TRANSCODER_LUT_DIR")
+        os.environ["PROXY_TRANSCODER_LUT_DIR"] = str(self.lutroot)
+        first = Path(self.card.clips[0].path)
+        first.with_name(first.stem + "L01.cube").write_text("x")
+
+    def tearDown(self):
+        if self._old_env is None:
+            os.environ.pop("PROXY_TRANSCODER_LUT_DIR", None)
+        else:
+            os.environ["PROXY_TRANSCODER_LUT_DIR"] = self._old_env
+        shutil.rmtree(self.lutroot, ignore_errors=True)
+        super().tearDown()
+
+    def _staged(self):
+        return list((self.lutroot / "_ProxyTranscoder").rglob("*.cube"))
+
+    def test_queue_only_with_nothing_queued_cleans_up(self):
+        proj = _LutRenderProject(self.events)
+        proj.accept_codec = False                    # Resolve won't take the codec,
+        proj.current = {"format": "mxf_op1a", "codec": "DNxHR"}   # so nothing queues
+        _, results = self.render(proj, profile(lut_mode="sidecar"))
+        self.assertFalse(any(r.success for r in results))
+        self.assertEqual(self._staged(), [])
+
+    def test_still_rendering_keeps_staged_luts(self):
+        class Busy(_LutRenderProject):
+            def StartRendering(self, *a, **kw):
+                raise RuntimeError("Resolve went away mid-render")
+
+            def IsRenderingInProgress(self):
+                return True
+        proj = Busy(self.events)
+        with self.assertRaises(RuntimeError):
+            self.render(proj, profile(lut_mode="sidecar"), auto_render=True)
+        self.assertEqual(len(self._staged()), 1)
+
+
+class BridgeCancelBeforeRenderTests(unittest.TestCase):
+
+    def test_cancel_checked_before_prepare_and_start(self):
+        import inspect
+        import bridge
+        src = inspect.getsource(bridge.handle_render)
+        read = src.index("_read_unread_clip_props(")
+        prep = src.index("plan = proxy_mod.prepare_render(")
+        first_check = src.index("_cancel_render.is_set()", read)
+        self.assertLess(first_check, prep)
+        self.assertIn("_cancel_render.is_set()", src[prep:src.index("specs = plan.specs")])
+        call = src[src.index("results = render_proxies("):]
+        self.assertIn("cancel_check=_cancel_render.is_set", call[:call.index("\n        )\n")])
+        self.assertIn("_refine_card_from_clips(card)", src)
+
+    def test_cancel_during_clip_read_returns_cancelled_without_prepare(self):
+        import bridge
+        from unittest import mock
+        root = tempfile.mkdtemp(prefix="ptx_cancel_")
+        saved = dict(bridge._state)
+        try:
+            fx.make_canon_cinema_card(os.path.join(root, "C400"), model="C400",
+                                      letter="F", xfvc=1)
+            bridge._state.clear()
+            bridge._state.update(cards_raw=scan_input_folder(root), output_path=root,
+                                 scan_path=root)
+
+            def read_then_cancel(*a, **kw):
+                bridge._cancel_render.set()
+                return []
+            with mock.patch.object(bridge, "setup_resolve_env", lambda: None), \
+                    mock.patch.object(bridge, "connect_to_resolve", lambda: object()), \
+                    mock.patch.object(bridge, "_read_unread_clip_props", read_then_cancel), \
+                    mock.patch.object(bridge.proxy_mod, "prepare_render",
+                                      side_effect=AssertionError("prepare_render")):
+                bridge._streaming_active.set()
+                out = bridge.handle_render({"output_path": root}, 1)
+            self.assertTrue(out["cancelled"])
+            self.assertEqual(out["results"], [])
+        finally:
+            bridge._cancel_render.clear()
+            bridge._state.clear()
+            bridge._state.update(saved)
+            shutil.rmtree(root, ignore_errors=True)
+
+
+class NewsmlHrefProxyPruneTests(unittest.TestCase):
+
+    def test_proxy_href_subtree_is_pruned(self):
+        d = Path(tempfile.mkdtemp(prefix="ptx_newsml_"))
+        try:
+            clip = d / "A001C001_261110AB_CANON.MXF"
+            clip.write_bytes(b"x")
+            clip.with_suffix(".XML").write_text(
+                '<?xml version="1.0"?><newsMessage><itemSet><newsItem><contentSet>'
+                '<remoteContent href="A001C001_261110AB_CANON_Proxy.MP4">'
+                '<video width="1280" height="720" videoframerate="23.98"/>'
+                '<audio channels="2"/></remoteContent>'
+                '<remoteContent href="A001C001_261110AB_CANON.MXF" duration="10" '
+                'durationunit="seconds">'
+                '<video width="3840" height="2160" videoframerate="23.98"/>'
+                '<audio channels="4"/></remoteContent>'
+                '</contentSet></newsItem></itemSet></newsMessage>')
+            m = probe_sidecar_metadata(clip)
+            self.assertEqual((m.width, m.height, m.audio_channels), (3840, 2160, 4))
+        finally:
+            shutil.rmtree(d, ignore_errors=True)

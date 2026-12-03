@@ -1,4 +1,6 @@
 import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
 
 /// Create, edit and choose output profiles (render format, codec, bitrate,
 /// size). Built-ins are read-only; duplicate one to make your own. Codec
@@ -46,6 +48,10 @@ struct OutputProfilesEditor: View {
             bottomBar
         }
         .frame(minWidth: 740, idealWidth: 760, minHeight: 520, idealHeight: 560)
+        .onChange(of: drafts) { _, _ in
+            // An edit makes the last save error stale.
+            if !isSaving { saveError = nil }
+        }
         .task {
             guard !didLoad else { return }
             didLoad = true
@@ -257,6 +263,7 @@ private struct BuiltinProfileDetail: View {
                 specRow("Codec", [profile.displayCodec, profile.bitrateLabel].compactMap { $0 }.joined(separator: " · "))
                 specRow("Raster", profile.rasterLabel)
                 specRow("Audio", profile.audioLabel)
+                if let lut = profile.lutLabel { specRow("Viewing LUT", lut) }
                 specRow("File name", "A001C001.MXF → \(profile.namingExample())")
             }
             .font(.callout)
@@ -344,15 +351,28 @@ private struct ProfileForm: View {
         }
     }
 
-    @State private var showAdvanced = false
+    @State private var showAdvanced: Bool
+
+    init(profile: Binding<OutputProfile>, formats: [RenderFormatOption], live: Bool) {
+        _profile = profile
+        self.formats = formats
+        self.live = live
+        // Open the dailies section when the profile already uses it.
+        _showAdvanced = State(initialValue: profile.wrappedValue.usesDailiesOptions)
+    }
 
     private var autoAudioName: String { profile.isLongGOP && !profile.isMXF ? "AAC" : "PCM" }
 
     private var rasterPreview: String {
         let out = profile.previewDimensions(sampleW: 4096, sampleH: 2160)
-        let note = profile.resolution == "source"
-            ? "Unchanged"
-            : "Aspect ratio preserved, never upscaled"
+        let note: String
+        if profile.resolution == "source" {
+            note = "Unchanged"
+        } else if profile.padsToFrame {
+            note = "Padded to the exact frame"
+        } else {
+            note = "Aspect ratio preserved, never upscaled"
+        }
         return "4K DCI (4096×2160) → \(out.width)×\(out.height) · \(note)"
     }
 
@@ -446,6 +466,18 @@ private struct ProfileForm: View {
                             .foregroundStyle(.red)
                     }
                 }
+                if profile.supportsPadScaling {
+                    Picker("Scaling", selection: $profile.scaleMode) {
+                        Text("Fit aspect").tag("fit")
+                        Text("Pad to frame").tag("pad")
+                    }
+                    .pickerStyle(.segmented)
+                    if profile.scaleMode == "pad" {
+                        Text("Adds letterbox/pillarbox to match exact target frame")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
             } header: {
                 Text("Raster Size")
             } footer: {
@@ -506,9 +538,15 @@ private struct ProfileForm: View {
                 Picker("Channels", selection: $profile.audioChannelMode) {
                     Text("Same as source").tag("same_as_source")
                     Text("Discrete mono tracks").tag("mono_tracks")
+                    Text("Ch 1–2 Mono").tag("ch1_2_mono")
                     Text("Stereo mixdown").tag("stereo")
                     Divider()
                     Text("No audio").tag("none")
+                }
+                if profile.audioChannelMode == "ch1_2_mono" {
+                    Text("Exports channels 1 & 2 as discrete mono tracks")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 if profile.exportsAudio {
                     Picker("Codec", selection: $profile.audioCodec) {
@@ -573,6 +611,7 @@ private struct ProfileForm: View {
 
             Section {
                 DisclosureGroup("Advanced / Dailies", isExpanded: $showAdvanced) {
+                    LUTPicker(profile: $profile)
                     Picker("Data burn-in", selection: $profile.dataBurnIn) {
                         Text("Default (off)").tag("")
                         Text("None").tag("None")
@@ -582,13 +621,15 @@ private struct ProfileForm: View {
                              presets: ["Same as Project", "Rec.709", "Rec.709-A"])
                     TagField(title: "Gamma tag", value: $profile.gammaTag,
                              presets: ["Same as Project", "Rec.709-A", "Gamma 2.4"])
-                    Text("Leave these on Default for editorial proxies. They're for dailies that need burn-ins or tagged color.")
+                    Text("Leave these on Default for editorial proxies. They're for dailies that need a viewing LUT, burn-ins or tagged color.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             } footer: {
-                Text("Frame rate and aspect ratio always match the source so Premiere can attach the proxies.")
+                Text(profile.padsToFrame
+                     ? "Frame rate matches the source; Pad adds letterbox or pillarbox to fit the target frame."
+                     : "Frame rate and aspect ratio always match the source so Premiere can attach the proxies.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -606,16 +647,105 @@ private struct ProfileForm: View {
                 profile.maxWidth = 0
                 profile.maxHeight = 0
             }
+            if !profile.supportsPadScaling { profile.scaleMode = "fit" }
+        }
+        .onChange(of: profile.supportsPadScaling) { _, ok in
+            // e.g. a custom width or height cleared to 0: no full box to pad.
+            if !ok { profile.scaleMode = "fit" }
         }
         .onChange(of: profile.audioCodec) { _, _ in
             // Bit depth only applies to PCM.
             if !profile.audioIsPCM { profile.audioBitDepth = 0 }
+        }
+        .onChange(of: profile.lutMode) { _, mode in
+            if mode != "custom" { profile.lutPath = "" }
         }
         .onChange(of: profile.audioChannelMode) { _, mode in
             if mode == "none" {
                 profile.audioBitDepth = 0
                 profile.audioSampleRate = 0
             }
+        }
+    }
+}
+
+// MARK: - Viewing LUT
+
+/// None / the camera's per-clip sidecar `.cube` / one custom LUT file.
+private struct LUTPicker: View {
+    @Binding var profile: OutputProfile
+
+    static let lutExtensions = ["cube", "3dl", "ilut", "olut"]
+
+    /// Resolve's master LUT folder: a relative lutPath lives inside it
+    /// (the bridge never resolves one against its working directory).
+    static let resolveLUTRoot = "/Library/Application Support/Blackmagic Design/DaVinci Resolve/LUT"
+
+    /// lutPath as an absolute path (relative = inside Resolve's LUT folder).
+    private var absoluteLUTPath: String {
+        let path = profile.lutPath
+        if path.isEmpty || path.hasPrefix("/") { return path }
+        if path.hasPrefix("~") { return (path as NSString).expandingTildeInPath }
+        return (Self.resolveLUTRoot as NSString).appendingPathComponent(path)
+    }
+
+    var body: some View {
+        Picker("Viewing LUT", selection: $profile.lutMode) {
+            Text("None").tag("none")
+            Text("Camera Sidecar (.cube)").tag("sidecar")
+            Text("Custom LUT…").tag("custom")
+        }
+        switch profile.lutMode {
+        case "sidecar":
+            Text("Applies each clip's matching .cube file (e.g. Sony Venice) if present")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        case "custom":
+            LabeledContent("LUT file") {
+                HStack(spacing: Spacing.xs) {
+                    if profile.lutPath.isEmpty {
+                        Text("None chosen")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Label((profile.lutPath as NSString).lastPathComponent, systemImage: "cube")
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(absoluteLUTPath)
+                    }
+                    Button("Choose…", action: choose)
+                        .controlSize(.small)
+                    if !profile.lutPath.isEmpty {
+                        Button("Clear") { profile.lutPath = "" }
+                            .controlSize(.small)
+                    }
+                }
+            }
+            if profile.lutPath.isEmpty {
+                Text("Choose a .cube, .3dl, .ilut or .olut file.")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        default:
+            EmptyView()
+        }
+    }
+
+    private func choose() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose a Viewing LUT"
+        panel.prompt = "Choose"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = Self.lutExtensions.compactMap { UTType(filenameExtension: $0) }
+        if !profile.lutPath.isEmpty {
+            panel.directoryURL = URL(fileURLWithPath: absoluteLUTPath).deletingLastPathComponent()
+        }
+        if panel.runModal() == .OK, let url = panel.url {
+            profile.lutPath = url.path
         }
     }
 }

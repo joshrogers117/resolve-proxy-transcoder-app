@@ -28,13 +28,19 @@ struct ReorganizeView: View {
                             ConflictsCard(conflicts: conflicts)
                         }
 
-                        if !plan.warnings.isEmpty {
+                        let clockResets = clockResetWarnings(plan)
+                        let otherWarnings = warningsExcludingClockResets(plan, shown: clockResets)
+                        if !otherWarnings.isEmpty {
                             IssuesListCard(
                                 title: "Warnings",
                                 symbol: "exclamationmark.triangle",
                                 tone: .orange,
-                                items: plan.warnings
+                                items: otherWarnings
                             )
+                        }
+
+                        if !clockResets.isEmpty {
+                            ClockResetCard(warnings: clockResets)
                         }
 
                         PreviewCard(
@@ -63,7 +69,9 @@ struct ReorganizeView: View {
                 treeInitialized = true
             }
         }
-        .onChange(of: appState.reorgPlan?.moves.count ?? 0) { _, _ in
+        // Keyed on the plan's date / media groups (not just the move count),
+        // so "Fix All" / "Use date" moving cards into a new date group opens it.
+        .onChange(of: groupKey(appState.reorgPlan)) { _, _ in
             if let plan = appState.reorgPlan {
                 expandedIds = defaultExpansion(plan: plan)
             }
@@ -93,6 +101,8 @@ struct ReorganizeView: View {
         let pending = appState.pendingReviewCount
         let moveCount = plan.moves.count
         let nothingToMove = moveCount == 0 && pending == 0
+        // "Already organized" only when nothing is held back for review.
+        let cleanInPlace = nothingToMove && !hasReviewItems(plan) && plan.alreadyOrganizedCount > 0
         return HStack(spacing: Spacing.sm) {
             if pending > 0 {
                 Label(
@@ -102,13 +112,18 @@ struct ReorganizeView: View {
                 .font(.subheadline)
                 .foregroundStyle(.orange)
             } else if nothingToMove {
-                Label("Already organized — nothing to move", systemImage: "checkmark.circle")
+                Label(cleanInPlace
+                      ? "Already organized — nothing to move"
+                      : "Nothing to move",
+                      systemImage: "checkmark.circle")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             } else {
-                Text("\(moveCount) folder\(moveCount == 1 ? "" : "s") to move")
+                Text("\(moveCount) folder\(moveCount == 1 ? "" : "s") to move"
+                     + (plan.alreadyOrganizedCount > 0 ? " · \(plan.alreadyOrganizedCount) in place" : ""))
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
+                    .monospacedDigit()
             }
 
             Spacer()
@@ -144,6 +159,35 @@ struct ReorganizeView: View {
 
     private func hasReviewItems(_ plan: ReorgPlanResult) -> Bool {
         !(plan.needsReview ?? []).isEmpty || !(plan.blocked ?? []).isEmpty
+    }
+
+    /// Date / media groups of the plan's moves, so the tree re-expands when
+    /// a new group appears even if the move count stays the same.
+    private func groupKey(_ plan: ReorgPlanResult?) -> [String] {
+        guard let plan else { return [] }
+        return Set(plan.moves.map { "\($0.date)|\($0.mediaType)" }).sorted()
+    }
+
+    /// Clock-reset warnings for cards this plan actually moves (a blocked or
+    /// in-place card has nothing to re-date here).
+    private func clockResetWarnings(_ plan: ReorgPlanResult) -> [ReorgDateWarning] {
+        let sources = Set(plan.moves.map { normalizedPath($0.source) })
+        return plan.dateWarnings.filter { sources.contains(normalizedPath($0.source)) }
+    }
+
+    /// plan.warnings without the clock-reset lines the ClockResetCard already
+    /// shows, so the same advice isn't stacked in two amber boxes.
+    private func warningsExcludingClockResets(_ plan: ReorgPlanResult,
+                                              shown: [ReorgDateWarning]) -> [String] {
+        guard !shown.isEmpty else { return plan.warnings }
+        let cardIds = shown.map { "Card '\($0.cardId)'" }
+        return plan.warnings.filter { line in
+            !(line.contains("clock may be reset") && cardIds.contains { line.hasPrefix($0) })
+        }
+    }
+
+    private func normalizedPath(_ path: String) -> String {
+        URL(fileURLWithPath: path).standardizedFileURL.path
     }
 
     private func defaultExpansion(plan: ReorgPlanResult) -> Set<String> {
@@ -310,6 +354,108 @@ private struct ConflictsCard: View {
     }
 }
 
+// MARK: - Camera clock reset
+
+/// Cards whose clip dates look like a reset camera clock, each with a
+/// one-click fix to the date of the folder it was offloaded into.
+private struct ClockResetCard: View {
+    @Environment(AppState.self) private var appState
+    let warnings: [ReorgDateWarning]
+
+    private static let rowHeight: CGFloat = 34
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Spacing.sm) {
+            HStack(spacing: Spacing.xs) {
+                Image(systemName: "clock.badge.exclamationmark")
+                    .foregroundStyle(.orange)
+                Text("Camera Clock Reset Detected")
+                    .font(.headline)
+                Spacer()
+                if warnings.count > 1 {
+                    Button("Fix All (\(warnings.count))") {
+                        apply(warnings)
+                    }
+                    .controlSize(.small)
+                    .disabled(appState.isBuildingReorgPlan)
+                    .help("Use the folder date for every card listed here")
+                }
+            }
+            Text("These clips are dated far from the folder they were offloaded into. The camera's clock was probably reset, so the folder date is suggested.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            ScrollView {
+                VStack(spacing: 0) {
+                    ForEach(Array(warnings.enumerated()), id: \.element.id) { index, warning in
+                        row(warning)
+                            .frame(height: Self.rowHeight)
+                        if index < warnings.count - 1 { Divider() }
+                    }
+                }
+            }
+            .frame(height: min(CGFloat(warnings.count), 4) * Self.rowHeight + 2)
+            .scrollBounceBehavior(.basedOnSize)
+        }
+        .padding(Spacing.md)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: Radius.md, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: Radius.md, style: .continuous)
+                .strokeBorder(Color.orange.opacity(0.35), lineWidth: 0.5)
+        )
+    }
+
+    private func row(_ warning: ReorgDateWarning) -> some View {
+        let label = [warning.cameraLabel, warning.cardId].filter { !$0.isEmpty }.joined(separator: " · ")
+        return HStack(spacing: Spacing.sm) {
+            Text(label.isEmpty ? URL(fileURLWithPath: warning.source).lastPathComponent : label)
+                .font(.callout.weight(.medium))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .layoutPriority(1)
+            Spacer(minLength: Spacing.xs)
+            HStack(spacing: 4) {
+                Text(dashedDate(warning.detectedDate))
+                    .foregroundStyle(.secondary)
+                    .strikethrough(true, color: .secondary)
+                Image(systemName: "arrow.right")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                Text(dashedDate(warning.suggestedDate))
+            }
+            .font(.caption)
+            .monospacedDigit()
+            .lineLimit(1)
+            .fixedSize()
+            Button("Use \(dashedDate(warning.suggestedDate))") {
+                apply([warning])
+            }
+            .controlSize(.small)
+            .monospacedDigit()
+            .fixedSize()
+            .disabled(warning.suggestedDate.isEmpty || appState.isBuildingReorgPlan)
+        }
+        .help(warning.reason.isEmpty ? warning.source : "\(warning.reason)\n\(warning.source)")
+    }
+
+    private func apply(_ items: [ReorgDateWarning]) {
+        var overrides: [String: String] = [:]
+        for item in items where !item.suggestedDate.isEmpty {
+            overrides[item.source] = item.suggestedDate
+        }
+        Task { await appState.applyDateOverrides(overrides) }
+    }
+}
+
+/// "20261028" → "2026-10-28" (anything else unchanged).
+private func dashedDate(_ date: String) -> String {
+    guard date.count == 8, date.allSatisfy(\.isNumber) else { return date }
+    let y = date.prefix(4), m = date.dropFirst(4).prefix(2), d = date.suffix(2)
+    return "\(y)-\(m)-\(d)"
+}
+
 // MARK: - Issues list (warnings)
 
 private struct IssuesListCard: View {
@@ -345,6 +491,11 @@ private struct PreviewCard: View {
 
     private var tree: [DateGroup] { buildTree(from: plan) }
 
+    private var allInPlace: Bool {
+        plan.moves.isEmpty && (plan.blocked ?? []).isEmpty
+            && (plan.needsReview ?? []).isEmpty && plan.alreadyOrganizedCount > 0
+    }
+
     private var allIds: Set<String> {
         var ids: Set<String> = []
         for date in tree {
@@ -366,21 +517,46 @@ private struct PreviewCard: View {
                     .foregroundStyle(.secondary)
                 Text("Preview")
                     .font(.headline)
+                if plan.alreadyOrganizedCount > 0 {
+                    Chip(text: "\(plan.alreadyOrganizedCount) already in place",
+                         symbol: "checkmark.circle.fill", tone: .success, monospacedDigits: true)
+                        .help("These folders are already at their planned destination, so they won't move.")
+                }
                 Spacer()
+                if !plan.moves.isEmpty {
                 Button("Expand All") { expandedIds = allIds }
                     .buttonStyle(.borderless)
                     .controlSize(.small)
                 Button("Collapse All") { expandedIds = [] }
                     .buttonStyle(.borderless)
                     .controlSize(.small)
+                }
             }
 
-            VStack(alignment: .leading, spacing: 2) {
-                ForEach(tree) { date in
-                    DateSection(
-                        date: date,
-                        expandedIds: $expandedIds
-                    )
+            if allInPlace {
+                HStack(spacing: Spacing.sm) {
+                    Image(systemName: "checkmark.seal.fill")
+                        .font(.title2)
+                        .foregroundStyle(.green)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("All \(Format.plural(plan.alreadyOrganizedCount, "folder")) \(plan.alreadyOrganizedCount == 1 ? "is" : "are") already organized")
+                            .font(.body.weight(.medium))
+                        Text("Every card, audio and photo folder is already where this layout puts it.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.vertical, Spacing.sm)
+            } else {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(tree) { date in
+                        DateSection(
+                            date: date,
+                            expandedIds: $expandedIds
+                        )
+                    }
                 }
             }
         }

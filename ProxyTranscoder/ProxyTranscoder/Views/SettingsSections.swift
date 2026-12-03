@@ -60,9 +60,15 @@ struct SpecPills: View {
             Chip(text: codecText, symbol: "shippingbox")
                 .help("Container and codec")
             Chip(text: profile.rasterLabel, symbol: "aspectratio")
-                .help("Frame size (aspect ratio is always kept; never upscaled)")
+                .help(profile.padsToFrame
+                      ? "Frame size (scaled to fit, then letterboxed/pillarboxed to the exact frame)"
+                      : "Frame size (aspect ratio is always kept; never upscaled)")
             Chip(text: profile.audioLabel, symbol: profile.exportsAudio ? "waveform" : "speaker.slash")
                 .help("Audio")
+            if let lut = profile.lutLabel {
+                Chip(text: lut, symbol: "camera.filters", tone: .accent)
+                    .help(profile.lutMode == "custom" ? profile.lutPath : "Each clip's matching camera .cube LUT is applied when present")
+            }
             if profile.renamesOutput {
                 Chip(text: profile.namingExample(sampleStem: "<clip>"), symbol: "textformat", tone: .accent)
                     .help("Proxy file names. Premiere relinks by name, so keep the prefix/suffix in mind when attaching.")

@@ -285,11 +285,21 @@ private struct CardRow: View {
                 .toggleStyle(.checkbox)
                 .labelsHidden()
 
-            Text(card.displayLabel)
-                .font(.body.weight(.medium))
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .layoutPriority(1)
+            VStack(alignment: .leading, spacing: 0) {
+                Text(card.displayLabel)
+                    .font(.body.weight(.medium))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if let spec = card.specSummary {
+                    Text(spec)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .help(card.specHelp ?? spec)
+                }
+            }
+            .layoutPriority(1)
 
             if let assignedLabel {
                 Chip(text: assignedLabel, symbol: "tag.fill", tone: .accent)
@@ -507,7 +517,7 @@ struct CardInspectorSheet: View {
             }
             .width(min: 120, ideal: 170)
             TableColumn("Res") { clip in
-                if let r = clip.resolution { Text(r).monospacedDigit() }
+                if let r = clip.resolution { Text(r.replacingOccurrences(of: "x", with: "×")).monospacedDigit() }
                 else { Text("—").foregroundStyle(.tertiary) }
             }
             .width(min: 70, ideal: 84)
@@ -542,6 +552,88 @@ struct CardInspectorSheet: View {
             }
             .width(min: 38, ideal: 44)
         }
+    }
+}
+
+// MARK: - Card spec summary
+
+extension CardInfo {
+    /// The most frequent value; ties go to the one seen first in `clips`
+    /// order, so the summary never flips between renders.
+    private static func mostCommon<T: Hashable>(_ values: [T]) -> T? {
+        var counts: [T: Int] = [:]
+        var order: [T] = []
+        for v in values {
+            if counts[v] == nil { order.append(v) }
+            counts[v, default: 0] += 1
+        }
+        var best: T?
+        var bestCount = 0
+        for v in order where counts[v, default: 0] > bestCount {
+            best = v
+            bestCount = counts[v, default: 0]
+        }
+        return best
+    }
+
+    private static func distinct<T: Hashable>(_ values: [T]) -> [T] {
+        var seen: Set<T> = []
+        return values.filter { seen.insert($0).inserted }
+    }
+
+    private var specResolutions: [String] { clips.compactMap(\.resolution).filter { !$0.isEmpty } }
+    private var specFrameRates: [Double] { clips.compactMap(\.fps).filter { $0 > 0 } }
+
+    /// Clips disagree on frame size or frame rate.
+    var hasMixedSpecs: Bool {
+        Self.distinct(specResolutions).count > 1 || Self.distinct(specFrameRates).count > 1
+    }
+
+    /// The card's most common clip spec, e.g. "8.6K · 23.976 · 4ch", with
+    /// "+ mixed" when its clips differ in size or rate (nil when the scan
+    /// couldn't read any of size, frame rate or audio).
+    var specSummary: String? {
+        var parts: [String] = []
+        if let res = Self.mostCommon(specResolutions) {
+            parts.append(Format.rasterShort(res))
+        }
+        if let fps = Self.mostCommon(specFrameRates) {
+            parts.append(Format.fps(fps))
+        }
+        if let ch = Self.mostCommon(clips.compactMap(\.audioChannels).filter { $0 > 0 }) {
+            parts.append("\(ch)ch")
+        }
+        guard !parts.isEmpty else { return nil }
+        return parts.joined(separator: " · ") + (hasMixedSpecs ? " + mixed" : "")
+    }
+
+    /// Full-size tooltip from the same aggregated specs:
+    /// "8640×5760 · 23.976 fps · 4 ch · X-OCN ST", plus every size and rate
+    /// on the card when they differ.
+    var specHelp: String? {
+        var parts: [String] = []
+        if let r = Self.mostCommon(specResolutions) {
+            parts.append(r.replacingOccurrences(of: "x", with: "×"))
+        }
+        if let f = Self.mostCommon(specFrameRates) { parts.append("\(Format.fps(f)) fps") }
+        if let ch = Self.mostCommon(clips.compactMap(\.audioChannels).filter { $0 > 0 }) {
+            parts.append("\(ch) ch")
+        }
+        if let codec = Self.mostCommon(clips.compactMap(\.codec).filter { !$0.isEmpty }) {
+            parts.append(codec)
+        }
+        guard !parts.isEmpty else { return nil }
+        var lines = [parts.joined(separator: " · ")]
+        let sizes = Self.distinct(specResolutions)
+        if sizes.count > 1 {
+            lines.append("Sizes: " + sizes.map { $0.replacingOccurrences(of: "x", with: "×") }
+                .joined(separator: ", "))
+        }
+        let rates = Self.distinct(specFrameRates)
+        if rates.count > 1 {
+            lines.append("Frame rates: " + rates.map { Format.fps($0) }.joined(separator: ", "))
+        }
+        return lines.joined(separator: "\n")
     }
 }
 

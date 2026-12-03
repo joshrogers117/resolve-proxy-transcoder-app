@@ -39,15 +39,37 @@ enum SnapshotRunner {
                       AnyView(OutputProfilesEditor(drafts: editorProfiles, highlighted: editorProfiles.first?.id)
                         .environment(ready).ignoresSafeArea()),
                       CGSize(width: 780, height: 580), .darkAqua, false))
+        let dailies = SampleData.dailiesProfile()
+        shots.append(("03b_profile_editor_dailies_dark",
+                      AnyView(OutputProfilesEditor(drafts: editorProfiles + [dailies], highlighted: dailies.id)
+                        .environment(ready).ignoresSafeArea()),
+                      CGSize(width: 780, height: 1180), .darkAqua, false))
         shots.append(("04_reorganize_dark", AnyView(ReorganizeView().environment(reorg).ignoresSafeArea()),
                       CGSize(width: 640, height: 580), .darkAqua, false))
+        let clockReorg = SampleData.reorganizeClockResetState()
+        shots.append(("04b_reorganize_clock_warning_dark",
+                      AnyView(ReorganizeView().environment(clockReorg).ignoresSafeArea()),
+                      CGSize(width: 640, height: 720), .darkAqua, false))
         shots.append(("05_rendering_dark", window(rendering), CGSize(width: 580, height: 680), .darkAqua, true))
         shots.append(("06_results_dark", window(results), CGSize(width: 580, height: 680), .darkAqua, true))
+        let inspected = SampleData.inspectorState()
+        shots.append(("07_card_clips_popover_dark",
+                      AnyView(CardInspectorSheet(cardSource: SampleData.inspectedCardSource)
+                        .environment(inspected).ignoresSafeArea()),
+                      CGSize(width: 600, height: 500), .darkAqua, false))
 
         for (name, view, size, appearance, toolbar) in shots {
             let url = dir.appendingPathComponent("\(name).png")
-            // The profile editor scrolls to its Raster / Audio / Naming sections.
-            let scroll: CGFloat? = name.contains("profile_editor") ? 395 : nil
+            // The profile editor scrolls to its Raster / Audio / Naming sections
+            // (the dailies shot further, to the expanded LUT controls).
+            let scroll: CGFloat?
+            if name.hasPrefix("03b_") {
+                scroll = 215
+            } else if name.contains("profile_editor") {
+                scroll = 395
+            } else {
+                scroll = nil
+            }
             if let data = render(view, size: size, appearance: appearance, withToolbar: toolbar, scrollTo: scroll) {
                 do {
                     try data.write(to: url)
@@ -186,7 +208,7 @@ private enum SampleData {
      {"id":"builtin.prores-lt","name":"ProRes 422 LT","format":"mov","codec":"ProRes422LT","codec_label":"Apple ProRes 422 LT","resolution":"source","audio_codec":"auto","builtin":true,"family":"prores","extension":".mov"},
      {"id":"builtin.prores-proxy-1080p","name":"ProRes 422 Proxy (1080p)","format":"mov","codec":"ProRes422P","codec_label":"Apple ProRes 422 Proxy","resolution":"fit_1080p","audio_codec":"lpcm","builtin":true,"audio_bit_depth":24,"audio_sample_rate":48000,"filename_suffix":"_Proxy","family":"prores","extension":".mov","summary":"QuickTime · Apple ProRes 422 Proxy · fit 1080p · PCM 24-bit 48 kHz · <clip>_Proxy"},
      {"id":"builtin.h264-1080p-proxy","name":"H.264 1080p (_Proxy)","format":"mov","codec":"H264","codec_label":"H.264","resolution":"fit_1080p","audio_codec":"auto","builtin":true,"filename_suffix":"_Proxy","family":"h264","extension":".mov"},
-     {"id":"user.offline720","name":"Premiere Offline 720 (mono)","format":"mov","codec":"ProRes422P","codec_label":"Apple ProRes 422 Proxy","resolution":"custom","max_width":1280,"max_height":720,"audio_codec":"lpcm","builtin":false,"audio_channel_mode":"mono_tracks","audio_bit_depth":24,"audio_sample_rate":48000,"filename_prefix":"","filename_suffix":"_PX","data_burn_in":"None","family":"prores","extension":".mov"}]
+     {"id":"user.offline720","name":"Premiere Offline 720 (mono)","format":"mov","codec":"ProRes422P","codec_label":"Apple ProRes 422 Proxy","resolution":"custom","max_width":1280,"max_height":720,"audio_codec":"lpcm","builtin":false,"audio_channel_mode":"mono_tracks","audio_bit_depth":24,"audio_sample_rate":48000,"filename_prefix":"","filename_suffix":"_PX","data_burn_in":"None","scale_mode":"fit","lut_mode":"none","lut_path":"","family":"prores","extension":".mov"}]
     """#
 
     static func profiles() -> [OutputProfile] {
@@ -195,6 +217,14 @@ private enum SampleData {
 
     static func editorDrafts() -> [OutputProfile] {
         profiles().filter { !$0.builtin }
+    }
+
+    /// A Venice dailies profile using every Phase A–C option.
+    static func dailiesProfile() -> OutputProfile {
+        let json = #"""
+        {"id":"user.venice-dailies","name":"Venice Dailies (ProRes Proxy, LUT)","format":"mov","codec":"ProRes422P","codec_label":"Apple ProRes 422 Proxy","resolution":"fit_1080p","scale_mode":"pad","audio_codec":"lpcm","audio_channel_mode":"ch1_2_mono","audio_bit_depth":24,"audio_sample_rate":48000,"filename_suffix":"_DLY","data_burn_in":"Same as project","color_space_tag":"Rec.709","gamma_tag":"Gamma 2.4","lut_mode":"sidecar","lut_path":"","builtin":false,"family":"prores","extension":".mov"}
+        """#
+        return try! JSONDecoder().decode(OutputProfile.self, from: Data(json.utf8))
     }
 
     static func clip(_ name: String, res: String, fps: Double, ch: Int, codec: String,
@@ -240,24 +270,24 @@ private enum SampleData {
         let unk = "\(root)/20261118/Misc/Phone_BRoll"
         return [
             card(id: "A999", camera: "Venice2", type: "Venice2", folder: venice,
-                 clips: clips("A999C0", 7, res: "8640×5760", fps: 23.976, ch: 4, codec: "X-OCN XT", ext: "mxf", folder: venice),
+                 clips: clips("A999C0", 7, res: "8640x5760", fps: 23.976, ch: 4, codec: "X-OCN XT", ext: "mxf", folder: venice),
                  proxyFolder: "\(day)/Venice2_Proxy"),
             card(id: "A998", camera: "Venice2", type: "Venice2", folder: "\(day)/Venice2/A998",
-                 clips: clips("A998C0", 12, res: "8640×5760", fps: 23.976, ch: 4, codec: "X-OCN XT", ext: "mxf",
+                 clips: clips("A998C0", 12, res: "8640x5760", fps: 23.976, ch: 4, codec: "X-OCN XT", ext: "mxf",
                               proxied: 5, folder: "\(day)/Venice2/A998"),
                  proxyFolder: "\(day)/Venice2_Proxy"),
             card(id: "B001", camera: "FX6", type: "FX6", folder: fx6a,
-                 clips: clips("B001C0", 18, res: "3840×2160", fps: 23.976, ch: 4, codec: "XAVC S-I", ext: "MP4",
+                 clips: clips("B001C0", 18, res: "3840x2160", fps: 23.976, ch: 8, codec: "XAVC S-I", ext: "MP4",
                               proxied: 18, folder: fx6a),
                  proxyFolder: "\(day)/FX6_Proxy"),
             card(id: "B006", camera: "FX6", type: "FX6", folder: fx6b,
-                 clips: clips("B006C0", 9, res: "3840×2160", fps: 23.976, ch: 4, codec: "XAVC S-I", ext: "MP4", folder: fx6b),
+                 clips: clips("B006C0", 9, res: "3840x2160", fps: 23.976, ch: 8, codec: "XAVC S-I", ext: "MP4", folder: fx6b),
                  proxyFolder: "\(day)/FX6_Proxy"),
             card(id: "C002", camera: "Z7II", type: "Z7II", folder: z7,
-                 clips: clips("DSC_0", 6, res: "3840×2160", fps: 25, ch: 2, codec: "H.264", ext: "MOV", folder: z7),
+                 clips: clips("DSC_0", 6, res: "3840x2160", fps: 25, ch: 2, codec: "H.264", ext: "MOV", folder: z7),
                  confidence: "strong", proxyFolder: "\(day)/Z7II_Proxy"),
             card(id: "Phone_BRoll", camera: "Unidentified", type: "Unknown", folder: unk,
-                 clips: clips("IMG_40", 4, res: "1920×1080", fps: 29.97, ch: 2, codec: "HEVC", ext: "MOV", folder: unk),
+                 clips: clips("IMG_40", 4, res: "1920x1080", fps: 29.97, ch: 2, codec: "HEVC", ext: "MOV", folder: unk),
                  confidence: "unresolved", needsReview: true, reason: "unidentified-camera",
                  proxyFolder: "\(root)/20261118/Misc/Phone_BRoll_Proxy"),
         ]
@@ -402,6 +432,48 @@ private enum SampleData {
                 "candidates": [["camera_type": "Apple", "camera_label": "iPhone"]], "clip_count": 4,
             ]],
             "blocked": [],
+        ] as [String: Any])
+        return state
+    }
+
+    static var inspectedCardSource: String { "\(root)/20261118/Videos/Venice2/A999" }
+
+    static func inspectorState() -> AppState {
+        let state = readyState()
+        state.cameraAssignments[inspectedCardSource] = "Venice2_A"
+        return state
+    }
+
+    static func reorganizeClockResetState() -> AppState {
+        let state = readyState()
+        let src = "/Volumes/SHUTTLE_02/Northwind_Offload"
+        state.selectedFolder = URL(fileURLWithPath: src)
+        func move(_ source: String, _ dest: String, _ date: String, _ type: String, _ model: String,
+                  _ reel: String, _ files: Int) -> [String: Any] {
+            ["source": "\(src)/\(source)", "destination": "\(root)/\(date)/\(dest)", "media_type": type,
+             "camera_model": model, "reel": reel, "date": date, "file_count": files]
+        }
+        func warning(_ card: String) -> [String: Any] {
+            ["source": "\(src)/20261028/A_Venice/\(card)", "card_id": card, "camera_label": "Venice2",
+             "detected_date": "20220101", "suggested_date": "20261028",
+             "reason": "Clip dates (2022-01-01) are 1031 days from the folder date (2026-10-28); the camera clock may have been reset."]
+        }
+        state.reorgFolderTemplate = ReorgFolderTemplate.standard.rawValue
+        state.reorgJobName = "RS_2611_Northwind_Launch"
+        state.reorgPlan = decode(ReorgPlanResult.self, [
+            "job_name": "RS_2611_Northwind_Launch", "root_path": root, "folder_template": "standard",
+            "moves": [
+                move("20261028/A_Venice/A001", "Videos/Venice2/A001", "20220101", "video", "Venice2", "A001", 14),
+                move("20261028/A_Venice/A002", "Videos/Venice2/A002", "20220101", "video", "Venice2", "A002", 9),
+                move("20261028/B_FX6/B003", "Videos/FX6/B003", "20261028", "video", "FX6", "B003", 21),
+                move("20261028/Sound/833_D2", "Audio/833/833_D2", "20261028", "audio", "833", "833_D2", 48),
+            ],
+            "warnings": [],
+            "conflicts": [],
+            "needs_review": [],
+            "blocked": [],
+            "date_warnings": [warning("A001"), warning("A002")],
+            "already_organized_count": 2,
         ] as [String: Any])
         return state
     }
