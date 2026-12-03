@@ -391,6 +391,18 @@ def _lut_path(value, name: str) -> str:
     return text
 
 
+def _sidecar_lut_stem_matches(lut_stem: str, clip_stem: str) -> bool:
+    """A LUT stem belongs to the clip when it is the clip stem itself, the
+    stem plus a Sony-style 'L01' index, or the stem plus a separator
+    ('_', '-', '.') and anything. 'C0010.cube' / 'C0010L01.cube' never
+    belong to C001.MXF (both casefolded)."""
+    if not lut_stem.startswith(clip_stem):
+        return False
+    rest = lut_stem[len(clip_stem):]
+    return (rest == "" or re.fullmatch(r"l\d{1,3}", rest) is not None
+            or rest[0] in ("_", "-", "."))
+
+
 def find_sidecar_lut(clip_path) -> Optional[Path]:
     """The camera's per-clip LUT beside a clip: a '{stem}*.cube' file in the
     clip's folder, matched case-insensitively (Sony Venice 2 writes
@@ -404,7 +416,7 @@ def find_sidecar_lut(clip_path) -> Optional[Path]:
             return None
         hits = sorted(
             (e for e in p.parent.iterdir()
-             if e.name.casefold().startswith(stem)
+             if _sidecar_lut_stem_matches(e.stem.casefold(), stem)
              and e.suffix.casefold() == ".cube"
              and not e.name.startswith(".")
              and e.is_file()),
@@ -559,10 +571,15 @@ def output_dimensions(profile: OutputProfile, width: int, height: int) -> Tuple[
         return _even(w / div), _even(h / div)
     box_w, box_h = _fit_box(profile)
     if profile.pads_to_box:
-        # Exact box frame (letterboxed/pillarboxed by Resolve's scale-to-fit),
-        # never larger than the source in both directions: a source already
-        # inside the box keeps its own size.
-        if w <= box_w and h <= box_h:
+        # Exact box frame (letterboxed/pillarboxed by Resolve's scale-to-fit).
+        # A preset box (fit_1080p / fit_720p) turns portrait for portrait
+        # footage, so a vertical phone clip isn't a thin strip in a landscape
+        # frame; an explicit custom W x H is kept as the user typed it.
+        if profile.resolution in FIT_BOXES and h > w and box_w > box_h:
+            box_w, box_h = box_h, box_w
+        # A source already inside the box with the box's aspect keeps its own
+        # size (never upscaled); a smaller source of another aspect is padded.
+        if w <= box_w and h <= box_h and abs(w / h - box_w / box_h) <= 0.01:
             return w, h
         return box_w, box_h
     scale = min(box_w / w if box_w else 1.0, box_h / h if box_h else 1.0, 1.0)
@@ -921,6 +938,14 @@ def apply_to_project(project, resolved: ResolvedProfile, *, width: int, height: 
         # a uniquified name would break the exact-stem post-render check.
         "UseUniqueFilenames": False,
     }
+    if profile.resolution != "source":
+        # A loaded preset that renders at source resolution would ignore the
+        # target size.
+        settings["RenderAtSourceResolution"] = False
+    if profile.pads_to_box:
+        # Sizing/blanking must apply to the output so the picture is fit
+        # inside the exact box (Resolve 21.2 render settings keys).
+        settings["DisableSizingAndBlankingOutput"] = False
     if profile.container.network_optimization:
         settings["NetworkOptimization"] = True
     if not project.SetRenderSettings(settings):

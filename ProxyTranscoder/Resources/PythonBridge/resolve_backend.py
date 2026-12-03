@@ -15,11 +15,14 @@ import sys
 import re
 import json
 import time
+import uuid
+import shutil
+import hashlib
 import logging
 from pathlib import Path
 from collections import defaultdict
 from datetime import datetime
-from typing import Optional, List, Dict
+from typing import Optional, List, Dict, Tuple
 
 from detectors import add_resolve_evidence as _add_resolve_evidence
 from output_profiles import (
@@ -519,12 +522,22 @@ def _set_item_lut(item, lut_path: str) -> bool:
     """LUT on node 1 of a timeline item's grade. Resolve 21's canonical call
     is Graph.SetLUT(nodeIndex, lutPath) via TimelineItem.GetNodeGraph();
     TimelineItem.SetLUT(nodeIndex, lutPath) is the deprecated form, tried as
-    a fallback for older Resolves. Never raises."""
+    a fallback for older Resolves. lut_path is relative to Resolve's LUT
+    folder (Resolve refuses files it hasn't discovered there). Never raises."""
     getter = getattr(item, "GetNodeGraph", None)
     if callable(getter):
         try:
             graph = getter()
             if graph is not None and graph.SetLUT(1, lut_path):
+                reader = getattr(graph, "GetLUT", None)
+                if callable(reader):
+                    try:
+                        got = reader(1)
+                        if not got:
+                            log.debug(f"Graph.GetLUT(1) is empty after SetLUT for "
+                                      f"{_item_name(item)}")
+                    except Exception:
+                        pass
                 return True
         except Exception as e:
             log.debug(f"Graph.SetLUT failed for {_item_name(item)}: {e}")
@@ -542,48 +555,189 @@ def _names_text(names: List[str]) -> str:
     return f"{', '.join(names[:3])}{more}"
 
 
-def _apply_luts(project, timeline, profile: OutputProfile) -> List[str]:
+# ---------------------------------------------------------------------------
+# LUT staging. Resolve's SetLUT only takes LUTs it has discovered in its LUT
+# folder (after RefreshLUTList), referenced by their path relative to that
+# folder; a .cube on a camera drive or anywhere else is refused. So every
+# LUT outside the folder is COPIED into <lut root>/_ProxyTranscoder/<run id>/
+# for the run, and the run's folder is removed once rendering has finished.
+# ---------------------------------------------------------------------------
+
+LUT_STAGING_DIRNAME = "_ProxyTranscoder"
+_MAC_RESOLVE_LUT_ROOT = "/Library/Application Support/Blackmagic Design/DaVinci Resolve/LUT"
+
+
+def _resolve_lut_root() -> Path:
+    """Resolve's master LUT folder. PROXY_TRANSCODER_LUT_DIR overrides it
+    (hermetic tests, unusual installs)."""
+    env = os.environ.get("PROXY_TRANSCODER_LUT_DIR")
+    if env:
+        return Path(env).expanduser()
+    if sys.platform.startswith("win"):
+        base = os.environ.get("PROGRAMDATA", r"C:\ProgramData")
+        return Path(base) / "Blackmagic Design" / "DaVinci Resolve" / "Support" / "LUT"
+    if sys.platform.startswith("linux"):
+        return Path("/opt/resolve/LUT")
+    return Path(_MAC_RESOLVE_LUT_ROOT)
+
+
+def _rel_inside(path: Path, root: Path) -> Optional[str]:
+    """path relative to root (posix separators) when it is strictly inside
+    it, else None. Both resolved, so symlinked roots still match."""
+    try:
+        rel = Path(os.path.realpath(path)).relative_to(Path(os.path.realpath(root)))
+    except (ValueError, OSError):
+        return None
+    text = rel.as_posix()
+    return text if text not in ("", ".") else None
+
+
+class LutStager:
+    """Maps a profile's LUT files to the relative paths Resolve's SetLUT
+    takes, copying external ones into the LUT folder for one run.
+
+    The caller owns cleanup(): call it only after Resolve has rendered (it
+    reads the LUT at render time, not at SetLUT)."""
+
+    def __init__(self, run_id: Optional[str] = None, root: Optional[Path] = None):
+        self.root = Path(root) if root is not None else _resolve_lut_root()
+        self.run_id = run_id or (f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_"
+                                 f"{os.getpid()}_{uuid.uuid4().hex[:6]}")
+        self._refs: Dict[str, str] = {}      # abs source path -> relative ref
+        self.staged_count = 0
+        self.dirty = False                   # staged since the last refresh
+        self.refreshed = False
+
+    @property
+    def run_dir(self) -> Path:
+        return self.root / LUT_STAGING_DIRNAME / self.run_id
+
+    def resolve(self, lut_path: str) -> Tuple[Optional[str], Optional[str]]:
+        """(relative ref for SetLUT, None) or (None, warning text)."""
+        text = str(lut_path or "").strip()
+        if not text:
+            return None, "no LUT file was chosen"
+        p = Path(text).expanduser()
+        if not p.is_absolute():
+            candidate = self.root / p
+            rel = _rel_inside(candidate, self.root)
+            if rel is not None and candidate.is_file():
+                return rel, None     # already one of Resolve's LUTs
+            if not os.path.isfile(text):
+                return None, f"the LUT {text} wasn't found in Resolve's LUT folder ({self.root})"
+            p = Path(os.path.abspath(text))
+        if not p.is_file():
+            return None, f"the LUT {text} wasn't found"
+        rel = _rel_inside(p, self.root)
+        if rel is not None:
+            return rel, None
+        return self._stage(p)
+
+    def _stage(self, src: Path) -> Tuple[Optional[str], Optional[str]]:
+        key = os.path.abspath(str(src))
+        if key in self._refs:
+            return self._refs[key], None
+        digest = hashlib.sha1(key.encode("utf-8", "surrogateescape")).hexdigest()[:10]
+        name = f"{digest}_{src.name}"
+        dest = self.run_dir / name
+        try:
+            self.run_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(str(src), str(dest))
+        except OSError as e:
+            msg = (f"couldn't copy the LUT {src.name} into Resolve's LUT folder "
+                   f"({self.root}): {e.strerror or e}. Make that folder writable "
+                   "for your user (or copy the LUT there yourself)")
+            log.warning(msg)
+            return None, msg
+        rel = f"{LUT_STAGING_DIRNAME}/{self.run_id}/{name}"
+        self._refs[key] = rel
+        self.staged_count += 1
+        self.dirty = True
+        return rel, None
+
+    def refresh(self, project) -> None:
+        """project.RefreshLUTList() once for everything staged so far."""
+        if self.refreshed and not self.dirty:
+            return
+        refresher = getattr(project, "RefreshLUTList", None)
+        if callable(refresher):
+            try:
+                refresher()
+            except Exception as e:
+                log.debug(f"RefreshLUTList failed: {e}")
+        self.refreshed, self.dirty = True, False
+
+    def cleanup(self) -> None:
+        """Remove this run's staged LUTs, and the _ProxyTranscoder folder
+        when nothing else is left in it. Never raises."""
+        try:
+            if self.run_dir.exists():
+                shutil.rmtree(self.run_dir, ignore_errors=True)
+            parent = self.run_dir.parent
+            if parent.is_dir() and not any(parent.iterdir()):
+                parent.rmdir()
+        except OSError as e:
+            log.debug(f"LUT staging cleanup failed: {e}")
+
+
+def _apply_luts(project, timeline, profile: OutputProfile,
+                stager: Optional[LutStager] = None) -> List[str]:
     """Put the profile's viewing LUT on every clip of the timeline's first
     video track: the per-clip camera .cube beside each source (sidecar) or
-    one user-chosen file (custom). Returns warnings; never raises, and a LUT
-    problem never stops the job (the proxy renders without that LUT)."""
+    one user-chosen file (custom). Every LUT is first made visible to
+    Resolve (already in its LUT folder, or staged into it), then the LUT list
+    is refreshed ONCE and SetLUT gets the folder-relative path. Returns
+    warnings; never raises, and a LUT problem never stops the job (the proxy
+    renders without that LUT). The stager's cleanup is the caller's job."""
     if not profile.applies_lut:
         return []
+    if stager is None:
+        stager = LutStager()
     warnings: List[str] = []
-    custom = None
+    custom_ref = None
     if profile.lut_mode == "custom":
-        custom = profile.lut_path
-        if not custom or not os.path.isfile(custom):
-            return [f"The custom LUT {custom or '(none)'} wasn't found, so these "
-                    "proxies were rendered without a LUT."]
-    # Resolve only applies LUTs it has discovered; harmless when it has.
-    refresher = getattr(project, "RefreshLUTList", None)
-    if callable(refresher):
-        try:
-            refresher()
-        except Exception as e:
-            log.debug(f"RefreshLUTList failed: {e}")
+        custom_ref, problem = stager.resolve(profile.lut_path)
+        if custom_ref is None:
+            if "wasn't found" in (problem or "") or not profile.lut_path:
+                return [f"The custom LUT {profile.lut_path or '(none)'} wasn't found, so "
+                        "these proxies were rendered without a LUT."]
+            return [f"The custom LUT wasn't applied: {problem}. These proxies were "
+                    "rendered without a LUT."]
     try:
         items = list(timeline.GetItemListInTrack("video", 1) or [])
     except Exception as e:
         return [f"Couldn't read the timeline's clips to apply the LUT ({e}); "
                 "rendered without a LUT."]
     no_sidecar: List[str] = []
-    refused: List[str] = []
+    not_staged: List[str] = []
+    planned = []      # (item, ref, display name of the source LUT)
     for item in items:
-        lut = custom
-        if lut is None:
-            src = _timeline_item_path(item)
-            found = find_sidecar_lut(src) if src else None
-            if found is None:
-                no_sidecar.append(Path(src).name if src else _item_name(item))
-                continue
-            lut = str(found)
-        if not _set_item_lut(item, lut):
-            refused.append(f"{_item_name(item)} ({os.path.basename(lut)})")
+        if custom_ref is not None:
+            planned.append((item, custom_ref, os.path.basename(profile.lut_path)))
+            continue
+        src = _timeline_item_path(item)
+        found = find_sidecar_lut(src) if src else None
+        if found is None:
+            no_sidecar.append(Path(src).name if src else _item_name(item))
+            continue
+        ref, _problem = stager.resolve(str(found))
+        if ref is None:
+            not_staged.append(f"{_item_name(item)} ({found.name})")
+            continue
+        planned.append((item, ref, found.name))
+    if planned:
+        stager.refresh(project)   # once, after everything is staged
+    refused: List[str] = []
+    for item, ref, shown in planned:
+        if not _set_item_lut(item, ref):
+            refused.append(f"{_item_name(item)} ({shown})")
     if no_sidecar:
         warnings.append(f"No sidecar .cube LUT beside {_names_text(no_sidecar)}; "
                         "rendered without a LUT.")
+    if not_staged:
+        warnings.append(f"Couldn't copy the LUT for {_names_text(not_staged)} into "
+                        f"Resolve's LUT folder ({stager.root}); make it writable. "
+                        "Rendered without a LUT.")
     if refused:
         warnings.append(f"Resolve refused the LUT for {_names_text(refused)}; "
                         "rendered without it.")
@@ -596,29 +750,33 @@ def _aspect_differs(a_w: int, a_h: int, b_w: int, b_h: int) -> bool:
     return abs(a_w / a_h - b_w / b_h) > 0.005
 
 
-def _apply_pad_scaling(project, timeline, profile: OutputProfile,
-                       width: int, height: int) -> List[str]:
-    """scale_mode 'pad': the proxy is the exact box size with the whole
-    picture fit inside it (letterbox/pillarbox, no crop, no stretch). The
-    timeline is the source size and the render is the box size, so Resolve's
-    mismatched-resolution behaviour decides how the picture lands in the
-    frame: 'scaleToFit' ("Scale entire image to fit") for both input and
-    output scaling. Only when the box's aspect differs from the source's.
-    Returns warnings; never raises."""
-    if not profile.pads_to_box:
+def _apply_pad_scaling(timeline, out_w: int, out_h: int,
+                       src_w: int = 0, src_h: int = 0) -> List[str]:
+    """scale_mode 'pad' (call only for a profile that pads_to_box): the
+    proxy is exactly out_w x out_h with the whole picture fit inside it
+    (letterbox/pillarbox, no crop, no stretch). The TIMELINE gets its own
+    output resolution (not matching the timeline resolution) and Resolve's
+    "Scale entire image to fit" for both input and output mismatches. Only
+    the timeline is changed, never the project (a reused project's other
+    timelines keep their scaling). Nothing when the box has the source's
+    aspect. Returns warnings; never raises."""
+    if not (out_w and out_h):
         return []
-    out_w, out_h = output_dimensions(profile, width, height)
-    if not _aspect_differs(width, height, out_w, out_h):
+    if src_w and src_h and not _aspect_differs(src_w, src_h, out_w, out_h):
         return []
-    ok = True
-    for key in ("timelineInputResMismatchBehavior", "timelineOutputResMismatchBehavior"):
-        if not (_set_setting(timeline, key, "scaleToFit")
-                or _set_setting(project, key, "scaleToFit")):
-            ok = False
-    if ok:
+    refused = []
+    for key, value in (("timelineOutputResMatchTimelineRes", "0"),
+                       ("timelineOutputResolutionWidth", str(out_w)),
+                       ("timelineOutputResolutionHeight", str(out_h)),
+                       ("timelineInputResMismatchBehavior", "scaleToFit"),
+                       ("timelineOutputResMismatchBehavior", "scaleToFit")):
+        if not _set_setting(timeline, key, value):
+            refused.append(key)
+    if not refused:
         return []
     return [f"Resolve didn't take 'scale entire image to fit' for the {out_w}x{out_h} "
-            "padded frame; check the proxies for cropping or stretching."]
+            f"padded frame ({', '.join(refused)}); check the proxies for cropping "
+            "or stretching."]
 
 
 def _open_render_project(pm, project_mode: str):
@@ -658,6 +816,38 @@ def render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
                    profile: Optional[OutputProfile] = None,
                    project_mode: str = "new",
                    force_rerender: bool = False) -> List[RenderResult]:
+    """Create the Resolve project, timelines and render jobs (see
+    _render_proxies). LUTs the profile needs are staged into Resolve's LUT
+    folder for this run and removed in `finally` once rendering is over
+    (auto_render). Queued-only jobs (no auto_render) still need them when the
+    user renders later, so those staged LUTs are left in place."""
+    eff = profile or default_profile()
+    lut_stager = LutStager() if eff.applies_lut else None
+    try:
+        return _render_proxies(resolve, specs, output_base, bitrate=bitrate,
+                               auto_render=auto_render,
+                               progress_callback=progress_callback,
+                               output_mode=output_mode, profile=profile,
+                               project_mode=project_mode,
+                               force_rerender=force_rerender,
+                               lut_stager=lut_stager)
+    finally:
+        if lut_stager is not None:
+            if auto_render or not lut_stager.staged_count:
+                lut_stager.cleanup()
+            else:
+                log.info(f"Staged LUTs left in {lut_stager.run_dir} for the queued "
+                         "render jobs; delete the folder after rendering.")
+
+
+def _render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
+                    bitrate: int = 0, auto_render: bool = False,
+                    progress_callback=None,
+                    output_mode: str = "sibling",
+                    profile: Optional[OutputProfile] = None,
+                    project_mode: str = "new",
+                    force_rerender: bool = False,
+                    lut_stager: Optional[LutStager] = None) -> List[RenderResult]:
     """
     Create Resolve project, timelines, and render jobs for proxy transcoding.
 
@@ -871,9 +1061,12 @@ def render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
         # Viewing LUT (sidecar / custom) and exact-frame padding, both on the
         # filled timeline before the job is queued. Non-fatal: problems are
         # result warnings, the proxy still renders.
-        for w in (_apply_luts(project, timeline, profile)
-                  + _apply_pad_scaling(project, timeline, profile,
-                                       spec.width, spec.height)):
+        pad_warnings: List[str] = []
+        if profile.pads_to_box:
+            out_w, out_h = output_dimensions(profile, spec.width, spec.height)
+            pad_warnings = _apply_pad_scaling(timeline, out_w, out_h,
+                                              spec.width, spec.height)
+        for w in (_apply_luts(project, timeline, profile, lut_stager) + pad_warnings):
             result.warnings.append(w)
             log.warning(f"  {spec.timeline_name}: {w}")
 

@@ -24,3 +24,9 @@ if _BRIDGE_DIR not in sys.path:
     sys.path.insert(0, _BRIDGE_DIR)
 
 BRIDGE_DIR = _BRIDGE_DIR
+
+# Hermetic Resolve LUT root: LUT staging (resolve_backend._resolve_lut_root)
+# must never write into the real /Library/.../DaVinci Resolve/LUT folder.
+if not os.environ.get("PROXY_TRANSCODER_LUT_DIR"):
+    import tempfile as _tempfile
+    os.environ["PROXY_TRANSCODER_LUT_DIR"] = _tempfile.mkdtemp(prefix="ptx_test_lutroot_")

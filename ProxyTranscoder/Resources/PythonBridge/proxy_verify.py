@@ -21,7 +21,7 @@ Callers decide what to do with the answer; nothing here deletes anything.
 import os
 import struct
 from dataclasses import dataclass
-from typing import Iterator, Optional, Tuple
+from typing import Dict, Iterator, Optional, Tuple
 
 
 @dataclass(frozen=True)
@@ -74,12 +74,42 @@ def duration_matches(proxy_sec: Optional[float], source_sec: Optional[float],
 FPS_TOLERANCE = 0.02
 
 
-def fps_matches(proxy_fps: Optional[float], source_fps: Optional[float]) -> bool:
+# Common CFR rates. A source within _STANDARD_RATE_SLOP of one is normal CFR
+# footage and must match exactly (24 never passes for 23.976). A source away
+# from all of them is variable frame rate (an iPhone's 29.831 average), which
+# Resolve renders at the nearest standard rate.
+_STANDARD_RATES = (23.976, 24.0, 25.0, 29.97, 30.0, 47.952, 48.0, 50.0,
+                   59.94, 60.0, 100.0, 119.88, 120.0)
+_STANDARD_RATE_SLOP = 0.02
+
+
+def _nearest_standard(fps: float) -> float:
+    return min(_STANDARD_RATES, key=lambda r: abs(r - fps))
+
+
+def _is_standard(fps: float) -> bool:
+    return abs(_nearest_standard(fps) - fps) <= _STANDARD_RATE_SLOP + 1e-9
+
+
+def fps_matches(proxy_fps: Optional[float], source_fps: Optional[float],
+                tolerance: float = FPS_TOLERANCE) -> bool:
     """True when the proxy's frame rate matches its source's, or when either
-    rate is unknown (nothing to compare)."""
+    rate is unknown (nothing to compare).
+
+    CFR source (near a standard rate): strict, within `tolerance`.
+    VFR source (away from every standard rate): also accepted when the proxy
+    is the standard rate nearest the source (either NTSC or integer flavour:
+    29.831 -> 29.97 or 30, never 23.976) within max(3%, 1.5 fps)."""
     if not proxy_fps or not source_fps or proxy_fps <= 0 or source_fps <= 0:
         return True
-    return abs(float(proxy_fps) - float(source_fps)) <= FPS_TOLERANCE + 1e-9
+    p, src = float(proxy_fps), float(source_fps)
+    if abs(p - src) <= tolerance + 1e-9:
+        return True
+    if _is_standard(src) or not _is_standard(p):
+        return False
+    if abs(p - src) > max(0.03 * src, 1.5):
+        return False
+    return round(_nearest_standard(p)) == round(_nearest_standard(src))
 
 
 # ---------------------------------------------------------------------------
@@ -158,7 +188,7 @@ _STANDARD_RATES = (
     59.94, 60.0, 95.904, 96.0, 100.0, 119.88, 120.0, 239.76, 240.0,
 )
 _FPS_SNAP_EPSILON = 0.01
-_MAX_STTS_ENTRIES = 4096      # 32 KB: a rendered proxy has one entry
+_MAX_STTS_ENTRIES = 65536     # 512 KB: a rendered proxy has one entry
 
 
 def _snap_fps(fps: float) -> float:
@@ -170,8 +200,8 @@ def _snap_fps(fps: float) -> float:
 
 def _video_fps(f, mdia: Tuple[int, int], timescale: Optional[int]) -> Optional[float]:
     """Frame rate from the video track's stts (time-to-sample) and the mdhd
-    timescale. Reads at most _MAX_STTS_ENTRIES entries; a longer table falls
-    back to the first entry's delta (the nominal rate)."""
+    timescale: the modal frame delta over at most _MAX_STTS_ENTRIES
+    entries (see below)."""
     if not timescale:
         return None
     minf = _child(f, mdia[0], mdia[1], b"minf")
@@ -191,16 +221,25 @@ def _video_fps(f, mdia: Tuple[int, int], timescale: Optional[int]) -> Optional[f
     entries = len(table) // 8
     if entries < 1:
         return None
-    if entries < count:
-        delta = _be32(table[4:8])
-        fps = timescale / delta if delta else None
-    else:
-        samples = total = 0
-        for i in range(entries):
-            n, delta = _be32(table[i * 8:i * 8 + 4]), _be32(table[i * 8 + 4:i * 8 + 8])
-            samples += n
-            total += n * delta
-        fps = samples * timescale / total if samples and total else None
+    # The modal delta (covering MORE than half the samples) is the rate: a
+    # held last frame or a single odd frame can't skew it. The weighted
+    # average is the fallback when no delta covers half the samples.
+    by_delta: Dict[int, int] = {}
+    samples = total = 0
+    for i in range(entries):
+        n, delta = _be32(table[i * 8:i * 8 + 4]), _be32(table[i * 8 + 4:i * 8 + 8])
+        if not n or not delta:
+            continue
+        by_delta[delta] = by_delta.get(delta, 0) + n
+        samples += n
+        total += n * delta
+    fps = None
+    if by_delta:
+        mode, covered = max(by_delta.items(), key=lambda kv: (kv[1], -kv[0]))
+        if covered * 2 > samples:
+            fps = timescale / mode
+        elif total:
+            fps = samples * timescale / total
     if not fps or not 0 < fps < 1000:
         return None
     return _snap_fps(fps)

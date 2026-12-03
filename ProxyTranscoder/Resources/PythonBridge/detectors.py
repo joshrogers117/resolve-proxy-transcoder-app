@@ -2932,6 +2932,7 @@ class FujifilmDetector(_HeaderBrandDetector):
     MODEL_MAP = {
         "GFX100S II": "GFX100SII",
         "GFX100 II": "GFX100II",
+        "GFX100RF": "GFX100RF",
         "GFX100S": "GFX100S",
         "GFX100": "GFX100",
         "X-H2S": "XH2S",

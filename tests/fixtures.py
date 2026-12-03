@@ -1099,7 +1099,7 @@ def _qt_sound_trak(duration_sec, channels, timescale=48000):
     return _qt_atom(b"trak", _qt_atom(b"mdia", mdhd + hdlr + minf))
 
 
-def _qt_proxy_header(duration_sec, audio_channels=0, fps=None):
+def _qt_proxy_header(duration_sec, audio_channels=0, fps=None, stts_entries=None):
     """ftyp + a moov with one video track whose mdhd says duration_sec, plus
     one sound track of ``audio_channels`` channels when that's > 0. ``fps``
     adds a minf/stbl/stts sample table at that frame rate (None, the
@@ -1117,7 +1117,13 @@ def _qt_proxy_header(duration_sec, audio_channels=0, fps=None):
     mdhd = _qt_atom(b"mdhd", b"\x00\x00\x00\x00" + struct.pack(">IIII", 0, 0, timescale, dur) + b"\x00\x00\x00\x00")
     hdlr = _qt_atom(b"hdlr", b"\x00\x00\x00\x00" + b"mhlr" + b"vide" + b"\x00" * 12)
     minf = b""
-    if delta:
+    if stts_entries:
+        # Explicit [(sample_count, delta), ...] against `timescale`.
+        body = struct.pack(">I", len(stts_entries)) + b"".join(
+            struct.pack(">II", n, d) for n, d in stts_entries)
+        stts = _qt_atom(b"stts", b"\x00\x00\x00\x00" + body)
+        minf = _qt_atom(b"minf", _qt_atom(b"stbl", stts))
+    elif delta:
         frames = max(1, int(round(dur / delta)))
         stts = _qt_atom(b"stts", b"\x00\x00\x00\x00" + struct.pack(">III", 1, frames, delta))
         minf = _qt_atom(b"minf", _qt_atom(b"stbl", stts))
@@ -1137,7 +1143,8 @@ def _mxf_partition(kind):
 
 
 def write_proxy_file(proxy_dir, stem, size_bytes=9 * 1024, ext=".mov",
-                     duration_sec=10.0, broken=None, audio_channels=0, fps=None):
+                     duration_sec=10.0, broken=None, audio_channels=0, fps=None,
+                     stts_entries=None):
     """Write a fake proxy ``{proxy_dir}/{stem}{ext}`` of about ``size_bytes``.
 
     It is a minimal FINISHED container, so proxy verification accepts it:
@@ -1153,7 +1160,9 @@ def write_proxy_file(proxy_dir, stem, size_bytes=9 * 1024, ext=".mov",
       "no_footer" — MXF without footer partition / RIP
     ``audio_channels`` > 0 adds one sound track with that many channels to a
     .mov/.mp4 (0, the default, writes video only, as before). ``fps`` gives
-    the .mov/.mp4 video track a sample table at that frame rate.
+    the .mov/.mp4 video track a sample table at that frame rate;
+    ``stts_entries`` ([(count, delta), ...], timescale 24000 unless ``fps``
+    set it) writes that exact time-to-sample table instead.
     Creates ``proxy_dir`` if needed. Returns the proxy file path.
     """
     _mkdir(proxy_dir)
@@ -1174,7 +1183,8 @@ def write_proxy_file(proxy_dir, stem, size_bytes=9 * 1024, ext=".mov",
         if broken != "no_footer":
             data += footer + rip
     else:
-        header = b"" if broken == "no_moov" else _qt_proxy_header(duration_sec, audio_channels, fps)
+        header = b"" if broken == "no_moov" else _qt_proxy_header(duration_sec, audio_channels, fps,
+                                                                       stts_entries)
         if broken == "no_moov":
             header = _qt_atom(b"ftyp", b"qt  \x00\x00\x02\x00qt  ")
         mdat_len = max(8, size_bytes - len(header))

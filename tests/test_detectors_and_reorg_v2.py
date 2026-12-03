@@ -1247,10 +1247,10 @@ class AlreadyOrganizedTests(TempDirCase):
 
 
 class NikonDcimCardTests(TempDirCase):
-    def _hybrid_card(self, parent, name="Z8_A", sub="100NZ8__"):
+    def _hybrid_card(self, parent, name="Z8_A", sub="100NZ8__", clip="DSC_0001.MOV"):
         card = os.path.join(parent, name)
         dcim = os.path.join(card, "DCIM", sub)
-        write(os.path.join(dcim, "DSC_0001.MOV"), _nikon_mov())
+        write(os.path.join(dcim, clip), _nikon_mov())
         write(os.path.join(dcim, "DSC_0002.NEF"), b"\0" * 2048)
         write(os.path.join(dcim, "DSC_0003.JPG"), b"\xff\xd8\xff" + b"\0" * 2048)
         write(os.path.join(card, "NIKON", "SETTINGS.BIN"), b"\0" * 64)
@@ -1282,7 +1282,8 @@ class NikonDcimCardTests(TempDirCase):
 
     def test_multi_day_dcim_cards_route_without_offload_collision(self):
         day1 = self._hybrid_card(os.path.join(self.job, "20261027"))
-        day2 = self._hybrid_card(os.path.join(self.job, "20261028"))
+        # The body's file counter keeps going, so day 2 has other clip names.
+        day2 = self._hybrid_card(os.path.join(self.job, "20261028"), clip="DSC_0201.MOV")
         cards = scan_input_folder(self.job)
         self.assertEqual(len(cards), 2)
         self.assertEqual({c.card_id for c in cards}, {"Z8A"})
@@ -1420,3 +1421,271 @@ class EngineModuleSplitTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ===========================================================================
+# Phase C review fixes: bounded DCIM anchoring, engulf guard, path identity,
+# occupied destinations, organized audio/photo climbs, DCIM offload
+# allowance, scan-root-bounded dates, clock-reset re-run stability, polish
+# ===========================================================================
+
+def _canon_mp4():
+    return movie_bytes(udta=atom(b"CNTH", b"Canon EOS R5"))
+
+
+class BoundedDcimAnchorTests(TempDirCase):
+
+    def _nikon_in(self, *parts, name="DSC_0001.MOV"):
+        return write(os.path.join(self.job, *parts, name), _nikon_mov())
+
+    def test_sibling_dcim_never_anchors_a_loose_clip(self):
+        write(os.path.join(self.job, "Shoot", "DCIM", "100NZ8__", "DSC_0900.JPG"),
+              b"\xff\xd8\xff" + b"\0" * 2048)
+        clip = self._nikon_in("Shoot", "Z8_flat")
+        self.assertEqual(engine._find_card_folder(clip, "Nikon", scan_root=self.job),
+                         os.path.join(self.job, "Shoot", "Z8_flat"))
+        self.assertEqual(engine._find_card_folder(clip, "Canon_MP4", scan_root=self.job),
+                         os.path.join(self.job, "Shoot", "Z8_flat"))
+        cards = scan_input_folder(self.job)
+        self.assertEqual([_real(c.card_folder) for c in cards],
+                         [_real(os.path.join(self.job, "Shoot", "Z8_flat"))])
+
+    def test_card_root_with_foreign_siblings_anchors_at_dcim(self):
+        clip = self._nikon_in("Day1", "DCIM", "100NZ8__")
+        os.makedirs(os.path.join(self.job, "Day1", "Notes"))
+        write(os.path.join(self.job, "Day1", "ARRI_A001", "x.txt"), b"x")
+        want = os.path.join(self.job, "Day1", "DCIM")
+        for cam in ("Nikon", "Canon_MP4"):
+            self.assertEqual(engine._find_card_folder(clip, cam, scan_root=self.job), want)
+
+    def test_card_root_with_only_companions_anchors_at_root(self):
+        clip = self._nikon_in("Z8_A", "DCIM", "100NZ8__")
+        for d in ("NIKON", "MISC", "PRIVATE", "Z8_A_Reports", ".Spotlight-V100"):
+            os.makedirs(os.path.join(self.job, "Z8_A", d))
+        write(os.path.join(self.job, "Z8_A", "offload.mhl"), b"<mhl/>")
+        self.assertEqual(engine._find_card_folder(clip, "Nikon", scan_root=self.job),
+                         os.path.join(self.job, "Z8_A"))
+        # A media file at the card root is not a sidecar.
+        write(os.path.join(self.job, "Z8_A", "stray.wav"), b"RIFF")
+        self.assertEqual(engine._find_card_folder(clip, "Nikon", scan_root=self.job),
+                         os.path.join(self.job, "Z8_A", "DCIM"))
+
+    def test_never_anchors_at_or_above_scan_root(self):
+        clip = self._nikon_in("DCIM", "100NZ8__")
+        # The DCIM's parent IS the scan root: the card is DCIM itself.
+        self.assertEqual(engine._find_card_folder(clip, "Nikon", scan_root=self.job),
+                         os.path.join(self.job, "DCIM"))
+        cards = scan_input_folder(self.job)
+        self.assertEqual(len(cards), 1)
+        self.assertEqual(_real(cards[0].card_folder), _real(os.path.join(self.job, "DCIM")))
+        self.assertEqual(cards[0].card_id, "ADO5982PAYPAL")
+        # A DCIM folder above the scan root never anchors a clip inside it.
+        sub = os.path.join(self.job, "DCIM", "100NZ8__")
+        self.assertEqual(engine._find_card_folder(clip, "Nikon", scan_root=sub), sub)
+
+    def test_xfvc_reel_anchors_at_card_root(self):
+        clip = write(os.path.join(self.job, "CanonA", "XFVC", "REEL_0001", "A001.MP4"),
+                     _canon_mp4())
+        self.assertEqual(engine._find_card_folder(clip, "Canon_MP4", scan_root=self.job),
+                         os.path.join(self.job, "CanonA"))
+
+    def test_backwards_compatible_without_scan_root(self):
+        clip = self._nikon_in("Z8_A", "DCIM", "100NZ8__")
+        self.assertEqual(engine._find_card_folder(clip, "Nikon"),
+                         os.path.join(self.job, "Z8_A"))
+
+
+class EngulfGuardTests(TempDirCase):
+
+    def test_card_containing_another_card_is_blocked(self):
+        outer = fx.make_canon_crm_card(self.job, reel="A001", model="C400")
+        inner = fx.make_canon_crm_card(os.path.join(self.job, "Nested"), reel="B002",
+                                       model="C400")
+        cards = scan_input_folder(self.job)
+        self.assertEqual(len(cards), 2)
+        a = next(c for c in cards if c.card_id == "A001")
+        # Simulate a mis-anchored card whose folder swallows the other card.
+        a.card_folder = self.job
+        plan = build_reorganize_plan(self.root, cards, job_name="ado_5982_paypal")
+        self.assertFalse(any(_real(m.source) == _real(self.job) for m in plan.moves))
+        blocked = [b for b in plan.blocked if b["reason"].startswith("contains-other-card")]
+        self.assertEqual(len(blocked), 1, plan.blocked)
+        self.assertEqual(_real(blocked[0]["source"]), _real(self.job))
+        self.assertTrue(outer and inner)
+
+    def test_helper(self):
+        mk = lambda cid, folder: engine.CardInfo(  # noqa: E731
+            camera_type="X", camera_label="X", card_id=cid, card_folder=folder)
+        a, b, c = mk("A", "/v/a"), mk("B", "/v/a/b"), mk("C", "/v/c")
+        found = engine._engulfing_cards([a, b, c], set())
+        self.assertEqual(list(found), [id(a)])
+        self.assertEqual(engine._engulfing_cards([a, b, c], {id(b)}), {})
+
+
+class PathIdentityAndOccupiedTests(TempDirCase):
+
+    def test_paths_same_through_symlink(self):
+        real = os.path.join(self.root, "real")
+        os.makedirs(os.path.join(real, "x"))
+        link = os.path.join(self.root, "link")
+        os.symlink(real, link)
+        self.assertTrue(engine._paths_same(os.path.join(link, "x"), os.path.join(real, "x")))
+        self.assertTrue(engine._paths_same(os.path.join(link, "nope"),
+                                           os.path.join(real, "nope")))
+        self.assertFalse(engine._paths_same(os.path.join(real, "x"), real))
+        if os.path.isdir("/private/tmp"):
+            self.assertTrue(engine._paths_same("/tmp", "/private/tmp"))
+
+    def _organize(self, plan):
+        for m in plan.moves:
+            os.makedirs(os.path.dirname(m.destination), exist_ok=True)
+            os.rename(m.source, m.destination)
+
+    def test_rerun_through_symlinked_scan_path_is_already_organized(self):
+        fx.make_canon_crm_card(self.job, reel="A001", model="C400")
+        plan = build_reorganize_plan(self.job, scan_input_folder(self.job))
+        self._organize(plan)
+        link = os.path.join(self.root, "link_root")
+        os.symlink(plan.root_path, link)
+        cards2 = scan_input_folder(link)
+        plan2 = build_reorganize_plan(link, cards2, job_name=plan.job_name)
+        self.assertEqual(plan2.moves, [])
+        self.assertEqual(plan2.blocked, [], plan2.warnings)
+        self.assertEqual(plan2.already_organized_count, 1)
+
+    def test_new_drop_onto_organized_destination_is_blocked_in_plan(self):
+        organized = os.path.join(self.job, "20261028", "Audio", "833")
+        write(os.path.join(organized, "833 SD1", "T001.wav"), b"RIFF" + b"\0" * 64)
+        write(os.path.join(self.job, "20261028", "drop", "833 SD1", "T009.wav"),
+              b"RIFF" + b"\0" * 64)
+        plan = build_reorganize_plan(self.job, scan_input_folder(self.job))
+        self.assertEqual(plan.already_organized_count, 1, plan.warnings)
+        self.assertEqual([m for m in plan.moves if m.media_type == "audio"], [])
+        reasons = [b["reason"] for b in plan.blocked]
+        self.assertTrue(any(r.startswith("destination-occupied") for r in reasons), reasons)
+
+    def test_organized_audio_rolls_never_climb_into_recorder_folder(self):
+        organized = os.path.join(self.job, "20261028", "Audio", "833")
+        for roll in ("833 SD1", "833 SD2"):
+            write(os.path.join(organized, roll, "T001.wav"), b"RIFF" + b"\0" * 64)
+        plan = build_reorganize_plan(self.job, scan_input_folder(self.job))
+        self.assertEqual(plan.moves, [], [(m.source, m.destination) for m in plan.moves])
+        self.assertEqual(plan.blocked, [], plan.warnings)
+        self.assertEqual(plan.already_organized_count, 2)
+
+    def test_organized_photo_dcim_never_climbs_into_camera_folder(self):
+        dcim = os.path.join(self.job, "20261028", "Photos", "Canon", "DCIM")
+        write(os.path.join(dcim, "100CANON", "IMG_0001.CR2"), b"II*\0" + b"\0" * 64)
+        plan = build_reorganize_plan(self.job, scan_input_folder(self.job))
+        self.assertEqual(plan.moves, [], [(m.source, m.destination) for m in plan.moves])
+        self.assertEqual(plan.already_organized_count, 1, plan.warnings)
+
+
+class DcimOffloadAllowanceTests(NikonDcimCardTests):
+
+    def test_regex_needs_a_letter(self):
+        rx = engine._DCIM_STYLE_CARD_ID
+        for cid in ("100CANON", "118NZ7_2", "100MSDCF"):
+            self.assertTrue(rx.match(cid), cid)
+        for cid in ("20260305", "100000", "123_456"):
+            self.assertIsNone(rx.match(cid), cid)
+
+    def test_cinema_reel_under_dcim_is_not_dcim_style(self):
+        card = engine.CardInfo(camera_type="X", camera_label="X", card_id="A001",
+                               card_folder=os.path.join(self.job, "CanonA001"))
+        card.clips = [engine.MediaClip(
+            path=os.path.join(self.job, "CanonA001", "DCIM", "100CANON", "A001.MP4"),
+            filename="A001.MP4", extension=".mp4", card_id="A001",
+            camera_type="X", card_folder=card.card_folder)]
+        self.assertFalse(engine._is_dcim_style_card(card))
+
+    def test_dcim_outside_card_folder_does_not_count(self):
+        card = engine.CardInfo(camera_type="X", camera_label="X", card_id="CAMX",
+                               card_folder=os.path.join(self.job, "CamX"))
+        card.clips = [engine.MediaClip(
+            path=os.path.join(self.job, "DCIM", "CamX", "C.MP4"), filename="C.MP4",
+            extension=".mp4", card_id="CAMX", camera_type="X",
+            card_folder=card.card_folder)]
+        self.assertFalse(engine._is_dcim_style_card(card))
+
+    def test_mtime_only_dates_stay_blocked(self):
+        a = self._hybrid_card(os.path.join(self.job, "OffloadA"))
+        b = self._hybrid_card(os.path.join(self.job, "OffloadB"), clip="DSC_0201.MOV")
+        for card, day in ((a, 1), (b, 5)):
+            for dirpath, _d, files in os.walk(card):
+                for f in files:
+                    t = 1767225600 + day * 86400   # 2026-01-0x
+                    os.utime(os.path.join(dirpath, f), (t, t))
+        plan = build_reorganize_plan(self.job, scan_input_folder(self.job))
+        self.assertEqual(_video_moves(plan), [])
+        self.assertTrue(any(b_["reason"].startswith("offload-collision")
+                            for b_ in plan.blocked))
+
+    def test_identical_clips_on_different_dates_stay_blocked(self):
+        self._hybrid_card(os.path.join(self.job, "20261027"))
+        self._hybrid_card(os.path.join(self.job, "20261028"))   # same names + sizes
+        plan = build_reorganize_plan(self.job, scan_input_folder(self.job))
+        self.assertEqual(_video_moves(plan), [])
+        self.assertTrue(any(b_["reason"].startswith("offload-collision")
+                            for b_ in plan.blocked))
+
+
+class ScanRootDateTests(TempDirCase):
+
+    def test_ancestor_date_stops_at_scan_root(self):
+        outer = os.path.join(self.root, "20250101", "shoot")
+        card = os.path.join(outer, "CardX")
+        os.makedirs(card)
+        self.assertEqual(engine._extract_date_from_ancestors(Path(card)), "20250101")
+        self.assertIsNone(engine._extract_date_from_ancestors(Path(card), scan_root=outer))
+        # The scan root's own name still counts.
+        dated_root = os.path.join(self.root, "20261028")
+        inner = os.path.join(dated_root, "CardY")
+        os.makedirs(inner)
+        self.assertEqual(engine._extract_date_from_ancestors(Path(inner),
+                                                             scan_root=dated_root),
+                         "20261028")
+        # A path outside the scan root is walked as before.
+        self.assertEqual(engine._extract_date_from_ancestors(Path(card), scan_root=inner),
+                         "20250101")
+
+    def test_plan_ignores_dated_folder_above_scan(self):
+        scan = os.path.join(self.root, "20250101", "ado_5982_paypal_shoot")
+        _venice_card(os.path.join(scan, "A001CL77"), yymmdd="261028")
+        plan = build_reorganize_plan(scan, scan_input_folder(scan))
+        self.assertEqual(plan.date_warnings, [])          # no 2025 vs 2026 "reset"
+        self.assertIn(os.sep + "20261028" + os.sep, _video_moves(plan)[0].destination)
+
+
+class ClockResetRerunTests(TempDirCase):
+
+    def test_card_filed_under_folder_date_is_not_moved_back(self):
+        card = _venice_card(os.path.join(self.job, "20261028", "A001CL77"))
+        cards = scan_input_folder(self.job)
+        plan = build_reorganize_plan(self.job, cards,
+                                     assignments=[{"source": card, "date": "20261028"}])
+        moves = _video_moves(plan)
+        self.assertEqual(len(moves), 1)
+        os.makedirs(os.path.dirname(moves[0].destination), exist_ok=True)
+        os.rename(moves[0].source, moves[0].destination)
+        # Re-run with no assignment: still a clock-reset card, but already in
+        # its organized place under the folder date, so it stays.
+        plan2 = build_reorganize_plan(plan.root_path, scan_input_folder(plan.root_path),
+                                      job_name=plan.job_name)
+        self.assertEqual(plan2.moves, [], [(m.source, m.destination) for m in plan2.moves])
+        self.assertEqual(plan2.blocked, [], plan2.warnings)
+        self.assertEqual(plan2.already_organized_count, 1)
+        self.assertEqual(len(plan2.date_warnings), 1)     # advisory note kept
+
+
+class PhaseCPolishTests(unittest.TestCase):
+
+    def test_gfx100rf_model(self):
+        self.assertEqual(detectors.FujifilmDetector.MODEL_MAP.get("GFX100RF"), "GFX100RF")
+
+    def test_engine_binding_is_guarded(self):
+        import inspect
+        src = inspect.getsource(engine)
+        self.assertIn("_mod = sys.modules.get(__name__)", src)
+        import resolve_backend
+        self.assertIs(resolve_backend._engine(), engine)

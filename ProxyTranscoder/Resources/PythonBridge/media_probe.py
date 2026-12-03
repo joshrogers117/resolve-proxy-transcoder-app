@@ -323,6 +323,18 @@ def _attrs(el) -> Dict[str, str]:
     return {_local(k): str(v) for k, v in el.attrib.items()}
 
 
+_XML_UNSAFE_RE = re.compile(rb"<!\s*(doctype|entity)", re.IGNORECASE)
+
+
+def _xml_is_safe(data: bytes) -> bool:
+    """Plain UTF-8 XML with no DTD: no NUL bytes, no UTF-16/32 byte order
+    mark (an encoding that would hide a DOCTYPE from the byte check), and no
+    <!DOCTYPE / <!ENTITY declarations (entity-expansion DoS)."""
+    if b"\x00" in data or data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return False
+    return _XML_UNSAFE_RE.search(data) is None
+
+
 def _parse_xml(path: Path, cap: int):
     """Root element of a small XML file, or None (missing, too big, bad)."""
     try:
@@ -330,7 +342,7 @@ def _parse_xml(path: Path, cap: int):
             return None
         with open(path, "rb") as fh:
             data = fh.read(cap + 1)
-        if len(data) > cap or b"<!ENTITY" in data:
+        if len(data) > cap or not _xml_is_safe(data):
             return None   # never expand entities from an untrusted card
         return ET.fromstring(data)
     except (OSError, ET.ParseError, ValueError):
@@ -357,8 +369,8 @@ def parse_sony_fps(text) -> Optional[float]:
     if not m:
         return None
     fps = float(m.group(1))
-    if m.group(2).lower() == "i":
-        fps /= 2.0
+    if m.group(2).lower() == "i" and fps >= 45.0:
+        fps /= 2.0    # field rate (59.94i / 50i); 29.97i / 25i are frame rates
     if not 0 < fps < 1000:
         return None
     for rate in _STANDARD_RATES:   # 23.98 -> 23.976, 47.95 -> 47.952 ...
@@ -367,14 +379,24 @@ def parse_sony_fps(text) -> Optional[float]:
     return _snap_fps(fps)
 
 
+_SONY_RASTER_RE = re.compile(
+    r"(?=(?<![A-Za-z0-9])(\d{3,5})[_x](\d{3,5})(?![A-Za-z0-9]))")
+_CHROMA_TOKENS = {420, 422, 444}
+
+
 def _sony_raster(video_type: str) -> Tuple[Optional[int], Optional[int]]:
     """(width, height) from a Sony videoCodec/videoType: '3840_2160' style
     pairs, or a known token such as 8.6K_3:2."""
     text = str(video_type or "")
-    m = re.search(r"(?<!\d)(\d{3,5})[_x](\d{3,5})(?!\d)", text)
-    if m:
+    # Overlapping matches (lookahead), so '422_1920_1080' still finds
+    # 1920_1080 after skipping the 4:2:2 chroma token pair.
+    for m in _SONY_RASTER_RE.finditer(text):
         w, h = int(m.group(1)), int(m.group(2))
-        if 0 < w <= _MAX_SIDECAR_DIM and 0 < h <= _MAX_SIDECAR_DIM:
+        if w in _CHROMA_TOKENS or h in _CHROMA_TOKENS:
+            continue
+        if not (640 <= w <= _MAX_SIDECAR_DIM and 360 <= h <= _MAX_SIDECAR_DIM):
+            continue
+        if 0.4 <= w / h <= 4.5:
             return w, h
     low = text.casefold()
     for token, size in _SONY_RASTER_TOKENS.items():
@@ -424,8 +446,25 @@ def _find_child_file(folder: Path, names) -> Optional[Path]:
     return None
 
 
+_NRT_SKIP_SUBTREES = ("substream", "proxy", "subclip")
+
+
+def _iter_pruned(el, skip_names):
+    """el and its descendants, depth-first in document order, skipping any
+    subtree whose element name contains one of skip_names."""
+    stack = [el]
+    while stack:
+        node = stack.pop()
+        name = _local(node.tag)
+        if node is not el and any(k in name for k in skip_names):
+            continue
+        yield node
+        stack.extend(reversed(list(node)))
+
+
 def _sony_nrt_metadata(clip: Path) -> Optional[MediaMetadata]:
-    """Sony per-clip NonRealTimeMeta {stem}M01.XML."""
+    """Sony per-clip NonRealTimeMeta {stem}M01.XML. The main clip's values
+    win: a later <SubStream> / proxy description never overwrites them."""
     xml = _find_child_file(clip.parent, (f"{clip.stem}M01.XML", f"{clip.stem}M01.xml"))
     root = _parse_xml(xml, _MAX_CLIP_XML_BYTES) if xml else None
     if root is None or _local(root.tag) != "nonrealtimemeta":
@@ -433,23 +472,26 @@ def _sony_nrt_metadata(clip: Path) -> Optional[MediaMetadata]:
     meta = MediaMetadata()
     frames = None
     width = height = None
-    for el in root.iter():
+    layout_seen = False
+    for el in _iter_pruned(root, _NRT_SKIP_SUBTREES):
         name = _local(el.tag)
         a = _attrs(el)
         if name == "duration" and frames is None:
             frames = _to_int(a.get("value"))
         elif name == "videoframe":
-            meta.fps = parse_sony_fps(a.get("formatfps") or a.get("capturefps")) or meta.fps
+            if meta.fps is None:
+                meta.fps = parse_sony_fps(a.get("formatfps") or a.get("capturefps"))
             codec = a.get("videocodec")
-            if codec:
+            if codec and meta.codec is None:
                 meta.codec = sony_codec_label(codec)
                 if width is None:
                     width, height = _sony_raster(codec)
-        elif name == "videolayout":
+        elif name == "videolayout" and not layout_seen:
             w, h = _to_int(a.get("pixel")), _to_int(a.get("numofverticalline"))
             if w and h:
-                width, height = w, h
-        elif name == "audioformat":
+                width, height = w, h     # the layout beats the codec's raster
+                layout_seen = True
+        elif name == "audioformat" and meta.audio_channels is None:
             meta.audio_channels = _sane_channels(_to_int(a.get("numofchannel")))
     meta.width, meta.height = _sane_dims(width, height)
     if frames and frames > 0 and meta.fps:
@@ -457,31 +499,48 @@ def _sony_nrt_metadata(clip: Path) -> Optional[MediaMetadata]:
     return None if meta.is_empty() else meta
 
 
-def _parse_mediapro(path: Path) -> Dict[str, Dict[str, str]]:
-    """{clip file name (casefolded): Material attributes} from MEDIAPRO.XML."""
+def _path_key(p) -> str:
+    return os.path.normcase(os.path.realpath(str(p))).casefold()
+
+
+def _parse_mediapro(path: Path) -> Dict[str, Dict]:
+    """MEDIAPRO.XML <Material> attributes, indexed two ways:
+    'paths' {resolved clip path key: attrs} for uris with a folder part
+    (resolved against the MEDIAPRO's own folder), and 'names' {file name
+    (casefolded): attrs} for bare-name uris only."""
     root = _parse_xml(path, _MAX_MEDIAPRO_BYTES)
-    out: Dict[str, Dict[str, str]] = {}
+    out: Dict[str, Dict] = {"paths": {}, "names": {}}
     if root is None or _local(root.tag) != "mediaprofile":
         return out
+    base = path.parent
     for el in root.iter():
         if _local(el.tag) != "material":
             continue
         a = _attrs(el)
-        uri = a.get("uri") or ""
-        name = uri.replace("\\", "/").rsplit("/", 1)[-1].casefold()
-        if name and name not in out:
-            out[name] = a
+        uri = (a.get("uri") or "").replace("\\", "/").strip()
+        if not uri:
+            continue
+        parts = [x for x in uri.split("/") if x not in ("", ".")]
+        if not parts or ".." in parts:
+            continue
+        if len(parts) == 1:
+            out["names"].setdefault(parts[0].casefold(), a)
+        else:
+            out["paths"].setdefault(_path_key(base.joinpath(*parts)), a)
     return out
 
 
 def _mediapro_entry(clip: Path, context: Optional[dict]) -> Optional[Dict[str, str]]:
     """The MEDIAPRO.XML <Material> for this clip, from the nearest MEDIAPRO
     within _MEDIAPRO_LEVELS folders up. Parsed once per folder (cache in
-    `context`), not once per clip."""
+    `context`), not once per clip. A uri with a folder part must resolve to
+    THIS clip (two offloads in one tree can share clip names); only a bare
+    file-name uri matches by name."""
     cache = None
     if context is not None:
         cache = context.setdefault(_MEDIAPRO_CACHE_KEY, {})
     folder = clip.parent
+    clip_key = None
     for _ in range(_MEDIAPRO_LEVELS):
         key = str(folder)
         if cache is not None and key in cache:
@@ -492,7 +551,12 @@ def _mediapro_entry(clip: Path, context: Optional[dict]) -> Optional[Dict[str, s
             if cache is not None:
                 cache[key] = table
         if table is not None:
-            return table.get(clip.name.casefold())
+            if clip_key is None:
+                clip_key = _path_key(clip)
+            hit = table["paths"].get(clip_key)
+            if hit is not None:
+                return hit
+            return table["names"].get(clip.name.casefold())
         if folder.parent == folder:
             break
         folder = folder.parent
@@ -539,16 +603,40 @@ def _canon_duration(value: str, unit: str, fps: Optional[float]) -> Optional[flo
     return v   # NewsML-G2 default unit: seconds
 
 
+_NEWSML_ROOTS = {"newsitem", "newsmessage", "catalog", "clipmetadata"}
+
+
+def _newsml_skipped(el) -> bool:
+    """A <remoteContent> describing a proxy / thumbnail / still, not the clip."""
+    if _local(el.tag) != "remotecontent":
+        return False
+    a = _attrs(el)
+    rendition = (a.get("rendition") or "").casefold()
+    if any(k in rendition for k in ("lowres", "thumbnail", "proxy")):
+        return True
+    return (a.get("contenttype") or "").casefold().startswith("image/")
+
+
 def _canon_newsml_metadata(clip: Path) -> Optional[MediaMetadata]:
     """Canon per-clip NewsML(-G2) {stem}.XML: the main rendition's
     remoteContent attributes (width, height, videoframerate, duration +
-    durationunit, audiochannels, videocodec), or <video>/<audio> elements."""
+    durationunit, audiochannels, videocodec), or <video>/<audio> elements.
+    Only a NewsML-shaped root is read, and proxy / thumbnail / image
+    renditions (with everything inside them) are skipped."""
     xml = _find_child_file(clip.parent, (f"{clip.stem}.XML", f"{clip.stem}.xml"))
     root = _parse_xml(xml, _MAX_CLIP_XML_BYTES) if xml else None
-    if root is None:
+    if root is None or _local(root.tag) not in _NEWSML_ROOTS:
         return None
     candidates = []
-    for el in root.iter():
+    stack = [root]
+    walk = []
+    while stack:
+        node = stack.pop()
+        if _newsml_skipped(node):
+            continue
+        walk.append(node)
+        stack.extend(reversed(list(node)))
+    for el in walk:
         name = _local(el.tag)
         if name not in ("remotecontent", "video", "audio", "contentmeta"):
             continue

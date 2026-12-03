@@ -107,6 +107,7 @@ from resolve_backend import (  # private names * doesn't carry
     _apply_audio_mapping, _timeline_item_path, _set_item_lut, _names_text,
     _apply_luts, _aspect_differs, _apply_pad_scaling, _open_render_project,
     _media_by_stem, _delete_xml, _post_render_cleanup,
+    _resolve_lut_root, _rel_inside, _render_proxies,
 )
 
 # ============================================================================
@@ -215,7 +216,78 @@ def _is_p2_companion_dir(path) -> bool:
     return False
 
 
-def _find_card_folder(file_path: str, cam_type: str) -> str:
+# What may sit beside DCIM/ at a camera card root (casefolded). Anything else
+# (another camera's folder, an audio roll, a Notes folder) means the folder
+# holding DCIM/ is NOT one card, and DCIM/ itself is used as the card.
+_DCIM_CARD_ROOT_COMPANIONS = frozenset({
+    "dcim", "nikon", "misc", "private", "xfvc", "canonmsc", "avf_info",
+    "nc_flst", "_reports",
+})
+_CARD_ROOT_SIDECAR_MAX_BYTES = 1024 * 1024
+
+
+def _ancestors_within(fp: Path, scan_root=None) -> List[Path]:
+    """fp's ancestors, nearest first, stopping BEFORE scan_root (strictly
+    inside it). Without a scan_root: every ancestor."""
+    if scan_root is None:
+        return list(fp.parents)
+    root = os.path.normcase(os.path.abspath(str(scan_root)))
+    out = []
+    for parent in fp.parents:
+        here = os.path.normcase(os.path.abspath(str(parent)))
+        if here == root or not here.startswith(root.rstrip(os.sep) + os.sep):
+            break
+        out.append(parent)
+    return out
+
+
+def _is_card_root_with_only_companions(folder: Path) -> bool:
+    """folder holds only camera-card companions of its DCIM/: the known card
+    folders, hidden entries, *_Reports folders and small non-media files."""
+    media_exts = set(VIDEO_EXTENSIONS) | set(PHOTO_EXTENSIONS) | AUDIO_EXTENSIONS
+    try:
+        entries = list(os.scandir(folder))
+    except OSError:
+        return False
+    for e in entries:
+        name = e.name
+        if name.startswith("."):
+            continue
+        low = name.casefold()
+        try:
+            is_dir = e.is_dir(follow_symlinks=False)
+        except OSError:
+            return False
+        if is_dir:
+            if low in _DCIM_CARD_ROOT_COMPANIONS or low.endswith("_reports"):
+                continue
+            return False
+        if os.path.splitext(low)[1] in media_exts:
+            return False
+        try:
+            if e.stat(follow_symlinks=False).st_size > _CARD_ROOT_SIDECAR_MAX_BYTES:
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def _dcim_card_folder(fp: Path, scan_root=None) -> Optional[str]:
+    """Card folder for a clip INSIDE a DCIM/ tree: the folder holding DCIM/
+    when it is strictly inside scan_root and holds only card companions,
+    else DCIM/ itself. None when the clip isn't inside a DCIM/ (a sibling
+    DCIM/ folder never anchors anything)."""
+    ancestors = _ancestors_within(fp, scan_root)
+    dcim = next((p for p in ancestors if p.name.upper() == "DCIM"), None)
+    if dcim is None:
+        return None
+    card_root = dcim.parent
+    if card_root in ancestors and _is_card_root_with_only_companions(card_root):
+        return str(card_root)
+    return str(dcim)
+
+
+def _find_card_folder(file_path: str, cam_type: str, scan_root=None) -> str:
     """
     Determine the card folder for a classified media file.
     This is used for output routing (creating _Proxy sibling folders).
@@ -225,6 +297,8 @@ def _find_card_folder(file_path: str, cam_type: str) -> str:
     For Sony: the folder containing M4ROOT/ or PRIVATE/
     For ARRI: the grandparent of the clip (card root)
     For RED/Blackmagic: the parent of the clip
+    For Nikon / Canon_MP4 DCIM cards: see _dcim_card_folder (bounded by
+    scan_root, which callers pass when they have it).
     """
     fp = Path(file_path)
 
@@ -268,19 +342,26 @@ def _find_card_folder(file_path: str, cam_type: str) -> str:
 
     if cam_type == "Canon_MP4":
         # Card root holds DCIM/ (stills-style layout) and/or XFVC/ (R5 Mark II
-        # / R1 XF-AVC video reels) — either marks the card folder.
-        for parent in fp.parents:
-            if (parent / "DCIM").exists() or (parent / "XFVC").exists():
-                return str(parent)
+        # / R1 XF-AVC video reels). Only the DCIM/ or XFVC/ the clip is
+        # actually INSIDE anchors the card, never a sibling one.
+        dcim_card = _dcim_card_folder(fp, scan_root)
+        if dcim_card is not None:
+            return dcim_card
+        ancestors = _ancestors_within(fp, scan_root)
+        for parent in ancestors:
+            if parent.name.upper() == "XFVC":
+                return str(parent.parent)
         return str(fp.parent)
 
     if cam_type == "Nikon":
         # Nikon Z bodies write .MOV/.NEV into DCIM/1xxNZ…/ beside the NEF/JPG
         # stills and a NIKON/ folder: the card root (the folder holding DCIM/)
-        # is the card, so stills, video and the card's _Reports move as one.
-        for parent in fp.parents:
-            if (parent / "DCIM").exists():
-                return str(parent)
+        # is the card, so stills, video and the card's _Reports move as one —
+        # but only when that root really is just a card (see
+        # _dcim_card_folder); a loose clip's card is its own folder.
+        dcim_card = _dcim_card_folder(fp, scan_root)
+        if dcim_card is not None:
+            return dcim_card
         return str(fp.parent)
 
     if cam_type == "Sony":
@@ -558,7 +639,8 @@ def scan_input_folder(input_path: str) -> List[CardInfo]:
         # clips form ONE card keyed on the folder (one review item, one
         # assignment, one move).
         # Determine the "card folder" for output routing
-        card_folder = _find_card_folder(file_path, detection.camera_type)
+        card_folder = _find_card_folder(file_path, detection.camera_type,
+                                        scan_root=input_dir)
         p2_root = (_p2_card_root(fp)
                    if detection.camera_type == "Panasonic" else None)
 
@@ -580,12 +662,17 @@ def scan_input_folder(input_path: str) -> List[CardInfo]:
                     break
         if (card_id is None and detection.camera_type == "Nikon"
                 and Path(card_folder) != fp.parent
-                and (Path(card_folder) / "DCIM").is_dir()):
+                and ((Path(card_folder) / "DCIM").is_dir()
+                     or Path(card_folder).name.upper() == "DCIM")):
             # Nikon DCIM card: every DCIM/1xxNZ…/ counter folder belongs to
             # the one card root, so key the card on the root's name (a card
             # with 100NZ8 + 101NZ8 stays ONE card, not two on one folder).
-            cleaned = re.sub(r'[^A-Za-z0-9]+', '', Path(card_folder).name).upper()
-            card_id = (cleaned or Path(card_folder).name.upper())[:32] or None
+            # A card anchored at DCIM/ itself is named after DCIM's parent.
+            named = Path(card_folder)
+            if named.name.upper() == "DCIM":
+                named = named.parent
+            cleaned = re.sub(r'[^A-Za-z0-9]+', '', named.name).upper()
+            card_id = (cleaned or named.name.upper())[:32] or None
         if card_id is None:
             # Last resort: derive the card_id from the immediate parent folder
             # name. Do NOT truncate to 4 chars (finding #76) — distinct parents
@@ -1571,7 +1658,23 @@ def _parse_valid_date(year: int, month: int, day: int) -> Optional[str]:
     return f"{year:04d}{month:02d}{day:02d}"
 
 
-def _extract_date_from_ancestors(path: Path) -> Optional[str]:
+def _ancestor_chain(path: Path, scan_root=None) -> List[Path]:
+    """path itself then its ancestors, stopping AT scan_root (included) when
+    path sits inside it; every ancestor otherwise."""
+    chain = [path] + list(path.parents)
+    if scan_root is None:
+        return chain
+    try:
+        root = os.path.normcase(os.path.realpath(str(scan_root)))
+        real = [os.path.normcase(os.path.realpath(str(p))) for p in chain]
+    except (OSError, ValueError):
+        return chain
+    if root not in real:
+        return chain
+    return chain[:real.index(root) + 1]
+
+
+def _extract_date_from_ancestors(path: Path, scan_root=None) -> Optional[str]:
     """
     Walk up from a path looking for a VALID date in folder names.
     Returns YYYYMMDD format or None. The nearest (most-specific) ancestor
@@ -1581,8 +1684,11 @@ def _extract_date_from_ancestors(path: Path) -> Optional[str]:
     plausible year window), so bogus tokens like 'Order_20255512' (month 55),
     'serial_20999999' (year 2099) or resolution strings are rejected and the
     walk continues (findings #18 #32 #43).
+
+    With a scan_root the walk stops at it: a dated folder ABOVE the scanned
+    shoot folder never dates the cards inside it.
     """
-    for parent in itertools.chain([path], path.parents):
+    for parent in _ancestor_chain(Path(path), scan_root):
         name = parent.name
         # Try YYYY_MM_DD format first (most explicit).
         m = _DATE_UNDERSCORE.search(name)
@@ -1854,6 +1960,12 @@ def _find_audio_folders(
         for parent in audio_path.parents:
             if parent == input_dir or not parent.is_relative_to(input_dir):
                 break
+            # Already organized ({date}/Audio/{recorder}/{roll}): the roll is
+            # the card; never climb into Audio/ or an Audio/{recorder} folder
+            # holding every roll of that recorder.
+            if (parent.name.casefold() == "audio"
+                    or parent.parent.name.casefold() == "audio"):
+                break
             is_reel = bool(_SOUND_ROLL_PATTERN.match(parent.name)
                            or _REEL_PATTERN.match(parent.name)
                            or _SD_RECORDER_PATTERN.search(parent.name))
@@ -1901,7 +2013,7 @@ def _find_audio_folders(
 
         # Extract metadata
         recorder = _detect_recorder_model(card_root)
-        date = _extract_date_from_ancestors(card_root)
+        date = _extract_date_from_ancestors(card_root, scan_root=input_dir)
 
         # Fallback: check MHL files for offload date (written by the
         # Mac's clock, so reliable even if recorder clock was wrong).
@@ -2090,12 +2202,16 @@ def _find_photo_folders(
             # ignorable entry.)
             card_root = dcim_dir
             dcim_parent = dcim_dir.parent
+            organized_parent = dcim_parent.parent.name.casefold() == "photos"
             try:
                 other_entries = [
                     e for e in dcim_parent.iterdir()
                     if e.name != "DCIM" and e.name != ".DS_Store"
                 ]
+                # A DCIM/ already filed at Photos/{camera}/DCIM: its parent is
+                # the camera folder (every card of that camera), never a card.
                 only_dcim = (not other_entries
+                             and not organized_parent
                              and dcim_parent.is_relative_to(input_dir))
             except OSError:
                 only_dcim = False
@@ -2154,7 +2270,7 @@ def _find_photo_folders(
                 camera_model = mfr
                 break
 
-        date = _extract_date_from_ancestors(card_root)
+        date = _extract_date_from_ancestors(card_root, scan_root=input_dir)
         file_count = _count_files_in_tree(str(card_root), count_cache)
 
         results.append({
@@ -2574,7 +2690,7 @@ def _date_gap_days(a: str, b: str) -> Optional[int]:
     return abs((da - db).days)
 
 
-def _select_card_date(card: CardInfo, card_path: Path
+def _select_card_date(card: CardInfo, card_path: Path, scan_root=None
                       ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     """The card's AUTOMATIC shoot date (ignores a user date override), plus the
     two signals it came from: ``(date, clip_date, ancestor_date)``.
@@ -2589,7 +2705,9 @@ def _select_card_date(card: CardInfo, card_path: Path
     clock-reset warning past _CLOCK_RESET_THRESHOLD_DAYS), never acted on.
     """
     clip_date = _extract_date_from_clip_filenames(card.clips)
-    ancestor_date = _extract_date_from_ancestors(card_path)
+    if scan_root is None:
+        scan_root = getattr(card, "scan_root", None)
+    ancestor_date = _extract_date_from_ancestors(card_path, scan_root=scan_root)
     date = clip_date or ancestor_date
     if clip_date and ancestor_date and ancestor_date != clip_date:
         log.info("Date disagreement for card %s: clip=%s ancestor=%s "
@@ -2612,38 +2730,129 @@ def _select_card_date(card: CardInfo, card_path: Path
 # (100CANON, 100MSDCF, 118NZ7_2, 100GOPRO, 100MEDIA) and restart on every
 # card, so two DCIM cards sharing one is NOT evidence of two offloads of the
 # same card (unlike a cinema reel such as A001).
-_DCIM_STYLE_CARD_ID = re.compile(r'^\d{3}[A-Z0-9_]{3,8}$')
+_DCIM_STYLE_CARD_ID = re.compile(r'^\d{3}(?=[A-Z0-9_]*[A-Z])[A-Z0-9_]{3,8}$')
+# A cinema / DIT reel (A001, B0012): never a DCIM counter, wherever it sits.
+_CINEMA_REEL_ID = re.compile(r'^[A-Z]\d{3,4}$')
 
 
 def _is_dcim_style_card(card: CardInfo) -> bool:
     """True when the card's identity comes from a generic DCIM folder name, or
-    its clips live under a ``DCIM/`` folder."""
+    its clips live under a ``DCIM/`` folder INSIDE the card folder. A cinema
+    reel id (A001) is never DCIM-style, even under a DCIM/ folder."""
     cid = (card.card_id or "").upper()
+    if _CINEMA_REEL_ID.match(cid):
+        return False
     if cid == "DCIM" or _DCIM_STYLE_CARD_ID.match(cid):
         return True
+    folder = Path(card.card_folder)
+    if folder.name.upper() == "DCIM":
+        return True
     for clip in card.clips:
-        if any(part.upper() == "DCIM" for part in Path(clip.path).parent.parts):
+        try:
+            rel = Path(clip.path).parent.relative_to(folder)
+        except ValueError:
+            continue
+        if any(part.upper() == "DCIM" for part in rel.parts):
             return True
     return False
 
 
+def _card_clip_signature(card: CardInfo) -> set:
+    """{(file name casefolded, size)} for the card's clips with a known,
+    non-zero size (from the clip's file_size when set, else stat)."""
+    sig = set()
+    for c in card.clips:
+        size = getattr(c, "file_size", 0) or 0
+        if not size:
+            try:
+                size = os.path.getsize(c.path)
+            except OSError:
+                size = 0
+        if size > 0:
+            sig.add((Path(c.path).name.casefold(), size))
+    return sig
+
+
+# Two DCIM cards sharing this much of their (name, size) clip set are the same
+# card offloaded twice, whatever their dates say.
+_DUPLICATE_OFFLOAD_OVERLAP = 0.5
+
+
 def _dcim_offloads_on_distinct_dates(group: List[CardInfo]) -> bool:
     """True when every card in a same-identity group is DCIM-style and each has
-    its own (known, user-or-automatic) shoot date: their destinations land in
-    different date folders, so they are distinct days, not duplicate offloads.
-    Any same date, unknown date, or cinema-style card keeps the block."""
+    its own EXPLICIT shoot date (user override, clip-filename date or dated
+    ancestor folder; never file mtimes): their destinations land in different
+    date folders, so they are distinct days, not duplicate offloads.
+    Any same date, unknown/mtime-only date, cinema-style card, or two cards
+    sharing identical clips (same names and sizes) keeps the block."""
     if len(group) < 2 or not all(_is_dcim_style_card(c) for c in group):
         return False
     dates = []
     for c in group:
         if getattr(c, "date_override_error", None):
             return False
-        d = getattr(c, "date_override", None) or \
-            _select_card_date(c, Path(c.card_folder))[0]
+        d = getattr(c, "date_override", None)
+        if not d:
+            _auto, clip_date, ancestor_date = _select_card_date(c, Path(c.card_folder))
+            d = clip_date or ancestor_date
         if not d:
             return False
         dates.append(d)
-    return len(set(dates)) == len(dates)
+    if len(set(dates)) != len(dates):
+        return False
+    sigs = [_card_clip_signature(c) for c in group]
+    for i in range(len(sigs)):
+        for j in range(i + 1, len(sigs)):
+            a, b = sigs[i], sigs[j]
+            if a and b and len(a & b) >= _DUPLICATE_OFFLOAD_OVERLAP * min(len(a), len(b)):
+                return False
+    return True
+
+
+def _paths_same(a, b) -> bool:
+    """True when a and b name the same folder: os.path.samefile when both
+    exist, else their resolved paths (casefolded on macOS / Windows, whose
+    volumes are case-insensitive by default). /tmp/x and /private/tmp/x are
+    the same."""
+    try:
+        if os.path.exists(a) and os.path.exists(b):
+            return os.path.samefile(a, b)
+    except OSError:
+        pass
+    return _resolved_key(a) == _resolved_key(b)
+
+
+def _resolved_key(p) -> str:
+    """Comparable key for a path: resolved, normcased, casefolded where the
+    filesystem is case-insensitive by default."""
+    try:
+        text = str(Path(p).resolve())
+    except (OSError, RuntimeError):
+        text = os.path.abspath(str(p))
+    text = os.path.normcase(os.path.normpath(text))
+    if sys.platform in ("darwin", "win32") or os.name == "nt":
+        text = text.casefold()
+    return text
+
+
+def _engulfing_cards(cards: List[CardInfo], skip_ids) -> Dict[int, CardInfo]:
+    """{id(card): an inner card} for each card whose folder strictly CONTAINS
+    another card's folder: moving it would silently carry that card along.
+    Cards in skip_ids (unidentified riders) don't count either way."""
+    resolved = {id(c): Path(_resolved_key(c.card_folder)) for c in cards}
+    out: Dict[int, CardInfo] = {}
+    for c in cards:
+        if id(c) in skip_ids:
+            continue
+        cp = resolved[id(c)]
+        for o in cards:
+            if o is c or id(o) in skip_ids:
+                continue
+            op_ = resolved[id(o)]
+            if op_ != cp and op_.is_relative_to(cp):
+                out[id(c)] = o
+                break
+    return out
 
 
 def build_reorganize_plan(
@@ -2730,6 +2939,13 @@ def build_reorganize_plan(
     # Catch-all unidentified cards nested in another card ride along with it;
     # ones whose folder contains other cards are blocked (see helper).
     unid_riders, unid_ancestors = _unidentified_card_layout(cards)
+    # A (non-unidentified) card whose folder contains another card's folder
+    # would move that card with it: blocked instead (see the video loop).
+    engulfing = _engulfing_cards(cards, set(unid_riders) | set(unid_ancestors))
+    # Destinations of folders already in their organized place: a new move
+    # onto one of them is blocked in the collision pass (it would fail
+    # mid-execute, or merge into the organized folder).
+    occupied_dests: Dict[str, str] = {}
 
     _identity_groups: Dict[Tuple[str, str], int] = defaultdict(int)
     _identity_members: Dict[Tuple[str, str], List[CardInfo]] = defaultdict(list)
@@ -2770,6 +2986,25 @@ def build_reorganize_plan(
             plan.warnings.append(
                 f"BLOCKED: unidentified video in '{card_path.name}' shares its "
                 f"folder tree with other camera cards — it will not be moved.")
+            continue
+
+        if id(card) in engulfing:
+            inner = engulfing[id(card)]
+            plan.blocked.append({
+                "source": str(card_path),
+                "destination": "",
+                "media_type": "video",
+                "camera_model": card.camera_label or card.camera_type,
+                "reel": card.card_id,
+                "date": "",
+                "reason": (f"contains-other-card: folder also holds card "
+                           f"'{inner.card_id}' ({inner.camera_label or inner.camera_type}) "
+                           f"at '{inner.card_folder}' (move them apart first)"),
+            })
+            plan.warnings.append(
+                f"BLOCKED: card '{card.card_id}' folder '{card_path.name}' contains "
+                f"another card ('{inner.card_id}') — moving it would carry that "
+                f"card along, so it will not be moved.")
             continue
 
         # SAFETY GATE (Phase 0 — findings #1 #15 #16 #17 #23 #31): never emit an
@@ -2823,7 +3058,9 @@ def build_reorganize_plan(
         # Shoot date, computed ONCE here and reused for BOTH the video move
         # and the card's report move so they never split across different
         # /YYYYMMDD/ folders (finding #39). See _select_card_date.
-        date, clip_date, ancestor_date = _select_card_date(card, card_path)
+        date, clip_date, ancestor_date = _select_card_date(card, card_path,
+                                                           scan_root=input_dir)
+        clock_reset = False
 
         # Camera clock-reset check: a clip-filename date far from the dated
         # shoot-day folder the card sits in (Venice 2 cards stamped 220101
@@ -2833,6 +3070,8 @@ def build_reorganize_plan(
                 and not getattr(card, "date_override_error", None)):
             gap = _date_gap_days(clip_date, ancestor_date)
             if gap is not None and gap > _CLOCK_RESET_THRESHOLD_DAYS:
+                clock_reset = True
+
                 def _fmt(d):
                     return f"{d[:4]}-{d[4:6]}-{d[6:]}"
                 plan.date_warnings.append({
@@ -2888,15 +3127,27 @@ def build_reorganize_plan(
         # NOT passed through sanitize_label — only the derived model component is.
         folder_name = _get_clean_card_name(card_path, reel, camera_model)
 
+        # A clock-reset card that ALREADY sits in its organized place under
+        # the folder date (a re-run after the user filed it there) stays put:
+        # never propose moving it back out to the bogus camera date.
+        if (clock_reset and date == clip_date and ancestor_date
+                and not getattr(card, "date_override", None)):
+            folder_dated = (_template_dir(root, folder_template, "Videos",
+                                          camera_model, ancestor_date) / folder_name)
+            if _paths_same(card_path, folder_dated):
+                date = ancestor_date
+
         camera_dir = _template_dir(root, folder_template, "Videos", camera_model, date)
         dest = camera_dir / folder_name
 
         # Already where it belongs (a re-run on an organized tree): nothing to
         # move. Counted so the UI can say "N already organized" instead of
         # reporting it as a self-nested block. Companions still get checked.
-        card_in_place = os.path.normpath(str(card_path)) == os.path.normpath(str(dest))
+        # _paths_same: /tmp/... and /private/tmp/... are one place.
+        card_in_place = _paths_same(card_path, dest)
         if card_in_place:
             plan.already_organized_count += 1
+            occupied_dests[_resolved_key(dest)] = str(card_path)
 
         # SAFETY GATE (finding #67): never plan a move whose destination is
         # nested inside the source (or vice versa). This happens when the scanned
@@ -2938,7 +3189,8 @@ def build_reorganize_plan(
             ))
 
         def _add_companion(source: Path, destination: Path) -> None:
-            if os.path.normpath(str(source)) == os.path.normpath(str(destination)):
+            if _paths_same(source, destination):
+                occupied_dests[_resolved_key(destination)] = str(source)
                 return  # already beside its card in the organized tree
             if card_move_idx is not None:
                 companion_of[len(plan.moves)] = card_move_idx
@@ -3159,8 +3411,9 @@ def build_reorganize_plan(
         dest = audio_dir / dest_name
 
         # Already in its organized spot (re-run): counted, not moved.
-        if os.path.normpath(af["path"]) == os.path.normpath(str(dest)):
+        if _paths_same(af["path"], dest):
             plan.already_organized_count += 1
+            occupied_dests[_resolved_key(dest)] = af["path"]
         else:
             plan.moves.append(ReorgMove(
                 source=af["path"],
@@ -3175,8 +3428,9 @@ def build_reorganize_plan(
         # Audio report folders — sibling of the audio card folder only
         reports_folder = audio_path.parent / f"{audio_path.name}_Reports"
         report_dest = audio_dir / reports_folder.name
-        if (reports_folder.is_dir()
-                and os.path.normpath(str(reports_folder)) != os.path.normpath(str(report_dest))):
+        if reports_folder.is_dir() and _paths_same(reports_folder, report_dest):
+            occupied_dests[_resolved_key(report_dest)] = str(reports_folder)
+        elif reports_folder.is_dir():
             plan.moves.append(ReorgMove(
                 source=str(reports_folder),
                 destination=str(report_dest),
@@ -3214,8 +3468,9 @@ def build_reorganize_plan(
         photo_dir = _template_dir(root, folder_template, "Photos", camera_model, date)
         dest = photo_dir / photo_path.name
 
-        if os.path.normpath(pf_info["path"]) == os.path.normpath(str(dest)):
+        if _paths_same(pf_info["path"], dest):
             plan.already_organized_count += 1
+            occupied_dests[_resolved_key(dest)] = pf_info["path"]
             continue
         plan.moves.append(ReorgMove(
             source=pf_info["path"],
@@ -3244,7 +3499,20 @@ def build_reorganize_plan(
 
     seen_dests: Dict[str, int] = {}  # normalized dest → index of first claimer
     blocked_indices: set = set()
+    occupied_reason: Dict[int, str] = {}
     for i, move in enumerate(plan.moves):
+        occupant = occupied_dests.get(_resolved_key(move.destination))
+        if occupant is not None and not _paths_same(occupant, move.source):
+            # The destination is a folder already filed there (re-run on an
+            # organized tree): refuse in the plan, not mid-execute.
+            blocked_indices.add(i)
+            occupied_reason[i] = (f"destination-occupied: '{Path(occupant).name}' is "
+                                  "already organized at that destination "
+                                  "(requires disambiguation)")
+            plan.warnings.append(
+                f"BLOCKED: '{Path(move.source).name}' targets '{move.destination}', "
+                f"where an already-organized folder sits — it will not be moved.")
+            continue
         key = _dest_key(move.destination)
         if key in seen_dests:
             first_idx = seen_dests[key]
@@ -3307,7 +3575,8 @@ def build_reorganize_plan(
                 "camera_model": m.camera_model,
                 "reel": m.reel,
                 "date": m.date,
-                "reason": "duplicate-destination collision (requires disambiguation)",
+                "reason": occupied_reason.get(
+                    idx, "duplicate-destination collision (requires disambiguation)"),
             })
         plan.moves = [m for j, m in enumerate(plan.moves) if j not in blocked_indices]
 
@@ -4769,7 +5038,9 @@ Examples:
 
 
 # resolve_backend reaches the engine-owned proxy helpers through this module.
-_resolve_backend._bind_engine(sys.modules[__name__])
+_mod = sys.modules.get(__name__)
+if _mod is not None:
+    _resolve_backend._bind_engine(_mod)
 
 
 if __name__ == "__main__":

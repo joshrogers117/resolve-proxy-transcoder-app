@@ -1396,10 +1396,24 @@ class ApplyLutTests(unittest.TestCase):
 
     def setUp(self):
         self.d = Path(tempfile.mkdtemp(prefix="ptx_applylut_"))
+        self.lutroot = Path(tempfile.mkdtemp(prefix="ptx_lutroot_"))
+        self._old_env = os.environ.get("PROXY_TRANSCODER_LUT_DIR")
+        os.environ["PROXY_TRANSCODER_LUT_DIR"] = str(self.lutroot)
         self.refreshed = 0
 
     def tearDown(self):
+        if self._old_env is None:
+            os.environ.pop("PROXY_TRANSCODER_LUT_DIR", None)
+        else:
+            os.environ["PROXY_TRANSCODER_LUT_DIR"] = self._old_env
         shutil.rmtree(self.d, ignore_errors=True)
+        shutil.rmtree(self.lutroot, ignore_errors=True)
+
+    def staged(self, ref):
+        """The staged copy a relative SetLUT ref points at."""
+        self.assertFalse(os.path.isabs(ref), ref)
+        self.assertTrue(ref.startswith("_ProxyTranscoder/"), ref)
+        return self.lutroot / ref
 
     def project(self):
         def refresh():
@@ -1425,7 +1439,11 @@ class ApplyLutTests(unittest.TestCase):
         warns = engine._apply_luts(self.project(), _LutTimeline([a, b]),
                                    profile(lut_mode="sidecar"))
         self.assertEqual(self.refreshed, 1)
-        self.assertEqual(a.graph_luts, [(1, str(self.d / "A001L01.cube"))])
+        self.assertEqual(len(a.graph_luts), 1)
+        self.assertEqual(a.graph_luts[0][0], 1)
+        staged = self.staged(a.graph_luts[0][1])
+        self.assertTrue(staged.is_file())
+        self.assertTrue(staged.name.endswith("_A001L01.cube"))
         self.assertEqual(b.graph_luts, [])
         self.assertEqual(len(warns), 1)
         self.assertIn("No sidecar .cube LUT beside A002.mxf", warns[0])
@@ -1437,7 +1455,10 @@ class ApplyLutTests(unittest.TestCase):
         warns = engine._apply_luts(self.project(), _LutTimeline(items),
                                    profile(lut_mode="custom", lut_path=str(lut)))
         self.assertEqual(warns, [])
-        self.assertTrue(all(i.graph_luts == [(1, str(lut))] for i in items))
+        refs = {i.graph_luts[0][1] for i in items}
+        self.assertEqual(len(refs), 1)          # one staged copy, deduplicated
+        self.assertTrue(self.staged(refs.pop()).name.endswith("_Show.cube"))
+        self.assertEqual(self.refreshed, 1)
 
     def test_custom_missing_file_is_a_warning(self):
         item = _GraphItem(self.clip("A"))
@@ -1506,24 +1527,20 @@ class ScaleModeTests(unittest.TestCase):
 
     def test_apply_pad_scaling(self):
         tl = _LutTimeline([])
-        p = profile(resolution="fit_1080p", scale_mode="pad")
-        self.assertEqual(engine._apply_pad_scaling(SimpleNamespace(), tl, p, 8640, 5760), [])
-        self.assertEqual(tl.settings, {"timelineInputResMismatchBehavior": "scaleToFit",
-                                       "timelineOutputResMismatchBehavior": "scaleToFit"})
-        # Same aspect (16:9 into 1080p) or fit mode: nothing set.
+        self.assertEqual(engine._apply_pad_scaling(tl, 1920, 1080, 8640, 5760), [])
+        self.assertEqual(tl.settings, {
+            "timelineOutputResMatchTimelineRes": "0",
+            "timelineOutputResolutionWidth": "1920",
+            "timelineOutputResolutionHeight": "1080",
+            "timelineInputResMismatchBehavior": "scaleToFit",
+            "timelineOutputResMismatchBehavior": "scaleToFit"})
+        # Same aspect (16:9 into 1080p): nothing set.
         tl2 = _LutTimeline([])
-        engine._apply_pad_scaling(SimpleNamespace(), tl2, p, 3840, 2160)
-        engine._apply_pad_scaling(SimpleNamespace(), tl2, profile(resolution="fit_1080p"),
-                                  8640, 5760)
+        engine._apply_pad_scaling(tl2, 1920, 1080, 3840, 2160)
         self.assertEqual(tl2.settings, {})
-        # Timeline refuses: project is tried; both refuse -> warning.
-        proj_settings = {}
-        proj = SimpleNamespace(SetSetting=lambda k, v: proj_settings.update({k: v}) or True)
-        self.assertEqual(engine._apply_pad_scaling(
-            proj, _LutTimeline([], settings_ok=False), p, 8640, 5760), [])
-        self.assertEqual(proj_settings["timelineOutputResMismatchBehavior"], "scaleToFit")
-        warns = engine._apply_pad_scaling(SimpleNamespace(), _LutTimeline([], settings_ok=False),
-                                          p, 8640, 5760)
+        # Timeline refuses -> warning (the project is never touched).
+        warns = engine._apply_pad_scaling(_LutTimeline([], settings_ok=False),
+                                          1920, 1080, 8640, 5760)
         self.assertIn("scale entire image to fit", warns[0])
 
 
@@ -1573,7 +1590,10 @@ class LutAndPadRenderTests(EngineCase):
         self.assertTrue(r.success, r.error)
         self.assertEqual(proj.lut_refreshes, 1)
         track = proj.pool.timelines[0].track
-        self.assertEqual(track[0].graph_luts, [(1, str(lut))])
+        self.assertEqual(len(track[0].graph_luts), 1)
+        ref = track[0].graph_luts[0][1]
+        self.assertTrue(ref.startswith("_ProxyTranscoder/"), ref)
+        self.assertTrue(ref.endswith("_" + lut.name), ref)
         self.assertTrue(all(i.graph_luts == [] for i in track[1:]))
         self.assertTrue(any("No sidecar .cube LUT" in w for w in r.warnings), r.warnings)
 
@@ -1766,7 +1786,7 @@ class SidecarMetadataTests(unittest.TestCase):
         cache = ctx["_sidecar_mediapro_cache"]
         card = str(self.d / "A999CL77")
         self.assertIn(card, cache)
-        self.assertEqual(len(cache[card]), 2)
+        self.assertEqual(len(cache[card]["paths"]), 2)
         # A second lookup reuses the parsed table (file gone, still answers).
         (self.d / "A999CL77" / "MEDIAPRO.xml").unlink()
         self.assertIsNotNone(probe_sidecar_metadata(clips[0], context=ctx))
@@ -1793,8 +1813,8 @@ class SidecarMetadataTests(unittest.TestCase):
         clip = self.d / "B001C002.MXF"
         clip.write_bytes(b"x")
         clip.with_suffix(".xml").write_text(
-            '<clip><video><width>3840</width><height>2160</height>'
-            '<frameRate>25</frameRate></video><audio channels="2"/></clip>')
+            '<ClipMetadata><video><width>3840</width><height>2160</height>'
+            '<frameRate>25</frameRate></video><audio channels="2"/></ClipMetadata>')
         m = probe_sidecar_metadata(clip)
         self.assertEqual((m.width, m.height, m.fps, m.audio_channels), (3840, 2160, 25.0, 2))
 
@@ -1825,3 +1845,470 @@ class SidecarMetadataTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ===========================================================================
+# Phase C review fixes: LUT staging, VFR-safe fps, pad scaling settings,
+# Sony raster, sidecar XML hardening, sidecar LUT matching, bridge pre-render
+# Resolve read
+# ===========================================================================
+
+import unittest.mock  # noqa: E402
+import resolve_backend  # noqa: E402
+import media_probe  # noqa: E402
+from proxy_verify import _video_fps  # noqa: E402,F401
+
+
+class _LutRootCase(unittest.TestCase):
+    """Hermetic Resolve LUT root (PROXY_TRANSCODER_LUT_DIR) per test."""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp(prefix="ptx_lutsrc_"))
+        self.lutroot = Path(tempfile.mkdtemp(prefix="ptx_lutroot_"))
+        self._old_env = os.environ.get("PROXY_TRANSCODER_LUT_DIR")
+        os.environ["PROXY_TRANSCODER_LUT_DIR"] = str(self.lutroot)
+        self.refreshed = 0
+
+    def tearDown(self):
+        if self._old_env is None:
+            os.environ.pop("PROXY_TRANSCODER_LUT_DIR", None)
+        else:
+            os.environ["PROXY_TRANSCODER_LUT_DIR"] = self._old_env
+        for p in (self.d, self.lutroot):
+            if p.exists():
+                os.chmod(p, 0o755)
+            shutil.rmtree(p, ignore_errors=True)
+
+    def project(self):
+        def refresh():
+            self.refreshed += 1
+            return True
+        return SimpleNamespace(RefreshLUTList=refresh)
+
+    def clip(self, stem, lut=True):
+        p = self.d / f"{stem}.mxf"
+        p.write_bytes(b"x")
+        if lut:
+            (self.d / f"{stem}L01.cube").write_text(f"LUT {stem}")
+        return str(p)
+
+
+class LutStagingTests(_LutRootCase):
+
+    def test_lut_root_env_override_and_mac_default(self):
+        self.assertEqual(resolve_backend._resolve_lut_root(), self.lutroot)
+        os.environ.pop("PROXY_TRANSCODER_LUT_DIR")
+        try:
+            if sys.platform == "darwin":
+                self.assertEqual(str(resolve_backend._resolve_lut_root()),
+                                 "/Library/Application Support/Blackmagic Design/"
+                                 "DaVinci Resolve/LUT")
+        finally:
+            os.environ["PROXY_TRANSCODER_LUT_DIR"] = str(self.lutroot)
+
+    def test_custom_relative_path_inside_lut_root_passes_through(self):
+        (self.lutroot / "Sony").mkdir()
+        (self.lutroot / "Sony" / "SLog3.cube").write_text("x")
+        item = _GraphItem(self.clip("A", lut=False))
+        warns = engine._apply_luts(self.project(), _LutTimeline([item]),
+                                   profile(lut_mode="custom", lut_path="Sony/SLog3.cube"))
+        self.assertEqual(warns, [])
+        self.assertEqual(item.graph_luts, [(1, "Sony/SLog3.cube")])
+        self.assertFalse((self.lutroot / "_ProxyTranscoder").exists())
+
+    def test_custom_absolute_path_inside_lut_root_becomes_relative(self):
+        (self.lutroot / "Show").mkdir()
+        lut = self.lutroot / "Show" / "Day.cube"
+        lut.write_text("x")
+        item = _GraphItem(self.clip("A", lut=False))
+        engine._apply_luts(self.project(), _LutTimeline([item]),
+                           profile(lut_mode="custom", lut_path=str(lut)))
+        self.assertEqual(item.graph_luts, [(1, "Show/Day.cube")])
+
+    def test_custom_relative_missing_is_a_warning(self):
+        item = _GraphItem(self.clip("A", lut=False))
+        warns = engine._apply_luts(self.project(), _LutTimeline([item]),
+                                   profile(lut_mode="custom", lut_path="Nope/x.cube"))
+        self.assertIn("wasn't found", warns[0])
+        self.assertEqual(item.graph_luts, [])
+
+    def test_external_luts_are_copied_and_deduplicated_refresh_once(self):
+        stager = engine.LutStager(run_id="run1")
+        items = [_GraphItem(self.clip(s)) for s in ("A001", "A002", "A003")]
+        warns = engine._apply_luts(self.project(), _LutTimeline(items),
+                                   profile(lut_mode="sidecar"), stager)
+        self.assertEqual(warns, [])
+        self.assertEqual(self.refreshed, 1)          # once, not per clip
+        run_dir = self.lutroot / "_ProxyTranscoder" / "run1"
+        self.assertEqual(len(os.listdir(run_dir)), 3)
+        for item, stem in zip(items, ("A001", "A002", "A003")):
+            ref = item.graph_luts[0][1]
+            self.assertTrue(ref.startswith("_ProxyTranscoder/run1/"), ref)
+            self.assertEqual((self.lutroot / ref).read_text(), f"LUT {stem}")
+        # The same source on a second timeline reuses the staged copy and
+        # needs no new refresh.
+        again = _GraphItem(items[0].path)
+        engine._apply_luts(self.project(), _LutTimeline([again]),
+                           profile(lut_mode="sidecar"), stager)
+        self.assertEqual(again.graph_luts, items[0].graph_luts)
+        self.assertEqual(len(os.listdir(run_dir)), 3)
+        self.assertEqual(self.refreshed, 1)
+        stager.cleanup()
+        self.assertFalse((self.lutroot / "_ProxyTranscoder").exists())
+
+    def test_cleanup_keeps_other_runs(self):
+        other = self.lutroot / "_ProxyTranscoder" / "other_run"
+        other.mkdir(parents=True)
+        stager = engine.LutStager(run_id="mine")
+        engine._apply_luts(self.project(), _LutTimeline([_GraphItem(self.clip("A"))]),
+                           profile(lut_mode="sidecar"), stager)
+        stager.cleanup()
+        self.assertFalse(stager.run_dir.exists())
+        self.assertTrue(other.exists())
+
+    @unittest.skipIf(os.geteuid() == 0, "root can write anywhere")
+    def test_unwritable_lut_root_is_a_warning_not_a_crash(self):
+        os.chmod(self.lutroot, 0o555)
+        item = _GraphItem(self.clip("A"))
+        warns = engine._apply_luts(self.project(), _LutTimeline([item]),
+                                   profile(lut_mode="sidecar"))
+        self.assertEqual(item.graph_luts, [])
+        self.assertTrue(any("Couldn't copy the LUT" in w and "writable" in w for w in warns),
+                        warns)
+        custom = self.d / "Show.cube"
+        custom.write_text("x")
+        warns = engine._apply_luts(self.project(), _LutTimeline([item]),
+                                   profile(lut_mode="custom", lut_path=str(custom)))
+        self.assertIn("wasn't applied", warns[0])
+
+    def test_get_lut_readback_is_optional(self):
+        class _G:
+            def __init__(self):
+                self.calls = []
+
+            def SetLUT(self, node, lut):
+                self.calls.append(lut)
+                return True
+
+            def GetLUT(self, node):
+                return ""
+
+        g = _G()
+        item = SimpleNamespace(GetNodeGraph=lambda: g, GetName=lambda: "x")
+        self.assertTrue(engine._set_item_lut(item, "_ProxyTranscoder/r/x.cube"))
+
+
+class _StagingCheckProject(_LutRenderProject):
+    """Records whether the staged LUTs still exist when Resolve renders."""
+
+    def __init__(self, events, lutroot):
+        super().__init__(events)
+        self.lutroot = lutroot
+        self.staged_at_render = None
+
+    def StartRendering(self, *a, **kw):
+        stage = Path(self.lutroot) / "_ProxyTranscoder"
+        self.staged_at_render = sorted(p.name for p in stage.rglob("*.cube")) \
+            if stage.exists() else []
+        return super().StartRendering(*a, **kw)
+
+
+class LutStagingRenderTests(EngineCase):
+
+    def setUp(self):
+        super().setUp()
+        self.lutroot = Path(tempfile.mkdtemp(prefix="ptx_lutroot_"))
+        self._old_env = os.environ.get("PROXY_TRANSCODER_LUT_DIR")
+        os.environ["PROXY_TRANSCODER_LUT_DIR"] = str(self.lutroot)
+        first = Path(self.card.clips[0].path)
+        first.with_name(first.stem + "L01.cube").write_text("x")
+
+    def tearDown(self):
+        if self._old_env is None:
+            os.environ.pop("PROXY_TRANSCODER_LUT_DIR", None)
+        else:
+            os.environ["PROXY_TRANSCODER_LUT_DIR"] = self._old_env
+        shutil.rmtree(self.lutroot, ignore_errors=True)
+        super().tearDown()
+
+    def test_staged_luts_live_through_render_then_are_removed(self):
+        proj = _StagingCheckProject(self.events, self.lutroot)
+        _, results = self.render(proj, profile(lut_mode="sidecar"), auto_render=True)
+        self.assertTrue(results)
+        self.assertEqual(len(proj.staged_at_render), 1)      # present while rendering
+        self.assertFalse((self.lutroot / "_ProxyTranscoder").exists())   # gone after
+
+    def test_queue_only_render_keeps_staged_luts(self):
+        proj = _LutRenderProject(self.events)
+        _, results = self.render(proj, profile(lut_mode="sidecar"))
+        self.assertTrue(results[0].success)
+        staged = list((self.lutroot / "_ProxyTranscoder").rglob("*.cube"))
+        self.assertEqual(len(staged), 1)
+
+
+class ProxyFpsModalTests(unittest.TestCase):
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="ptx_fps2_")
+
+    def tearDown(self):
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def test_held_last_frame_does_not_skew_rate(self):
+        # 23.976 at timescale 24000: delta 1001; last frame held 10x.
+        path = fx.write_proxy_file(self.d, "A", stts_entries=[(239, 1001), (1, 10010)])
+        self.assertEqual(probe_proxy(path).fps, 23.976)
+
+    def test_single_glitch_frame_and_long_table(self):
+        entries = [(1, 1001), (1, 1002)] * 3000 + [(5000, 1001)]
+        path = fx.write_proxy_file(self.d, "B", stts_entries=entries)
+        self.assertEqual(probe_proxy(path).fps, 23.976)
+
+    def test_no_dominant_delta_falls_back_to_average(self):
+        path = fx.write_proxy_file(self.d, "C", stts_entries=[(100, 800), (100, 1200)])
+        self.assertAlmostEqual(probe_proxy(path).fps, 24.0, places=2)
+
+
+class FpsMatchesVfrTests(unittest.TestCase):
+
+    def test_cfr_stays_strict(self):
+        self.assertFalse(fps_matches(24.0, 23.976))
+        self.assertFalse(fps_matches(29.97, 30.0))
+        self.assertFalse(fps_matches(30.0, 29.97))
+        self.assertTrue(fps_matches(25.0, 25.0))
+
+    def test_vfr_source_matches_nearest_standard(self):
+        self.assertTrue(fps_matches(30.0, 29.831))
+        self.assertTrue(fps_matches(29.97, 29.831))
+        self.assertTrue(fps_matches(29.97, 28.819))
+        self.assertTrue(fps_matches(60.0, 59.72))
+        self.assertTrue(fps_matches(59.94, 59.72))
+        self.assertFalse(fps_matches(23.976, 29.831))
+        self.assertFalse(fps_matches(25.0, 29.831))
+        self.assertFalse(fps_matches(30.0, 59.72))
+        self.assertFalse(fps_matches(29.5, 29.831))   # proxy not standard
+
+    def test_tolerance_parameter(self):
+        self.assertTrue(fps_matches(24.0, 23.976, tolerance=0.05))
+
+
+class PadScalingPhaseCTests(EngineCase):
+
+    def test_portrait_source_turns_preset_box_portrait(self):
+        p = profile(resolution="fit_1080p", scale_mode="pad")
+        self.assertEqual(op.output_dimensions(p, 2160, 3840), (1080, 1920))
+        self.assertEqual(op.output_dimensions(
+            profile(resolution="fit_720p", scale_mode="pad"), 1080, 1920), (720, 1280))
+        # An explicit custom box is kept as typed.
+        c = profile(resolution="custom", max_width=1920, max_height=1080, scale_mode="pad")
+        self.assertEqual(op.output_dimensions(c, 2160, 3840), (1920, 1080))
+
+    def test_small_source_of_other_aspect_is_padded_same_aspect_kept(self):
+        p = profile(resolution="fit_1080p", scale_mode="pad")
+        self.assertEqual(op.output_dimensions(p, 1920, 804), (1920, 1080))
+        self.assertEqual(op.output_dimensions(p, 1280, 720), (1280, 720))
+
+    def test_apply_to_project_render_at_source_and_sizing(self):
+        proj = FakeProject()
+        op.apply_to_project(proj, resolved(profile(resolution="fit_1080p", scale_mode="pad")),
+                            width=8640, height=5760, fps=24.0, target_dir="/x")
+        self.assertIs(proj.settings["RenderAtSourceResolution"], False)
+        self.assertIs(proj.settings["DisableSizingAndBlankingOutput"], False)
+        fit = FakeProject()
+        op.apply_to_project(fit, resolved(profile(resolution="fit_1080p")),
+                            width=8640, height=5760, fps=24.0, target_dir="/x")
+        self.assertIs(fit.settings["RenderAtSourceResolution"], False)
+        self.assertNotIn("DisableSizingAndBlankingOutput", fit.settings)
+        src = FakeProject()
+        op.apply_to_project(src, resolved(profile()), width=3840, height=2160,
+                            fps=24.0, target_dir="/x")
+        self.assertNotIn("RenderAtSourceResolution", src.settings)
+
+    def test_render_sets_timeline_output_res_never_project_scaling(self):
+        proj = _LutRenderProject(self.events)
+        for c in self.card.clips:
+            c.width, c.height = 8640, 5760
+        _, results = self.render(proj, profile(resolution="fit_1080p", scale_mode="pad"))
+        self.assertTrue(results[0].success, results[0].error)
+        tl = proj.pool.timelines[0].settings
+        self.assertEqual(tl["timelineOutputResMatchTimelineRes"], "0")
+        self.assertEqual((tl["timelineOutputResolutionWidth"],
+                          tl["timelineOutputResolutionHeight"]), ("1920", "1080"))
+        self.assertEqual(tl["timelineInputResMismatchBehavior"], "scaleToFit")
+        for key in ("timelineInputResMismatchBehavior", "timelineOutputResMismatchBehavior",
+                    "timelineOutputResMatchTimelineRes"):
+            self.assertNotIn(key, proj.project_settings)
+
+
+class SonyRasterTests(unittest.TestCase):
+
+    def test_chroma_tokens_are_skipped(self):
+        cases = {
+            "HD422_1920_1080_2398P": (1920, 1080),
+            "MPEG2HD422_1920_1080": (1920, 1080),
+            "AVC_422_3840_2160_HP@L51": (3840, 2160),
+            "XAVC_422_100_1920_1080": (1920, 1080),
+            "AVC_3840_2160_HP@L51": (3840, 2160),
+            "AVC_444_4096x2160": (4096, 2160),
+            "F55_X-OCN_ST_8.6K_3:2": (8640, 5760),
+        }
+        for text, want in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(media_probe._sony_raster(text), want)
+
+    def test_implausible_pairs_rejected(self):
+        self.assertEqual(media_probe._sony_raster("AVC_422_100"), (None, None))
+        self.assertEqual(media_probe._sony_raster("X_100_200"), (None, None))
+        self.assertEqual(media_probe._sony_raster("X_7680_640"), (None, None))  # 12:1
+
+
+class SidecarXmlHardeningTests(unittest.TestCase):
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp(prefix="ptx_sidecar2_"))
+
+    def tearDown(self):
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def test_xml_guard(self):
+        ok = b'<?xml version="1.0"?><a/>'
+        self.assertTrue(media_probe._xml_is_safe(ok))
+        for bad in (b'<?xml version="1.0"?><!DOCTYPE a [<!ENTITY x "y">]><a/>',
+                    b'<!doctype a><a/>', b'<a>\x00</a>',
+                    b'\xff\xfe<\x00a\x00/\x00>\x00', b'\xfe\xff\x00<\x00a',
+                    b'<a><!ENTITY x "y"></a>'):
+            with self.subTest(bad=bad[:20]):
+                self.assertFalse(media_probe._xml_is_safe(bad))
+        p = self.d / "x.xml"
+        p.write_bytes(b'<!DOCTYPE a><a/>')
+        self.assertIsNone(media_probe._parse_xml(p, 4096))
+
+    def test_parse_sony_fps_interlace(self):
+        self.assertEqual(parse_sony_fps("59.94i"), 29.97)
+        self.assertEqual(parse_sony_fps("50i"), 25.0)
+        self.assertEqual(parse_sony_fps("29.97i"), 29.97)
+        self.assertEqual(parse_sony_fps("25i"), 25.0)
+
+    def test_mediapro_uri_resolves_per_folder(self):
+        # Two offloads in one tree, both with C0001.MP4; only the MEDIAPRO's
+        # own clip may match by path.
+        card = self.d / "CardA"
+        clip = card / "CLIP" / "C0001.MP4"
+        clip.parent.mkdir(parents=True)
+        clip.write_bytes(b"x")
+        other = card / "OTHER" / "C0001.MP4"
+        other.parent.mkdir(parents=True)
+        other.write_bytes(b"x")
+        (card / "MEDIAPRO.XML").write_text(
+            '<MediaProfile xmlns="http://xmlns.sony.net/pro/metadata/mediaprofile">'
+            '<Contents><Material uri="./CLIP/C0001.MP4" fps="25p" ch="2" '
+            'videoType="AVC_1920_1080_HP@L42" dur="250"/></Contents></MediaProfile>')
+        m = probe_sidecar_metadata(clip)
+        self.assertEqual((m.width, m.height, m.fps), (1920, 1080, 25.0))
+        self.assertIsNone(media_probe._mediapro_entry(other, {}))
+        # A bare-name uri still matches by name.
+        (card / "MEDIAPRO.XML").write_text(
+            '<MediaProfile><Contents><Material uri="C0001.MP4" fps="25p"/>'
+            '</Contents></MediaProfile>')
+        self.assertIsNotNone(media_probe._mediapro_entry(other, {}))
+
+    def test_newsml_root_and_pruned_renditions(self):
+        clip = self.d / "A001C001_CANON.MXF"
+        clip.write_bytes(b"x")
+        clip.with_suffix(".XML").write_text(
+            '<newsItem><contentSet>'
+            '<remoteContent rendition="rnd:thumbnail" width="160" height="90">'
+            '<video><frameRate>50</frameRate></video></remoteContent>'
+            '<remoteContent contenttype="image/jpeg" width="640" height="360"/>'
+            '<remoteContent href="A001C001_CANON.MXF" width="4096" height="2160" '
+            'videoframerate="25"/></contentSet></newsItem>')
+        m = probe_sidecar_metadata(clip)
+        self.assertEqual((m.width, m.height, m.fps), (4096, 2160, 25.0))
+        clip.with_suffix(".XML").write_text(
+            '<SomethingElse><video><width>3840</width><height>2160</height></video>'
+            '</SomethingElse>')
+        self.assertIsNone(probe_sidecar_metadata(clip))
+
+    def test_nrt_substream_never_overwrites_main_clip(self):
+        folder = self.d / "Clip"
+        folder.mkdir()
+        clip = folder / "C0001.MXF"
+        clip.write_bytes(b"x")
+        (folder / "C0001M01.XML").write_text(
+            '<NonRealTimeMeta><Duration value="250"/>'
+            '<VideoFormat><VideoFrame videoCodec="AVC_3840_2160_HP@L51" formatFps="25p"/>'
+            '<VideoLayout pixel="3840" numOfVerticalLine="2160"/></VideoFormat>'
+            '<AudioFormat numOfChannel="4"/>'
+            '<SubStream><VideoFrame videoCodec="AVC_1280_720_MP@L31" formatFps="50p"/>'
+            '<VideoLayout pixel="1280" numOfVerticalLine="720"/>'
+            '<AudioFormat numOfChannel="2"/></SubStream>'
+            '<VideoFrame videoCodec="HEVC_1920_1080" formatFps="30p"/>'
+            '</NonRealTimeMeta>')
+        m = probe_sidecar_metadata(clip)
+        self.assertEqual((m.width, m.height, m.fps, m.codec, m.audio_channels),
+                         (3840, 2160, 25.0, "H.264", 4))
+
+
+class SidecarLutStemTests(unittest.TestCase):
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp(prefix="ptx_lutstem_"))
+
+    def tearDown(self):
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def test_longer_clip_numbers_never_match(self):
+        clip = self.d / "C001.MXF"
+        clip.write_bytes(b"x")
+        for name in ("C0010.cube", "C0010L01.cube", "C001X.cube"):
+            (self.d / name).write_text("x")
+        self.assertIsNone(op.find_sidecar_lut(clip))
+        for name, ok in (("C001.cube", True), ("C001L01.cube", True),
+                         ("C001_look.cube", True), ("C001-a.cube", True),
+                         ("C001.v2.cube", True)):
+            with self.subTest(name=name):
+                for f in self.d.glob("*.cube"):
+                    f.unlink()
+                (self.d / name).write_text("x")
+                self.assertEqual(op.find_sidecar_lut(clip).name, name)
+
+
+class BridgePreRenderPropsTests(EngineCase):
+
+    def test_unread_selected_clips_are_read_before_render(self):
+        import bridge
+        saved = dict(bridge._state)
+        try:
+            bridge._state.clear()
+            for c in self.card.clips:
+                c.resolve_props_read = False
+            self.card.clips[0].resolve_props_read = True
+            seen = []
+
+            def fake_read(resolve, clips):
+                seen.extend(c.filename for c in clips)
+                for c in clips:
+                    c.fps, c.resolve_props_read = 25.0, True
+                return clips
+
+            with unittest.mock.patch.object(bridge, "read_clip_properties", fake_read):
+                bridge._read_unread_clip_props(object(), self.cards, None)
+                self.assertEqual(sorted(seen),
+                                 sorted(c.filename for c in self.card.clips[1:]))
+                self.assertTrue(all(c.resolve_props_read for c in self.card.clips))
+                seen.clear()
+                bridge._read_unread_clip_props(object(), self.cards, None)
+                self.assertEqual(seen, [])            # nothing left to read
+                # Not selected / no Resolve: nothing read.
+                self.card.clips[1].resolve_props_read = False
+                bridge._read_unread_clip_props(object(), self.cards, ["/elsewhere"])
+                bridge._read_unread_clip_props(None, self.cards, None)
+                self.assertEqual(seen, [])
+        finally:
+            bridge._state.clear()
+            bridge._state.update(saved)
+
+    def test_handle_render_reads_before_prepare_render(self):
+        import bridge
+        src = __import__("inspect").getsource(bridge.handle_render)
+        self.assertLess(src.index("_read_unread_clip_props("), src.index("prepare_render("))

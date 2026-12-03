@@ -989,8 +989,10 @@ class UseUniqueFilenamesGuardTests(unittest.TestCase):
         # The render settings are applied by output_profiles.apply_to_project
         # (whatever the profile); render_proxies must route through it.
         import output_profiles
+        # render_proxies wraps _render_proxies (LUT staging cleanup).
+        self.assertIn("_render_proxies(", inspect.getsource(engine.render_proxies))
         self.assertIn("_apply_output_profile(",
-                      inspect.getsource(engine.render_proxies))
+                      inspect.getsource(engine._render_proxies))
         src = inspect.getsource(output_profiles.apply_to_project)
         # The active render setting (key: value), tolerant of quote style/space.
         setting = re.search(

@@ -501,6 +501,24 @@ def _read_clip_properties_cached(resolve, clips):
     return clips
 
 
+def _read_unread_clip_props(resolve, cards, selected_sources):
+    """Resolve clip properties for the selected cards' clips that no
+    preflight has read yet (clip.resolve_props_read False). Never raises: a
+    failed read leaves the scan-time values in place."""
+    if not resolve:
+        return []
+    is_selected = proxy_mod.selected_card_filter(selected_sources)
+    unread = [clip for card in cards if is_selected(card)
+              for clip in card.clips if not getattr(clip, "resolve_props_read", False)]
+    if not unread:
+        return []
+    try:
+        _read_clip_properties_cached(resolve, unread)
+    except Exception as e:
+        log.warning(f"Reading clip properties before render failed: {e}")
+    return unread
+
+
 def _build_preflight_response(cards, pf, profile_check, output_path,
                               selected_sources, force_rerender):
     """The preflight result dict (shared by preflight and refresh_destination
@@ -780,6 +798,12 @@ def handle_render(params, req_id):
         project_mode = params.get("project_mode") or "new"
         if project_mode not in proxy_mod.PROJECT_MODES:
             raise ValueError(f"Unknown project_mode: {project_mode!r}")
+
+        # Start may be clicked before the background Resolve preflight read
+        # the clips: read the selected cards' unread clips now, so timelines
+        # and proxy verification use Resolve's fps / size / audio, not only
+        # the scan-time header guesses.
+        _read_unread_clip_props(resolve, cards, selected_sources)
 
         # Resume: re-detect proxies now, replace only unusable ones, and build
         # timelines from the clips that still need a proxy.
