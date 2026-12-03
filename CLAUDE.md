@@ -44,6 +44,7 @@ ProxyTranscoder/
         ├── detectors.py                 # Per-brand camera detector modules (evidence-fusion architecture)
         ├── output_profiles.py           # Render format/codec/bitrate profiles: validation, Resolve matching, storage
         ├── proxy_verify.py              # Is a proxy file finished (QuickTime moov / MXF footer), and how long
+        ├── media_probe.py               # Scan-time size/fps/duration/codec/audio from QuickTime/MP4 headers (stdlib)
         └── resolve_proxy_transcode.py   # Core engine (scan, preflight, render, reorganize)
 ```
 
@@ -76,6 +77,7 @@ Requires: Xcode, macOS 14+, Python 3 (for the bridge subprocess), DaVinci Resolv
 - `SonyDetector` — path structure (`/M4ROOT/CLIP/`, `/XDROOT/Clip/`), `MEDIAPRO.XML` sidecar, per-clip Non-Real Time Meta XML sidecar (fallback when M4ROOT stripped)
 - `ARRIDetector` — `.ari` extension (definitive), cinema naming + ALE sidecar for `.mxf`/`.mov`
 - `AppleDetector` — "cardless" iPhone/iPad footage: `.mov`/`.mp4` whose QuickTime `moov/meta` keys name an Apple device (strong): Camera app writes `make=Apple` + `model=iPhone 15 Pro`; the Blackmagic Camera iOS app writes NO make key, `model=Apple iPhone 18 Pro Max 24mm`, `com.apple.proapps.manufacturer=Apple Inc.` and `com.blackmagic-design.*` keys — so the family is matched as a word anywhere in the model and `BlackmagicDetector` stands down on any Apple-device file (`_is_apple_device_file`), never claiming a phone clip as a Blackmagic camera. Walks the atom tree with a few header seeks (no multi-MB tail read). Ecosystem `camera_type` is `Apple`; label is the device FAMILY (`iPhone`/`iPad`, which are real routing labels — a bare `Apple` label is generic → review). Card = the clip's parent folder; card_id falls back to the folder name.
+- `DJIDetector` / `PanasonicDetector` / `GoProDetector` / `NikonDetector` / `AtomosDetector` (shared `_HeaderBrandDetector`) — brand text from ONE cached read of `moov/udta`, `moov/meta`, track `udta` and handler names (`_read_quicktime_brand_info`; never `mdat` or sample tables). A brand marker is strong ecosystem evidence; a model only when a model string is present (else the bare ecosystem label → review). Extras: DJI `DJI_0001`/`DJI_<14 digits>_0001_D` filename (inferred; strong with a same-stem telemetry `.SRT`), Panasonic P2 `/CONTENTS/VIDEO/*.MXF` (model from `CONTENTS/CLIP/<clip>.XML`), LUMIX `DCIM/1xx_PANA`, `/PRIVATE/AVCHD/` (inferred only, other brands use it; `.mts` isn't scanned), GoPro `FIRM` atom + `GX/GH/GP/GOPR` filename (inferred), Nikon `.nev` (definitive) with NIKON-prefixed model keys (`NIKON Z6_3` → Z6III). All stand down on Apple-device files; Atomos also on Blackmagic-marked files.
 - `PhotoDetector` — photo extensions in known structures (DCIM, raw extensions)
 - `AudioRecorderDetector` — folder-based detection for Sound Devices, Zaxcom (Nova, Nomad, Deva), Tentacle, Zoom
 
@@ -95,7 +97,9 @@ classify_media_file(path, context)
 2. **Path structure markers** — `/CONTENTS/CLIPS` → Canon MXF, `/M4ROOT/CLIP/` → Sony (definitive)
 3. **Naming pattern + sidecar evidence** — ARRI requires ALE sidecar or cinema naming pattern; bare `.mov`/`.mxf` files without evidence are NOT assumed to be camera media
 4. **Blackmagic MOV detection** — `.mov` files checked for `blackmagic-design` metadata marker in first/last 128KB
-5. **Apple QuickTime keys** — `.mov`/`.mp4` with `com.apple.quicktime.make/model` keys → `Apple` ecosystem, `iPhone`/`iPad` label. A plain `.mov` with no keys (re-encoded phone clip) stays unclaimed.
+5. **Apple QuickTime keys** — `.mov`/`.mp4` with `com.apple.quicktime.make/model` keys → `Apple` ecosystem, `iPhone`/`iPad` label. A plain `.mov` with no keys (re-encoded phone clip) stays unclaimed by `classify_media_file`.
+
+**Catch-all unidentified video** — `classify_media_file` stays pure (None when nothing claims a file). `scan_input_folder` turns an unclaimed file in `VIDEO_EXTENSIONS` (except `.dng`, which stays with the photo rules / unclassified net) into `camera_type="Unknown"`, label `"Unidentified"`, confidence `unresolved`. All of a folder's unidentified clips are ONE card (card_id from the folder), always `needs_review` with `review_reason="unidentified-camera"`. It proxies normally (`{Folder}_Proxy`); reorganize never moves it until the user assigns a label. In the planner (`_unidentified_card_layout`): an unidentified card inside another card's folder rides along with that card (warning, no own move/review item); one whose folder CONTAINS other cards is blocked (`unidentified-video`). Its folder is a video card path, so audio/photo walk-ups can't engulf it.
 
 **Model refinement is integrated into evidence collection:**
 - During scan: each detector collects sidecar evidence (ALE for ARRI, XML/MIF for Canon, MEDIAPRO.XML for Sony, CRM headers for Canon CRM)
@@ -110,17 +114,19 @@ Bodies that record a proxy alongside the original stamp it with the same make/mo
 - **Sony** XAVC `M4ROOT/SUB/C0001S03.MP4`, XDCAM `XDROOT/Sub/` (no `/M4ROOT/CLIP/` marker, but MEDIAPRO.XML would otherwise claim them).
 - A file directly in a folder whose name ENDS in a proxy word (`Proxy`, `Proxies`, `…InCamProxy`, `A001 Proxy`) — Blackmagic's `Proxy/` layout and DIT offload folders.
 
+- GoPro `.LRV` / DJI `.LRF` low-res files (`IN_CAMERA_PROXY_EXTENSIONS`, checked by extension). Purity checks treat them as VIDEO.
+
 `scan_input_folder` skips them before classification and records the skip (`get_scan_in_camera_proxies()` → bridge `scan` result `in_camera_proxies` → "N in-camera proxies skipped" in the scan sidebar), so leaving them out is never silent. `in_camera_proxy_source_stem()` maps a proxy back to its original's stem (used by the reorg companion check).
 
 ### Needs-Review Confidence Gate
 
 The engine no longer blindly trusts `detection.camera_label`. `_evaluate_card_review(card)` (called during scan after grouping) flags a card `needs_review` — **and the planner EXCLUDES needs-review cards from auto-moves** — when ANY of:
 - detection confidence is `conflicting`, or below `strong`/`definitive`;
-- the label is a bare generic ecosystem token (`GENERIC_ECOSYSTEM_LABELS` set: `RED`, `Blackmagic`, `Canon`, `Canon_MXF`/`MP4`/`CRM`, `Sony`, `ARRI`, `Photo`, `Unknown`, `Unknown_Recorder`) — we can't safely name a model folder;
+- the label is a bare generic ecosystem token (`GENERIC_ECOSYSTEM_LABELS` set: `RED`, `Blackmagic`, `Canon`, `Canon_MXF`/`MP4`/`CRM`, `Sony`, `ARRI`, `Apple`, `DJI`, `Panasonic`, `GoPro`, `Nikon`, `Atomos`, `Photo`, `Unknown`, `Unknown_Recorder`, `Unidentified`) — we can't safely name a model folder;
 - the label is single-letter / junk (e.g. a Resolve "Camera A" unit letter — never a real model);
 - its clips disagree on refined model (distinct per-clip `camera_type`).
 
-Each flagged card carries `review_reason`, `suggested_label`, and `candidates` for the UI. Resolution is via user **camera assignments**: `apply_card_assignments(cards, assignments)` keys choices by **card source path** (not `card_id`, which collides across offloads), runs `sanitize_label` on the user's label, clears `needs_review` for assigned cards, and collision re-checks run again after assignment so an assignment that creates a new collision still ends up blocked. Assignments flow Swift → bridge → `build_reorganize_plan` / `execute_reorganize` / render. A card blocked for a NON-identity safety reason (unclassified-media / contains-video) requires explicit `confirm=true`, not just a label.
+Each flagged card carries `review_reason`, `suggested_label`, and `candidates` for the UI. Assignment entries are `{source, camera_label?, date?, confirm?}` and work on ANY card (rename a confident `FX6` → `FX6_A`): `date` (`YYYYMMDD`/`YYYY-MM-DD`, validated by `parse_date_override` → `_parse_valid_date`) overrides the card's shoot date and its companion moves; an invalid date BLOCKS the card (`invalid-date-override`). A date-only entry doesn't clear `needs_review`. Audio/photo folders take the same label/date overrides keyed by their plan source path. Resolution is via user **camera assignments**: `apply_card_assignments(cards, assignments)` keys choices by **card source path** (not `card_id`, which collides across offloads), runs `sanitize_label` on the user's label, clears `needs_review` for assigned cards, and collision re-checks run again after assignment so an assignment that creates a new collision still ends up blocked. Assignments flow Swift → bridge → `build_reorganize_plan` / `execute_reorganize` / render. A card blocked for a NON-identity safety reason (unclassified-media / contains-video) requires explicit `confirm=true`, not just a label.
 
 ### Label Sanitization
 
@@ -160,6 +166,8 @@ Proxy folders are derived through **one shared helper** — `derive_proxy_dir` /
 {job_name}/{YYYYMMDD}/Photos/{CameraModel}/{PhotoFolder}
 ```
 
+**`folder_template`** (`build_reorganize_plan`, bridge `reorganize_plan`; remembered in `_state["reorg_folder_template"]` so execute rebuilds the same layout, and execute refuses a different one): `standard` (above, default), `date_only` (`{scan}/{date}/{media}/{camera}/{card}`, root_path = scan folder), `camera_first` (video `{job}/{camera}/{date}/{card}`, audio/photo `{job}/{media}/{model}/{date}/{card}`). Unknown names raise `ValueError`.
+
 **Plan → Execute → Undo workflow:**
 1. `build_reorganize_plan()` computes all source → destination mappings without moving anything
 2. `execute_reorganize()` moves folders via `os.rename` (atomic, same-filesystem only), writing a crash-safe transactional `_reorganize_log.json` (see below)
@@ -169,7 +177,7 @@ Proxy folders are derived through **one shared helper** — `derive_proxy_dir` /
 
 **Collision handling — BLOCK, don't auto-suffix.** Duplicate destinations are detected with **case-insensitive keys** (`os.path.normcase` + `casefold` so case-only variants collide on APFS/HFS+) and reported as `ReorgConflict` (`conflict_type`: `duplicate_card`, `duplicate_report`, `cross_type`). `duplicate_card` / `cross_type` / offload-identity collisions are **BLOCKED** (added to `plan.blocked`, excluded from executable `plan.moves`) for user disambiguation — they are NO LONGER silently auto-suffixed. Only the harmless `duplicate_report` case auto-suffixes. **Self-nested moves** (destination inside the source) are blocked (`_is_self_nested_move`). An **unclassified-media safety net** blocks folders containing unknown media from being engulfed by the audio/photo walk-ups (surfaced as `plan.blocked` with reason `unclassified-media` / `contains-video`).
 
-**Photo folder detection** — `_find_photo_folders()` finds folders containing photo files (`.cr2`, `.arw`, `.heic`, `.jpg`, etc.) in known structures (DCIM) or standalone. Photos are reorganized under `Photos/` but never proxied. The photo `card_root` is scoped to the DCIM/photo subtree (not an over-broad parent), and a `.dng` only counts as a photo when it sits under a `/DCIM/` ancestor (otherwise it's treated as foreign media, not a photo).
+**Photo folder detection** — `_find_photo_folders()` finds folders containing photo files (`.cr2`, `.arw`, `.heic`, `.jpg`, etc.) in known structures (DCIM) or standalone. Photos are reorganized under `Photos/` but never proxied. The photo `card_root` is scoped to the DCIM/photo subtree (not an over-broad parent), and a `.dng` only counts as a photo when it sits under a `/DCIM/` ancestor (otherwise it's treated as foreign media, not a photo). A photo move never overlaps a video card (#38): stills in (or below) a video card folder ride with the card; a photo root containing a video card is scoped down to the photo folder, or skipped.
 
 **Report folder detection** — only moves card-level `_Reports` siblings (e.g., `CanonA_0003_Reports`), not DIT wrapper-level reports (e.g., `B001_jobname_date_Reports`). The wrapper reports belong to the offload job, not the camera card.
 
@@ -177,7 +185,7 @@ Proxy folders are derived through **one shared helper** — `derive_proxy_dir` /
 
 **Audio/photo subtree-purity safety** — the recorder model is derived ONLY from the card's own name + immediate-child names (+ on-card marker files like MHL/CSV sound reports), NEVER from ancestors / job / volume. Audio and photo walk-ups never adopt a subtree that contains video or unclassified media — `_check_subtree_purity()` descends into `*_Proxy` and hidden dirs so an impure subtree can't sneak past. Impure ancestors/roots are surfaced as `plan.blocked` rather than engulfed.
 
-**MP3 companion card detection** — audio recorders like the Sound Devices 833 write MP3 copies to a second SD card. These folders contain only `.mp3` files and lack recorder clues in their path. They're matched to a known recorder by **clip stem / reel overlap** (the WAV and its MP3 mirror share the same scene/take stem) — NOT by date — and labeled `{recorder} MP3` (e.g., `833 MP3`). Ambiguous/no-overlap companions stay `Unknown_Recorder`.
+**MP3 companion card detection** — audio recorders like the Sound Devices 833 write MP3 copies to a second SD card. These folders contain only `.mp3` files and lack recorder clues in their path. They're matched to a known recorder by **clip stem / reel overlap** (the WAV and its MP3 mirror share the same scene/take stem) — NOT by date — and labeled `{recorder} MP3` (e.g., `833 MP3`). Recorders on the day before/after count too (#30, clock drift across midnight), but only on stem overlap, and the mirror is filed under the WAV card's date. Ambiguous/no-overlap companions stay `Unknown_Recorder`.
 
 **Job name inference** — strips common DIT suffixes like "Backup", "Master", "Copy" from volume names. When the input is a subfolder of a volume (e.g., `/Volumes/BACKUP/ado_5982_paypal-webinar`), checks the folder's own name first. Falls back to searching children.
 
@@ -209,6 +217,10 @@ Render settings come from an **output profile**, a flat JSON object defined in `
 - **Extensions**: detection and cleanup accept every proxy extension (`PROXY_OUTPUT_EXTENSIONS` = .mov/.mp4/.mxf), so switching profiles never makes a proxied card look un-proxied. Post-render verification counts only the job's own extension (`RenderResult._output_extensions`).
 - **Estimate**: `estimate_output_gb()` uses kbps for H.264/H.265 and published ProRes/DNxHR data rates scaled by pixels × fps; PCM vs AAC audio.
 - **Flow**: Swift sends the selected profile as `output_profile` to `preflight` and `render`. Switching profile at preflight calls `check_output_profile`, which redoes the codec check, estimate and disk-space error for the cards preflight left, WITHOUT re-running preflight (that touches files). Preflight's `errors` exclude `space_error` and the profile check; Swift's `PreflightResult.blockingErrors` / `isReady` combine them. The editor opens from Preflight ("Edit Profiles…") or the app menu ("Output Profiles…", ⌘,).
+
+**Fast destination refresh / card selection** — bridge `refresh_destination` (params `output_mode`, `output_base`, `output_path`, `output_profile`, `selected_sources`, `force_rerender`) re-runs `run_preflight_checks` (proxy dirs over ALL cards, existing-proxy detection, write test, free space, estimate) plus the codec check against an already-connected Resolve — no temp project, no media import — and returns the preflight shape. `selected_sources` (card source paths; None/omitted = all) and `force_rerender` thread through `preflight`, `refresh_destination`, `render`, `run_preflight_checks` and `prepare_render`; proxy subfolders are always assigned over the full card set so they never shift with the selection. `force_rerender` renders every clip of the selected cards without deleting usable proxies first (Resolve writes over them / staging `os.replace`s verified files). `render` falls back to the last preflight/refresh selection when the keys are omitted; a new scan resets it.
+
+**Scan-time metadata + preflight cache** — `scan_input_folder` fills width/height/fps/duration/codec/audio channels for `.mov`/`.mp4` from `media_probe.probe_media_metadata` (None when unreadable). Resolve's `read_clip_properties` keeps those values when it reports nothing, and marks matched clips `resolve_props_read`. The bridge caches Resolve reads in `_state["clip_props_cache"]` keyed by `(path, mtime_ns, size)` (kept across scans), so re-running preflight only imports new/changed clips.
 
 **Custom output validation** — when the user selects a custom folder, `validateCustomOutput()` checks directory existence, writability (via test file create/delete), and available disk space against the preflight estimate. The render button is gated by `canStartRender` which incorporates validation state.
 
@@ -262,10 +274,10 @@ echo '{"id":1,"method":"scan","params":{"path":"/path/to/cards"}}' | python3 Pro
 A synthetic-fixture test harness lives in `tests/` (stdlib `unittest`). Tests build temp dirs with tiny stub media via `fixtures.py` — they **never touch real footage**. `write_proxy_file()` writes a minimal FINISHED container (QuickTime with a timed video track, or MXF with footer + RIP); `broken=` / `duration_sec=` simulate crashed, cut-off or short renders. Run:
 
 ```bash
-python3 -m unittest discover -s tests   # currently 345 tests
+python3 -m unittest discover -s tests   # currently 407 tests
 ```
 
-Suites: `test_detection`, `test_misidentification`, `test_assignments`, `test_dates`, `test_proxy_scan`, `test_reorg_safety`, `test_safety`, `test_longtail`, `test_iphone`, `test_canon_cinema`, `test_in_camera_proxies`, `test_output_profiles`, `test_resume_verify`, `test_engine_v2`. The audit findings, implementation plan, and coverage map live in `docs/audit/` (`AUDIT-FINDINGS.md`, `IMPLEMENTATION-PLAN.md`).
+Suites: `test_detection`, `test_misidentification`, `test_assignments`, `test_dates`, `test_proxy_scan`, `test_reorg_safety`, `test_safety`, `test_longtail`, `test_iphone`, `test_canon_cinema`, `test_in_camera_proxies`, `test_output_profiles`, `test_resume_verify`, `test_engine_v2`, `test_detectors_and_reorg_v2`. The audit findings, implementation plan, and coverage map live in `docs/audit/` (`AUDIT-FINDINGS.md`, `IMPLEMENTATION-PLAN.md`).
 
 ## Distribution (Phase 3 — not yet implemented)
 

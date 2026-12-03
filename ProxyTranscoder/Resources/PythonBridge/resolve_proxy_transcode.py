@@ -38,7 +38,7 @@ from pathlib import Path
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Optional, List, Tuple, Dict
-from datetime import datetime
+from datetime import datetime, timedelta
 
 __version__ = "2.0.0"
 
@@ -54,7 +54,12 @@ from detectors import (
     PHOTO_EXTENSIONS,
     in_camera_proxy_reason,
     in_camera_proxy_source_stem,
+    IN_CAMERA_PROXY_EXTENSIONS,
 )
+
+# Local container metadata (resolution / fps / codec / audio) read at scan time
+# without Resolve (see media_probe.py)
+from media_probe import probe_media_metadata, PROBE_EXTENSIONS
 
 # Render format / codec / bitrate profiles (see output_profiles.py)
 from output_profiles import (
@@ -102,8 +107,18 @@ CAMERA_STRUCTURES = {
 # Video extensions we process
 VIDEO_EXTENSIONS = {
     ".mxf", ".mp4", ".mov", ".r3d", ".braw", ".ari",
-    ".crm", ".rmf", ".dng",
+    ".crm", ".rmf", ".dng", ".nev",
 }
+
+# Catch-all for real video no camera detector claims (scan_input_folder): the
+# clip still gets proxied, but its card is "Unidentified" and always needs the
+# user to name the camera before reorganize will move it. .dng is NOT caught
+# here — a bare .dng is a still or a CinemaDNG frame, handled by the photo
+# rules and the unclassified-media net, never as a clip.
+UNIDENTIFIED_CAMERA_TYPE = "Unknown"
+UNIDENTIFIED_LABEL = "Unidentified"
+UNIDENTIFIED_REVIEW_REASON = "unidentified-camera"
+_CATCH_ALL_EXCLUDED_EXTENSIONS = frozenset({".dng"})
 
 # Extensions to skip (audio-only, sidecar, system files)
 # Note: Photo extensions removed — now handled by PhotoDetector in detectors.py
@@ -140,9 +155,17 @@ GENERIC_ECOSYSTEM_LABELS = frozenset({
     # screen capture, unknown device). "iPhone"/"iPad" themselves are REAL
     # routing labels (Videos/iPhone, iPhone_Proxy), not generic tokens.
     "Apple",
+    # Header-marker brands whose model wasn't found (Phase 2 detectors).
+    "DJI",
+    "Panasonic",
+    "GoPro",
+    "Nikon",
+    "Atomos",
     "Photo",
     "Unknown",
     "Unknown_Recorder",
+    # Catch-all video no detector claimed.
+    "Unidentified",
 })
 
 # Scan-time subtree-drop warnings (finding #47). os.walk swallows directory
@@ -264,6 +287,9 @@ class MediaClip:
     # start) or "missing". Only clips that aren't "ok" are rendered.
     proxy_state: str = "missing"
     proxy_problem: Optional[str] = None
+    # True once preflight's Resolve import matched and read this clip (the
+    # bridge caches those reads per (path, mtime, size)).
+    resolve_props_read: bool = False
 
 
 @dataclass
@@ -304,6 +330,11 @@ class CardInfo:
     # (e.g. unclassified-media). Lets the planner honor an explicit override of
     # a content-hazard block while still defaulting to fail-safe.
     assignment_confirmed: bool = False
+    # Per-card shoot-date override from a user assignment ("YYYYMMDD"), or the
+    # reason the supplied date was rejected (the card is then blocked rather
+    # than filed under a date the user didn't ask for).
+    date_override: Optional[str] = None
+    date_override_error: Optional[str] = None
 
     @property
     def clip_count(self) -> int:
@@ -562,6 +593,43 @@ def _collapse_red_segments(classified_files: List[Tuple[str, "CameraDetectionRes
     return collapsed
 
 
+def _unidentified_detection(ext: str) -> CameraDetectionResult:
+    """Fallback detection for a video file no camera detector claimed."""
+    return CameraDetectionResult(
+        camera_type=UNIDENTIFIED_CAMERA_TYPE,
+        camera_label=UNIDENTIFIED_LABEL,
+        confidence="unresolved",
+        evidence=[DetectionEvidence(
+            method="extension",
+            source=f"{ext} video with no camera evidence",
+            confidence="inferred",
+            camera_type=UNIDENTIFIED_CAMERA_TYPE,
+            camera_label=None,
+        )],
+        media_kind="video",
+    )
+
+
+def _is_unidentified_card(card: "CardInfo") -> bool:
+    """True for a catch-all card (scan-time detection claimed nothing) that
+    the user hasn't named yet."""
+    return (getattr(card.detection, "camera_type", None) == UNIDENTIFIED_CAMERA_TYPE
+            and card.camera_label in (UNIDENTIFIED_LABEL, UNIDENTIFIED_CAMERA_TYPE))
+
+
+def _apply_probe_metadata(clip: "MediaClip") -> None:
+    """Fill a clip's resolution / fps / duration / codec / audio channels from
+    its container header (no Resolve). Fields the probe can't read stay None;
+    preflight's Resolve read may still fill or refine them."""
+    meta = probe_media_metadata(clip.path)
+    if meta is None:
+        return
+    for attr in ("width", "height", "fps", "duration_sec", "codec", "audio_channels"):
+        value = getattr(meta, attr)
+        if value is not None:
+            setattr(clip, attr, value)
+
+
 def scan_input_folder(input_path: str) -> List[CardInfo]:
     """
     Scan an input folder for camera media files using evidence-fusion detection.
@@ -619,7 +687,7 @@ def scan_input_folder(input_path: str) -> List[CardInfo]:
             if filename.startswith('.'):
                 continue
             ext = Path(filename).suffix.lower()
-            if ext not in VIDEO_EXTENSIONS:
+            if ext not in VIDEO_EXTENSIONS and ext not in IN_CAMERA_PROXY_EXTENSIONS:
                 continue
 
             file_path = os.path.join(root, filename)
@@ -636,6 +704,13 @@ def scan_input_folder(input_path: str) -> List[CardInfo]:
                 continue
 
             result = _classify_media_file(file_path, detection_context)
+
+            if result is None and ext not in _CATCH_ALL_EXCLUDED_EXTENSIONS:
+                # No detector claimed this video. Don't drop it: it can still
+                # be proxied. Its card is flagged for review (see
+                # _evaluate_card_review), so reorganize never moves it until
+                # the user names the camera.
+                result = _unidentified_detection(ext)
 
             if result is not None and result.media_kind == "video":
                 classified_files.append((file_path, result))
@@ -677,9 +752,15 @@ def scan_input_folder(input_path: str) -> List[CardInfo]:
             if seg_match:
                 filename = f"{seg_match.group(1)}{fp.suffix}"
 
-        # Extract card ID from filename
-        card_id = extract_card_id_from_filename(filename)
-        if card_id is None:
+        # Extract card ID from filename. A catch-all (unidentified) clip has
+        # no trustworthy reel in its name, so all of a folder's unidentified
+        # clips form ONE card keyed on the folder (one review item, one
+        # assignment, one move).
+        if detection.camera_type == UNIDENTIFIED_CAMERA_TYPE:
+            card_id = None
+        else:
+            card_id = extract_card_id_from_filename(filename)
+        if card_id is None and detection.camera_type != UNIDENTIFIED_CAMERA_TYPE:
             # Try Canon card folder pattern (CanonA001, CanonB005, CanonA_0003)
             for parent in fp.parents:
                 canon_match = CANON_CARD_PATTERN.match(parent.name)
@@ -712,6 +793,8 @@ def scan_input_folder(input_path: str) -> List[CardInfo]:
             detection_candidates=list(getattr(detection, "candidates", []) or []),
             conflict_reason=getattr(detection, "conflict_reason", None),
         )
+        if clip.extension in PROBE_EXTENSIONS:
+            _apply_probe_metadata(clip)
 
         # Group by (camera_type, card_id, card_folder) to prevent offload collisions
         composite_key = f"{cam_type}_{card_id}_{card_folder}"
@@ -795,6 +878,12 @@ def _evaluate_card_review(card: CardInfo) -> None:
         card.candidates = list(getattr(card.detection, "candidates", []) or [])
 
     reasons = []
+
+    # Catch-all video no detector claimed: one clear reason, always reviewed.
+    if _is_unidentified_card(card):
+        card.needs_review = True
+        card.review_reason = UNIDENTIFIED_REVIEW_REASON
+        return
 
     # (a) confidence gate
     confidence = (
@@ -915,6 +1004,21 @@ def _normalize_assignments(assignments) -> Dict[str, dict]:
     return out
 
 
+def parse_date_override(value) -> str:
+    """Validate a user-supplied shoot date ("YYYYMMDD", "YYYY-MM-DD" or
+    "YYYY_MM_DD") and return it as "YYYYMMDD". Raises ValueError with a
+    readable message for anything that isn't a real date in the accepted
+    range (same rules as dates read from clips and folders)."""
+    text = str(value).strip()
+    m = re.fullmatch(r'(\d{4})[-_]?(\d{2})[-_]?(\d{2})', text)
+    if not m:
+        raise ValueError(f"Date override {text!r} is not YYYYMMDD or YYYY-MM-DD")
+    parsed = _parse_valid_date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    if not parsed:
+        raise ValueError(f"Date override {text!r} is not a valid shoot date")
+    return parsed
+
+
 def apply_card_assignments(cards: List[CardInfo], assignments) -> None:
     """Apply user camera assignments to scanned cards, in place and idempotently.
 
@@ -950,6 +1054,21 @@ def apply_card_assignments(cards: List[CardInfo], assignments) -> None:
             clean = sanitize_label(raw_label, fallback=fallback)
             card.camera_label = clean
             card.camera_type = clean
+
+        # Optional shoot-date override (works on ANY card, confident or not).
+        card.date_override = None
+        card.date_override_error = None
+        raw_date = a.get("date")
+        if raw_date not in (None, ""):
+            try:
+                card.date_override = parse_date_override(raw_date)
+            except ValueError as e:
+                card.date_override_error = str(e)
+
+        # A date-only entry doesn't say which camera this is, so it can't
+        # resolve a review flag. A label (or an explicit confirm) does.
+        if not raw_label and "confirm" not in a:
+            continue
 
         # The user has chosen this card's camera — clear the review gate so the
         # planner emits an executable move. Idempotent.
@@ -1359,7 +1478,9 @@ def _file_purity_class(filename: str, allowed_media: frozenset) -> Optional[str]
         return None
     if ext in SIDECAR_EXTENSIONS:
         return None
-    if ext in VIDEO_EXTENSIONS:
+    if ext in VIDEO_EXTENSIONS or ext in IN_CAMERA_PROXY_EXTENSIONS:
+        # In-camera low-res proxies (.LRV/.LRF) are video too: an audio/photo
+        # walk-up must never engulf them.
         return _PURITY_VIDEO
     # Any other extension that is itself a media kind we recognize but which
     # does NOT belong in this card root is "foreign media". Audio extensions
@@ -2085,11 +2206,17 @@ def _is_photo_file(filename: str, in_dcim: bool) -> bool:
     return False
 
 
+def _is_same_or_nested(a: Path, b: Path) -> bool:
+    """True when resolved paths a and b are equal or one contains the other."""
+    return a == b or a.is_relative_to(b) or b.is_relative_to(a)
+
+
 def _find_photo_folders(
     input_path: str,
     exclude_paths: List[str] = None,
     blocked_out: Optional[List[dict]] = None,
     count_cache: Optional[dict] = None,
+    video_card_paths: Optional[List[str]] = None,
 ) -> List[dict]:
     """
     Find folders containing photos under the input path.
@@ -2109,9 +2236,21 @@ def _find_photo_folders(
 
     blocked_out: receives {source, reason, ...} dicts for photo card roots that
     cannot be safely scoped to a pure-photo subtree (findings #12 #15).
+
+    video_card_paths (finding #38): a photo move must never overlap a video
+    card move. Stills inside a video card folder (same folder or below) are
+    left to ride along with the card's own move; a photo root that CONTAINS a
+    video card is scoped down to the photo-bearing folder, or skipped when
+    that folder overlaps the card too. Otherwise the video move runs first,
+    drags the stills along, and the photo move fails with ENOENT.
     """
     input_dir = Path(input_path).resolve()
     exclude = {str(Path(p).resolve()) for p in (exclude_paths or [])}
+    video_roots = [Path(p).resolve() for p in (video_card_paths or [])]
+
+    def _overlaps_video(path: Path) -> bool:
+        rp = path.resolve()
+        return any(_is_same_or_nested(rp, vp) for vp in video_roots)
     blocked = blocked_out if blocked_out is not None else []
     results = []
     seen_roots: set = set()
@@ -2177,6 +2316,14 @@ def _find_photo_folders(
                 only_dcim = False
             if only_dcim:
                 card_root = dcim_parent
+
+        # Never overlap a video card move (finding #38).
+        if video_roots and _overlaps_video(card_root):
+            if card_root != photo_folder and not _overlaps_video(photo_folder):
+                card_root = photo_folder
+                dcim_dir = None
+            else:
+                continue
 
         # Skip if already handled as video card / unclassified-media exclusion.
         if str(card_root.resolve()) in exclude:
@@ -2505,7 +2652,8 @@ def _proxy_folder_source_stems(folder: Path, cache: Dict[str, Optional[frozenset
     for dirpath, _dirs, files in os.walk(folder):
         for f in files:
             fp = os.path.join(dirpath, f)
-            if (os.path.splitext(f)[1].lower() in VIDEO_EXTENSIONS
+            f_ext = os.path.splitext(f)[1].lower()
+            if ((f_ext in VIDEO_EXTENSIONS or f_ext in IN_CAMERA_PROXY_EXTENSIONS)
                     and in_camera_proxy_reason(fp)):
                 stems.add(in_camera_proxy_source_stem(fp).casefold())
             elif _file_purity_class(f, frozenset()) is not None:
@@ -2553,15 +2701,91 @@ def _in_camera_proxy_companions(card: CardInfo, card_path: Path, within: Path,
     return out
 
 
+# Destination layouts for build_reorganize_plan(folder_template=...).
+#   standard     {job}/{date}/{media}/{camera}/{card}     (default)
+#   date_only    {scan}/{date}/{media}/{camera}/{card}    (no job wrapper)
+#   camera_first {job}/{camera}/{date}/{card}             (video)
+#                {job}/{media}/{camera}/{date}/{card}     (audio, photos)
+FOLDER_TEMPLATES = ("standard", "date_only", "camera_first")
+
+
+def validate_folder_template(folder_template: Optional[str]) -> str:
+    """Return the template name (None/"" → "standard"); ValueError if unknown."""
+    name = folder_template or "standard"
+    if name not in FOLDER_TEMPLATES:
+        raise ValueError(
+            f"Unknown folder_template {folder_template!r} "
+            f"(expected one of: {', '.join(FOLDER_TEMPLATES)})")
+    return name
+
+
+def _template_dir(root: Path, folder_template: str, media: str,
+                  model: str, date: str) -> Path:
+    """The folder a card lands IN (its camera/recorder folder) for a template."""
+    if folder_template == "camera_first":
+        if media == "Videos":
+            return root / model / date
+        return root / media / model / date
+    return root / date / media / model
+
+
+def _unidentified_card_layout(cards: List[CardInfo]):
+    """Split catch-all (scan-time unidentified) cards by how their folder sits
+    relative to the other cards.
+
+    Returns (riders, ancestors):
+      riders    {id(card): host_card} — the unidentified clips live in (or
+                under) another card's folder, so they already move with that
+                card's folder; they get no move or review item of their own
+                (two moves of one folder would collide or ENOENT).
+      ancestors {id(card)} — the unidentified card's folder CONTAINS other
+                cards. Moving it would drag those cards along, so it is
+                blocked; no label can fix that.
+    """
+    riders: Dict[int, CardInfo] = {}
+    ancestors: set = set()
+    resolved = {id(c): Path(c.card_folder).resolve() for c in cards}
+    for c in cards:
+        if getattr(c.detection, "camera_type", None) != UNIDENTIFIED_CAMERA_TYPE:
+            continue
+        cp = resolved[id(c)]
+        host = None
+        for h in cards:
+            if h is c or getattr(h.detection, "camera_type", None) == UNIDENTIFIED_CAMERA_TYPE:
+                continue
+            hp = resolved[id(h)]
+            if cp == hp or cp.is_relative_to(hp):
+                host = h
+                break
+        if host is not None:
+            riders[id(c)] = host
+            continue
+        if any(o is not c and resolved[id(o)] != cp and resolved[id(o)].is_relative_to(cp)
+               for o in cards):
+            ancestors.add(id(c))
+    return riders, ancestors
+
+
 def build_reorganize_plan(
     input_path: str,
     cards: List[CardInfo],
     job_name: Optional[str] = None,
     assignments=None,
+    folder_template: Optional[str] = "standard",
 ) -> ReorgPlan:
     """
     Build a reorganization plan from scan results.
     Does NOT move anything — just computes source → destination mappings.
+
+    `folder_template` picks the destination layout (FOLDER_TEMPLATES);
+    "standard" is the long-standing {job}/{date}/{media}/{camera}/{card}.
+    An unknown name raises ValueError before anything is computed.
+
+    Assignment entries may also carry `date` ("YYYYMMDD" / "YYYY-MM-DD") to
+    override a card's shoot date, and `camera_label` renames ANY card (not
+    only review ones). Both also apply to audio/photo folders, keyed by the
+    folder's source path as shown in the plan. An invalid date blocks that
+    card instead of filing it under a date the user didn't choose.
 
     `assignments` (Phase 5): optional user camera assignments keyed by card
     source folder path (see apply_card_assignments). Applied to the cards
@@ -2574,8 +2798,12 @@ def build_reorganize_plan(
     # cards and sanitizes their labels, so the gates/collisions below see the
     # post-assignment state (an assignment can both RESOLVE one card's review
     # and CREATE a fresh duplicate-destination collision — both handled below).
+    folder_template = validate_folder_template(folder_template)
     if assignments:
         apply_card_assignments(cards, assignments)
+    # Audio/photo folders aren't CardInfo objects; their label/date overrides
+    # are looked up by source path when their moves are planned.
+    folder_overrides = _normalize_assignments(assignments)
 
     input_dir = Path(input_path).resolve()
 
@@ -2586,7 +2814,9 @@ def build_reorganize_plan(
     # name), don't nest — use input_dir as the root.  This handles template-
     # structured drives where the scan target is already the job folder.
     input_job = _extract_job_name_from_string(input_dir.name)
-    if input_dir.name == job_name or (input_job and input_job == job_name):
+    if folder_template == "date_only":
+        root = input_dir   # no job wrapper: dates sit directly in the scan folder
+    elif input_dir.name == job_name or (input_job and input_job == job_name):
         root = input_dir
     else:
         root = input_dir / job_name
@@ -2616,14 +2846,42 @@ def build_reorganize_plan(
     proxy_companion_sources: List[str] = []
     proxy_folder_cache: Dict[str, Optional[frozenset]] = {}
 
+    # Catch-all unidentified cards nested in another card ride along with it;
+    # ones whose folder contains other cards are blocked (see helper).
+    unid_riders, unid_ancestors = _unidentified_card_layout(cards)
+
     _identity_groups: Dict[Tuple[str, str], int] = defaultdict(int)
     for _c in cards:
-        if not getattr(_c, "needs_review", False):
+        if not getattr(_c, "needs_review", False) and id(_c) not in unid_riders:
             _identity_groups[(_c.camera_type, _c.card_id)] += 1
 
     # --- Video cards ---
     for card in cards:
         card_path = Path(card.card_folder)
+
+        if id(card) in unid_riders:
+            host = unid_riders[id(card)]
+            plan.warnings.append(
+                f"{card.clip_count} unidentified clip(s) in '{card_path.name}' "
+                f"sit inside card '{host.card_id}' ({host.camera_label}) and "
+                f"move only with that card's folder.")
+            continue
+
+        if id(card) in unid_ancestors:
+            plan.blocked.append({
+                "source": str(card_path),
+                "destination": "",
+                "media_type": "video",
+                "camera_model": card.camera_label or card.camera_type,
+                "reel": card.card_id,
+                "date": "",
+                "reason": "unidentified-video: folder also contains other "
+                          "camera cards (move them apart first)",
+            })
+            plan.warnings.append(
+                f"BLOCKED: unidentified video in '{card_path.name}' shares its "
+                f"folder tree with other camera cards — it will not be moved.")
+            continue
 
         # SAFETY GATE (Phase 0 — findings #1 #15 #16 #17 #23 #31): never emit an
         # executable video move for a card the engine is not confident about.
@@ -2713,6 +2971,22 @@ def build_reorganize_plan(
             if mtimes:
                 date = datetime.fromtimestamp(min(mtimes)).strftime('%Y%m%d')
 
+        if getattr(card, "date_override_error", None):
+            plan.blocked.append({
+                "source": str(card_path),
+                "destination": "",
+                "media_type": "video",
+                "camera_model": card.camera_label or card.camera_type,
+                "reel": reel,
+                "date": "",
+                "reason": f"invalid-date-override: {card.date_override_error}",
+            })
+            plan.warnings.append(
+                f"BLOCKED card '{card.card_id}': {card.date_override_error}")
+            continue
+        if getattr(card, "date_override", None):
+            date = card.date_override   # user's choice wins (already validated)
+
         if not date:
             date = "Unknown_Date"
             plan.warnings.append(
@@ -2735,7 +3009,7 @@ def build_reorganize_plan(
         # NOT passed through sanitize_label — only the derived model component is.
         folder_name = _get_clean_card_name(card_path, reel, camera_model)
 
-        camera_dir = root / date / "Videos" / camera_model
+        camera_dir = _template_dir(root, folder_template, "Videos", camera_model, date)
         dest = camera_dir / folder_name
 
         # SAFETY GATE (finding #67): never plan a move whose destination is
@@ -2890,11 +3164,23 @@ def build_reorganize_plan(
                                                             {'.wav', '.bwf'}))
             )
 
+    def _adjacent_days(d: str) -> List[str]:
+        try:
+            day = datetime.strptime(d, '%Y%m%d')
+        except ValueError:
+            return []
+        return [(day + timedelta(days=k)).strftime('%Y%m%d') for k in (-1, 1)]
+
     # Second pass: resolve all-MP3 unknown companion folders.
     for af in audio_folders:
         if af["recorder_model"] != "Unknown_Recorder" or not af["date"]:
             continue
-        if af["date"] not in known_by_date:
+        # A recorder clock that rolls past midnight between the WAV and MP3
+        # cards puts them on adjacent dates (finding #30): recorders from the
+        # day before/after are considered too, but ONLY on clip-stem overlap
+        # (never on "the only recorder that day").
+        near_days = [d for d in _adjacent_days(af["date"]) if d in known_by_date]
+        if af["date"] not in known_by_date and not near_days:
             continue
         all_mp3 = all(
             os.path.splitext(f)[1].lower() == '.mp3'
@@ -2904,7 +3190,7 @@ def build_reorganize_plan(
         if not all_mp3:
             continue
 
-        recorders_today = known_by_date[af["date"]]
+        recorders_today = known_by_date.get(af["date"], [])
         mp3_stems = _audio_stems_in_tree(af["path"], {'.mp3'})
 
         # Score each recorder by stem overlap with the MP3 companion.
@@ -2913,6 +3199,30 @@ def build_reorganize_plan(
             for (model, stems) in recorders_today
         ]
         positive = [(model, n) for (model, n) in matches if n > 0]
+
+        if not positive and near_days:
+            near_positive = [
+                (model, d) for d in near_days
+                for (model, stems) in known_by_date[d]
+                if mp3_stems & stems
+            ]
+            if len(near_positive) == 1:
+                model, d = near_positive[0]
+                log.info("MP3 companion '%s' (%s) matched %s on adjacent date %s "
+                         "by clip stems (clock drift across midnight).",
+                         Path(af["path"]).name, af["date"], model, d)
+                af["recorder_model"] = model
+                af["is_mp3_card"] = True
+                af["date"] = d   # file the mirror beside its WAV card
+                continue
+            if not recorders_today:
+                if near_positive:
+                    af["is_mp3_card"] = True
+                    plan.warnings.append(
+                        f"MP3 companion '{Path(af['path']).name}' matches more "
+                        f"than one recorder on adjacent dates. Filed under "
+                        f"Unknown_Recorder — review manually.")
+                continue
 
         if len(positive) == 1:
             # Exactly one recorder's WAV stems overlap → confident match.
@@ -2941,6 +3251,9 @@ def build_reorganize_plan(
             )
 
     for af in audio_folders:
+        override = folder_overrides.get(os.path.normpath(af["path"]), {})
+        if not _apply_folder_override(af, override, "recorder_model", "audio", plan):
+            continue
         date = af["date"] or "Unknown_Date"
         if not af["date"]:
             plan.warnings.append(
@@ -2952,7 +3265,7 @@ def build_reorganize_plan(
         # Sanitize the recorder model before it becomes a path component
         # (findings #6 #7 #60). Derived from header/path heuristics.
         recorder_model = sanitize_label(af["recorder_model"], fallback="Unknown_Recorder")
-        audio_dir = root / date / "Audio" / recorder_model
+        audio_dir = _template_dir(root, folder_template, "Audio", recorder_model, date)
         # MP3 companion cards get a descriptive folder name instead of
         # the original (often just a date like "2026_03_31")
         if af["is_mp3_card"]:
@@ -2994,6 +3307,7 @@ def build_reorganize_plan(
     photo_folders = _find_photo_folders(
         input_path, exclude_paths=walkup_exclude, blocked_out=photo_blocked,
         count_cache=count_cache,
+        video_card_paths=video_card_paths + proxy_companion_sources,
     )
     for pb in photo_blocked:
         plan.blocked.append(pb)
@@ -3002,12 +3316,15 @@ def build_reorganize_plan(
             f"Review manually."
         )
     for pf_info in photo_folders:
+        override = folder_overrides.get(os.path.normpath(pf_info["path"]), {})
+        if not _apply_folder_override(pf_info, override, "camera_model", "photo", plan):
+            continue
         date = pf_info["date"] or "Unknown_Date"
         photo_path = Path(pf_info["path"])
         # Sanitize the photo camera model before it becomes a path component
         # (findings #6 #7 #60).
         camera_model = sanitize_label(pf_info.get("camera_model", "Unknown"), fallback="Unknown")
-        photo_dir = root / date / "Photos" / camera_model
+        photo_dir = _template_dir(root, folder_template, "Photos", camera_model, date)
         dest = photo_dir / photo_path.name
 
         plan.moves.append(ReorgMove(
@@ -3105,6 +3422,35 @@ def build_reorganize_plan(
         plan.moves = [m for j, m in enumerate(plan.moves) if j not in blocked_indices]
 
     return plan
+
+
+def _apply_folder_override(info: dict, override: dict, model_key: str,
+                           media_type: str, plan: "ReorgPlan") -> bool:
+    """Apply a user label/date override to an audio/photo folder entry in
+    place. Returns False (and records a blocked item) when the date is invalid,
+    so the folder is left where it is."""
+    if not override:
+        return True
+    raw_label = override.get("camera_label") or override.get("label")
+    if raw_label:
+        info[model_key] = sanitize_label(raw_label, fallback=info.get(model_key) or "Unknown")
+    raw_date = override.get("date")
+    if raw_date not in (None, ""):
+        try:
+            info["date"] = parse_date_override(raw_date)
+        except ValueError as e:
+            plan.blocked.append({
+                "source": info["path"],
+                "destination": "",
+                "media_type": media_type,
+                "camera_model": info.get(model_key, ""),
+                "reel": Path(info["path"]).name,
+                "date": "",
+                "reason": f"invalid-date-override: {e}",
+            })
+            plan.warnings.append(f"BLOCKED '{Path(info['path']).name}': {e}")
+            return False
+    return True
 
 
 def _is_self_nested_move(source, destination) -> bool:
@@ -3691,11 +4037,22 @@ def estimate_proxy_size(clips: List[MediaClip], bitrate_kbps: int) -> float:
     return total_gb
 
 
+def selected_card_filter(selected_sources):
+    """Predicate card → bool for an optional list of card source paths
+    (None = every card). Paths are compared normalized, like assignments."""
+    if selected_sources is None:
+        return lambda card: True
+    wanted = {os.path.normpath(str(p)) for p in selected_sources}
+    return lambda card: os.path.normpath(str(card.card_folder)) in wanted
+
+
 def run_preflight_checks(cards: List[CardInfo], output_path: str,
                           source_path: str, bitrate: int,
                           output_mode: str = "sibling",
                           output_base: str = "",
-                          profile: Optional[OutputProfile] = None) -> PreflightResult:
+                          profile: Optional[OutputProfile] = None,
+                          selected_sources=None,
+                          force_rerender: bool = False) -> PreflightResult:
     """Run pre-flight validation before rendering.
 
     output_mode/output_base thread the chosen render destination through to
@@ -3707,6 +4064,15 @@ def run_preflight_checks(cards: List[CardInfo], output_path: str,
     profile: the output profile, used for the size estimate and so that
     proxies named with its prefix/suffix are found. None keeps the legacy
     estimate from `bitrate` (kbps).
+
+    selected_sources: card source paths to render (None = all). Proxy dirs
+    and proxy states are still worked out over EVERY card, so a card's
+    collision subfolder never shifts with the selection; only the selected
+    cards count toward clips_to_render / the estimate / warnings.
+    force_rerender: selected cards render every clip, finished proxies too.
+
+    Only reads: no Resolve calls, nothing deleted (refresh_destination
+    reuses this for a fast destination/profile/selection change).
     """
     log.info("preflight: output_path=%r source_path=%r output_mode=%r output_base=%r",
              output_path, source_path, output_mode, output_base)
@@ -3798,7 +4164,18 @@ def run_preflight_checks(cards: List[CardInfo], output_path: str,
     # after changing destination) still sees every card.
     skipped_cards = []
     pending_clips: List[MediaClip] = []
+    is_selected = selected_card_filter(selected_sources)
     for card in cards:
+        if not is_selected(card):
+            continue
+        if force_rerender:
+            pending_clips.extend(card.clips)
+            if card.proxied_count:
+                result.add_warning(
+                    f"{card.camera_label} {card.card_id}: re-rendering all "
+                    f"{card.clip_count} clips — {card.proxied_count} existing "
+                    f"prox{'y' if card.proxied_count == 1 else 'ies'} will be replaced")
+            continue
         if card.proxy_status == "complete":
             skipped_cards.append({
                 "card_id": card.card_id,
@@ -3829,7 +4206,7 @@ def run_preflight_checks(cards: List[CardInfo], output_path: str,
             )
     result.skipped_cards = skipped_cards
     result.clips_to_render = len(pending_clips)
-    result.clips_proxied = sum(card.proxied_count for card in cards)
+    result.clips_proxied = sum(card.proxied_count for card in cards if is_selected(card))
 
     # Estimate disk space needed (only what will actually render)
     all_clips = pending_clips
@@ -3846,6 +4223,8 @@ def run_preflight_checks(cards: List[CardInfo], output_path: str,
     total_clips = sum(c.clip_count for c in cards)
     if total_clips == 0:
         result.add_error("No valid media clips found in any card")
+    elif selected_sources is not None and not any(is_selected(c) for c in cards):
+        result.add_error("No cards are selected for rendering")
 
     return result
 
@@ -3955,6 +4334,7 @@ def read_clip_properties(resolve, clips: List[MediaClip]) -> List[MediaClip]:
                         break
         if not clip:
             continue
+        clip.resolve_props_read = True
 
         # Parse resolution
         res = props.get("Resolution", "")
@@ -3970,14 +4350,17 @@ def read_clip_properties(resolve, clips: List[MediaClip]) -> List[MediaClip]:
         fps_str = str(props.get("FPS", props.get("Video FPS", "")))
         fps_str = re.sub(r'[^0-9.]', '', fps_str)
         try:
-            clip.fps = float(fps_str) if fps_str else None
+            if fps_str:
+                clip.fps = float(fps_str)
         except ValueError:
             pass
 
-        # Parse audio channels
+        # Parse audio channels (keep the scan-time probe value if Resolve
+        # reports none)
         try:
             ch = props.get("Audio Ch", props.get("Audio Channels", ""))
-            clip.audio_channels = int(str(ch).strip()) if ch else None
+            if ch not in (None, ""):
+                clip.audio_channels = int(str(ch).strip())
         except (ValueError, TypeError):
             pass
 
@@ -3994,8 +4377,10 @@ def read_clip_properties(resolve, clips: List[MediaClip]) -> List[MediaClip]:
         except (ValueError, TypeError):
             pass
 
-        # Codec
-        clip.codec = str(props.get("Video Codec", props.get("Codec", "")))
+        # Codec (keep the scan-time probe value if Resolve reports none)
+        codec = str(props.get("Video Codec", props.get("Codec", "")) or "").strip()
+        if codec:
+            clip.codec = codec
 
         # Camera model from Resolve metadata — add as evidence to detection result.
         # Use ONLY "Camera Type" (full model like "Canon EOS C400"). Do NOT fall
@@ -4455,7 +4840,9 @@ class RenderPlan:
 
 def prepare_render(cards: List[CardInfo], scan_dir: str,
                    output_mode: str = "sibling", output_base: str = "",
-                   profile: Optional[OutputProfile] = None) -> RenderPlan:
+                   profile: Optional[OutputProfile] = None,
+                   selected_sources=None,
+                   force_rerender: bool = False) -> RenderPlan:
     """Decide exactly what to render, for the chosen destination.
 
     1. Assign proxy dirs over the FULL card set (finished cards included), so
@@ -4469,18 +4856,33 @@ def prepare_render(cards: List[CardInfo], scan_dir: str,
 
     `profile` makes steps 2-3 also recognize proxies named with its file name
     prefix/suffix, so a finished `A001C003_Proxy.mov` counts as done.
+
+    `selected_sources` (card source paths, None = all) limits steps 3-4 to
+    those cards; steps 1-2 still cover every card so subfolders never shift.
+    `force_rerender` renders every clip of the selected cards, finished ones
+    too. Usable proxies are NOT deleted first: the render writes over them
+    (or, for renamed profiles, the verified staging file replaces them), so a
+    failed re-render never leaves a clip with no proxy at all.
     """
     _assign_proxy_dirs(cards, output_mode, output_base)
     _detect_existing_proxies(cards, Path(scan_dir), output_mode, output_base,
                              profile=profile)
-    removed = sum(remove_unusable_proxies(card, profile) for card in cards)
+    is_selected = selected_card_filter(selected_sources)
+    chosen = [card for card in cards if is_selected(card)]
+    removed = sum(remove_unusable_proxies(card, profile) for card in chosen)
+    chosen_clips = {id(c) for card in chosen for c in card.clips}
     specs = build_timeline_specs(
         cards, output_mode, output_base,
-        clip_filter=lambda c: c.proxy_state != "ok", final_dirs=True,
+        clip_filter=lambda c: id(c) in chosen_clips and (
+            force_rerender or c.proxy_state != "ok"),
+        final_dirs=True,
     )
     to_render = sum(len(s.clips) for s in specs)
-    done = sum(card.proxied_count for card in cards)
-    complete = sum(1 for card in cards if card.proxy_status == "complete")
+    if force_rerender:
+        done, complete = 0, 0
+    else:
+        done = sum(card.proxied_count for card in chosen)
+        complete = sum(1 for card in chosen if card.proxy_status == "complete")
     log.info(f"Render plan: {to_render} clips to render, {done} already have "
              f"proxies ({complete} cards complete), {removed} unusable removed")
     return RenderPlan(specs, to_render, done, removed, complete)

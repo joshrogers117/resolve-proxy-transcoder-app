@@ -1285,7 +1285,40 @@ class SonyDetector(BaseDetector):
                             confidence="inferred",
                             camera_type="Sony",
                         ))
+                        # The header may still name the body (finding #57).
+                        hdr_model = self._detect_model_from_file_header(str(file_path), context)
+                        if hdr_model:
+                            evidence.append(DetectionEvidence(
+                                method="header_bytes",
+                                source=f"file header (MEDIAPRO.XML present): {hdr_model}",
+                                confidence="strong",
+                                camera_type="Sony",
+                                camera_label=hdr_model,
+                            ))
                     return evidence
+
+                # Stripped marker AND no MEDIAPRO.XML (finding #57): the Sony
+                # model string written into the MXF/MP4 header still names the
+                # body. Only a POSITIVE Sony model string counts (never a
+                # guess), so other brands' clips are never claimed.
+                # A folder of some other brand's clips misses every time, so
+                # stop paying the 512 KB read after two misses in one folder.
+                misses = context.setdefault('sony_stripped_header_misses', {})
+                folder_key = str(file_path.parent)
+                if ext in ('.mp4', '.mxf') and misses.get(folder_key, 0) < 2 and \
+                        not _is_apple_device_file(str(file_path), context):
+                    hdr_model = self._detect_model_from_file_header(str(file_path), context)
+                    if not hdr_model:
+                        misses[folder_key] = misses.get(folder_key, 0) + 1
+                    if hdr_model:
+                        evidence.append(DetectionEvidence(
+                            method="header_bytes",
+                            source=f"file header (no path marker): {hdr_model}",
+                            confidence="strong",
+                            camera_type="Sony",
+                            camera_label=hdr_model,
+                        ))
+                        return evidence
             return []
 
         # Try MEDIAPRO.XML for specific model
@@ -2247,6 +2280,496 @@ class AppleDetector(BaseDetector):
 
 
 # ============================================================================
+# QUICKTIME BRAND TEXT (DJI / Panasonic / GoPro / Nikon / Atomos)
+# ============================================================================
+# Most non-cinema bodies stamp their make/model into the QuickTime/MP4 header
+# rather than into a card structure or sidecar: DJI and GoPro in ``udta``
+# atoms (GoPro also names its track handlers "GoPro AVC"/"GoPro MET" and writes
+# a ``FIRM`` firmware atom), LUMIX in a ``PANA`` udta atom, Nikon in ``NCDT``,
+# Atomos recorders in udta/meta text. One cached read collects the text of
+# ``moov/udta``, ``moov/meta``, every track's ``udta`` and handler name — a
+# few header seeks plus a capped read of each small atom, never ``mdat`` and
+# never the sample tables (whose random bytes could otherwise fake a marker).
+#
+# Fail-safe stance, same as AppleDetector: a brand marker gives STRONG
+# ecosystem evidence; a model only when a model string is actually present.
+# A brand without a model keeps the bare ecosystem label, which
+# GENERIC_ECOSYSTEM_LABELS routes to user review. A filename pattern alone is
+# only INFERRED (also review). Every header detector stands down on an Apple
+# device file so a phone clip is never claimed as a drone/action camera.
+
+_QT_BRAND_ATOM_CAP = 256 * 1024
+_QT_BRAND_TEXT_CTRL = re.compile(r'[\x00-\x08\x0b-\x1f\x7f]+')
+
+
+def _parse_quicktime_brand_info(file_path: str) -> Optional[dict]:
+    """{"text": str, "udta": {fourcc: bytes}} for a QuickTime/MP4 file, or
+    None when it has no ``moov``. ``text`` is the latin-1 decoded udta/meta
+    payloads + track handler names with control bytes collapsed to spaces."""
+    file_size = os.path.getsize(file_path)
+    if file_size < 16:
+        return None
+    chunks: List[bytes] = []
+    udta_children: Dict[str, bytes] = {}
+    with open(file_path, "rb") as f:
+        moov = None
+        for atype, off, hlen, size in _qt_iter_atoms_file(f, 0, file_size, _QT_MAX_TOP_ATOMS):
+            if atype == b"moov":
+                moov = (off, hlen, size)
+                break
+        if moov is None:
+            return None
+        moff, mhlen, msize = moov
+
+        def _read_body(off, hlen, size, cap=_QT_BRAND_ATOM_CAP):
+            f.seek(off + hlen)
+            return f.read(max(0, min(size - hlen, cap)))
+
+        for atype, off, hlen, size in _qt_iter_atoms_file(
+                f, moff + mhlen, moff + msize, _QT_MAX_CHILD_ATOMS):
+            if atype in (b"udta", b"meta"):
+                body = _read_body(off, hlen, size)
+                chunks.append(body)
+                if atype == b"udta":
+                    for ctype, coff, chlen, csize in _qt_iter_atoms_bytes(
+                            body, 0, len(body), 128):
+                        udta_children.setdefault(
+                            ctype.decode("latin-1"), body[coff + chlen:coff + csize])
+            elif atype == b"trak":
+                tstart, tend = off + hlen, off + size
+                tudta = _qt_find_child_file(f, tstart, tend, b"udta")
+                if tudta is not None:
+                    chunks.append(_read_body(*tudta, cap=16 * 1024))
+                mdia = _qt_find_child_file(f, tstart, tend, b"mdia")
+                if mdia is not None:
+                    hdlr = _qt_find_child_file(f, mdia[0] + mdia[1], mdia[0] + mdia[2], b"hdlr")
+                    if hdlr is not None:
+                        hb = _read_body(*hdlr, cap=512)
+                        # version/flags(4) predefined(4) type(4) reserved(12) name
+                        chunks.append(hb[24:])
+    text = _QT_BRAND_TEXT_CTRL.sub(" ", b"\n".join(chunks).decode("latin-1"))
+    return {"text": text, "udta": udta_children}
+
+
+def _read_quicktime_brand_info(file_path: str, context: dict) -> Optional[dict]:
+    """Cached, exception-safe wrapper (never raises out of the scan)."""
+    cache = context.setdefault("qt_brand_cache", {})
+    if file_path in cache:
+        return cache[file_path]
+    try:
+        result = _parse_quicktime_brand_info(file_path)
+    except (OSError, IOError, ValueError, struct.error):
+        result = None
+    cache[file_path] = result
+    return result
+
+
+def _brand_text(file_path: Path, context: dict) -> str:
+    info = _read_quicktime_brand_info(str(file_path), context)
+    return info["text"] if info else ""
+
+
+def _match_model_map(text: str, model_map: dict) -> Optional[str]:
+    """Longest-first, whole-model-number match of a MODEL_MAP key in text."""
+    if not text:
+        return None
+    upper = re.sub(r'\s+', ' ', text.upper())
+    for keyword, label in _sorted_model_map(model_map):
+        if _model_key_in(re.sub(r'\s+', ' ', keyword.upper()), upper):
+            return label
+    return None
+
+
+class _HeaderBrandDetector(BaseDetector):
+    """Shared plumbing for the QuickTime-header brand detectors."""
+
+    ECOSYSTEM = ""
+    MODEL_MAP: Dict[str, str] = {}
+    HEADER_EXTENSIONS = (".mov", ".mp4")
+
+    def _standing_down(self, file_path: Path, context: dict) -> bool:
+        return _is_apple_device_file(str(file_path), context)
+
+    def _strong(self, source: str, label: Optional[str] = None,
+                confidence: str = "strong", method: str = "header_bytes") -> DetectionEvidence:
+        return DetectionEvidence(method=method, source=source, confidence=confidence,
+                                 camera_type=self.ECOSYSTEM, camera_label=label)
+
+    def add_resolve_evidence(self, camera_str: str, cam_type: str, result: CameraDetectionResult) -> bool:
+        if cam_type != self.ECOSYSTEM and cam_type not in self.MODEL_MAP.values():
+            return False
+        return self._apply_resolve_model_evidence(
+            camera_str, result, self.ECOSYSTEM, self.MODEL_MAP, (self.ECOSYSTEM,))
+
+
+# ============================================================================
+# DJI DETECTOR
+# ============================================================================
+
+class DJIDetector(_HeaderBrandDetector):
+    """DJI drones, gimbals and action cameras (.MP4/.MOV).
+
+    Strong: a DJI marker in the QuickTime udta/meta text. Inferred: only the
+    ``DJI_0001`` / ``DJI_20240512143012_0001_D`` filename — upgraded to strong
+    when a same-stem ``.SRT`` telemetry sidecar sits beside it."""
+
+    ECOSYSTEM = "DJI"
+    MODEL_MAP = {
+        "Ronin 4D": "Ronin 4D",
+        "Inspire 3": "Inspire 3",
+        "Inspire 2": "Inspire 2",
+        "Mavic 3 Pro": "Mavic 3 Pro",
+        "Mavic 3 Classic": "Mavic 3 Classic",
+        "Mavic 3 Cine": "Mavic 3 Cine",
+        "Mavic 3": "Mavic 3",
+        "Mavic 2 Pro": "Mavic 2 Pro",
+        "Air 3S": "Air 3S",
+        "Air 3": "Air 3",
+        "Air 2S": "Air 2S",
+        "Mini 4 Pro": "Mini 4 Pro",
+        "Mini 3 Pro": "Mini 3 Pro",
+        "Osmo Pocket 3": "Osmo Pocket 3",
+        "Osmo Pocket": "Osmo Pocket",
+        "Osmo Action 5 Pro": "Osmo Action 5 Pro",
+        "Osmo Action 4": "Osmo Action 4",
+        "Osmo Action": "Osmo Action",
+        "Osmo 360": "Osmo 360",
+        "Avata 2": "Avata 2",
+        "Avata": "Avata",
+    }
+    _BRAND_RE = re.compile(
+        r'(?<![A-Za-z])DJI(?![A-Za-z])|dji\.|Ronin[ -]?4D|Mavic|Osmo|Avata|Inspire \d')
+    FILENAME_RE = re.compile(r'^DJI_(?:\d{4}|\d{14}_\d{4}(?:_[A-Z0-9]+)?)$', re.IGNORECASE)
+    _SRT_TELEMETRY_RE = re.compile(r'FrameCnt|DiffTime|\[iso|latitude|rel_alt', re.IGNORECASE)
+
+    def collect_evidence(self, file_path: Path, context: dict) -> List[DetectionEvidence]:
+        if file_path.suffix.lower() not in self.HEADER_EXTENSIONS:
+            return []
+        if self._standing_down(file_path, context):
+            return []
+        evidence: List[DetectionEvidence] = []
+        text = _brand_text(file_path, context)
+        m = self._BRAND_RE.search(text)
+        if m:
+            evidence.append(self._strong(f"QuickTime header marker '{m.group(0)}'"))
+            model = _match_model_map(text, self.MODEL_MAP)
+            if model:
+                evidence.append(self._strong(f"QuickTime header model={model}", model))
+        if self.FILENAME_RE.match(file_path.stem):
+            if self._has_telemetry_srt(file_path):
+                evidence.append(self._strong(
+                    f"DJI filename + telemetry {file_path.stem}.SRT", method="sidecar"))
+            else:
+                evidence.append(self._strong(
+                    f"DJI filename pattern ({file_path.name})",
+                    confidence="inferred", method="naming_pattern"))
+        return evidence
+
+    def _has_telemetry_srt(self, file_path: Path) -> bool:
+        for ext in (".SRT", ".srt"):
+            srt = file_path.with_suffix(ext)
+            try:
+                if srt.is_file():
+                    with open(srt, "r", encoding="utf-8", errors="ignore") as fh:
+                        return bool(self._SRT_TELEMETRY_RE.search(fh.read(4096)))
+            except OSError:
+                return False
+        return False
+
+
+# ============================================================================
+# PANASONIC DETECTOR
+# ============================================================================
+
+class PanasonicDetector(_HeaderBrandDetector):
+    """Panasonic LUMIX / cinema bodies.
+
+    - P2 card structure ``/CONTENTS/VIDEO/*.MXF`` (strong; model from the
+      card's ``CONTENTS/CLIP/<clip>.XML`` when present).
+    - LUMIX ``DCIM/100_PANA/`` folder (strong ecosystem, no model).
+    - ``/PRIVATE/AVCHD/`` (inferred only: Sony and Canon write AVCHD too).
+    - QuickTime/MP4 ``PANA`` udta atom or Panasonic/LUMIX text (strong)."""
+
+    ECOSYSTEM = "Panasonic"
+    MODEL_MAP = {
+        "DC-S5M2X": "S5IIX",
+        "DC-S5M2": "S5II",
+        "DC-S5": "S5",
+        "DC-S1RM2": "S1RII",
+        "DC-S1M2": "S1II",
+        "DC-S1H": "S1H",
+        "DC-GH7": "GH7",
+        "DC-GH6": "GH6",
+        "DC-GH5M2": "GH5II",
+        "DC-GH5S": "GH5S",
+        "DC-GH5": "GH5",
+        "DC-BS1H": "BS1H",
+        "DC-BGH1": "BGH1",
+        "AU-EVA1": "EVA1",
+        "AU-V35LT1": "VariCam LT",
+        "AU-V35C1": "VariCam 35",
+        "VariCam LT": "VariCam LT",
+        "VariCam 35": "VariCam 35",
+    }
+    _BRAND_RE = re.compile(r'Panasonic|LUMIX', re.IGNORECASE)
+    _RAW_MODEL_RE = re.compile(r'\b((?:DC|AU|AG|AJ)-[A-Z]{1,4}\d[A-Z0-9]*)\b')
+    _PANA_DCIM_RE = re.compile(r'/DCIM/\d{3}_?PANA[^/]*/', re.IGNORECASE)
+
+    def collect_evidence(self, file_path: Path, context: dict) -> List[DetectionEvidence]:
+        ext = file_path.suffix.lower()
+        posix = file_path.as_posix()
+        upper = posix.upper()
+        evidence: List[DetectionEvidence] = []
+
+        if ext == ".mxf" and "/CONTENTS/VIDEO/" in upper:
+            evidence.append(self._strong("/CONTENTS/VIDEO/ (P2)", method="path_structure"))
+            model = self._model_from_p2_xml(file_path, context)
+            if model:
+                evidence.append(self._strong(f"P2 clip XML model={model}", model, method="sidecar"))
+            return evidence
+
+        if "/PRIVATE/AVCHD/" in upper:
+            evidence.append(self._strong("/PRIVATE/AVCHD/ (shared by several brands)",
+                                         confidence="inferred", method="path_structure"))
+
+        if ext not in self.HEADER_EXTENSIONS:
+            return evidence
+        if self._standing_down(file_path, context):
+            return []
+        if self._PANA_DCIM_RE.search(posix):
+            evidence.append(self._strong("DCIM ..._PANA folder", method="path_structure"))
+        info = _read_quicktime_brand_info(str(file_path), context)
+        if info:
+            text = info["text"]
+            m = self._BRAND_RE.search(text)
+            if m or "PANA" in info["udta"]:
+                evidence.append(self._strong(
+                    f"QuickTime header marker '{m.group(0) if m else 'PANA atom'}'"))
+                model = _match_model_map(text, self.MODEL_MAP) or self._raw_model(text)
+                if model:
+                    evidence.append(self._strong(f"QuickTime header model={model}", model))
+        return evidence
+
+    def _raw_model(self, text: str) -> Optional[str]:
+        m = self._RAW_MODEL_RE.search(text)
+        return _clean_model_token(m.group(1)) if m else None
+
+    def _model_from_p2_xml(self, file_path: Path, context: dict) -> Optional[str]:
+        contents = None
+        for parent in file_path.parents:
+            if parent.name.upper() == "CONTENTS":
+                contents = parent
+                break
+        if contents is None:
+            return None
+        cache = context.setdefault("p2_xml_cache", {})
+        key = str(file_path)
+        if key in cache:
+            return cache[key]
+        model = None
+        # P2 video essence is <clip>V.MXF / <clip>.MXF; the clip XML is <clip>.XML.
+        stem = file_path.stem
+        candidates = {stem, stem[:-1] if len(stem) > 6 and stem[-1].upper() == "V" else stem}
+        try:
+            clip_dir = next((d for d in contents.iterdir()
+                             if d.is_dir() and d.name.upper() == "CLIP"), None)
+            if clip_dir is not None:
+                for f in clip_dir.iterdir():
+                    if f.suffix.lower() == ".xml" and f.stem.upper() in {c.upper() for c in candidates}:
+                        with open(f, "r", encoding="utf-8", errors="ignore") as fh:
+                            text = fh.read(65536)
+                        mm = re.search(r'<Model>\s*([^<]+?)\s*</Model>', text)
+                        if mm:
+                            raw = mm.group(1)
+                            model = (_match_model_map(raw, self.MODEL_MAP)
+                                     or _clean_model_token(raw))
+                        break
+        except OSError:
+            model = None
+        cache[key] = model
+        return model
+
+
+# ============================================================================
+# GOPRO DETECTOR
+# ============================================================================
+
+class GoProDetector(_HeaderBrandDetector):
+    """GoPro HERO cameras (.MP4).
+
+    Strong: GoPro text in the header (handler names "GoPro AVC"/"GoPro MET",
+    udta) or a GoPro ``FIRM`` firmware atom. Inferred: only the GX/GH/GP/GOPR
+    filename pattern. The ``.LRV`` low-res files are in-camera proxies (see
+    in_camera_proxy_reason) and are never claimed."""
+
+    ECOSYSTEM = "GoPro"
+    MODEL_MAP: Dict[str, str] = {}
+    # Firmware prefix (udta FIRM, e.g. "H22.01.02.01.00") → body.
+    FIRMWARE_MAP = {
+        "H24": "HERO13",
+        "H23": "HERO12",
+        "H22": "HERO11",
+        "H21": "HERO10",
+        "HD9": "HERO9",
+        "HD8": "HERO8",
+        "HD7": "HERO7",
+        "HD6": "HERO6",
+    }
+    _BRAND_RE = re.compile(r'GoPro', re.IGNORECASE)
+    _HERO_RE = re.compile(r'\bHERO\s?(\d{1,2})\b', re.IGNORECASE)
+    _FIRM_RE = re.compile(r'^(H\d{2}|HD\d)\.\d')
+    FILENAME_RE = re.compile(r'^(?:G[XHPS]\d{6}|GOPR\d{4})$', re.IGNORECASE)
+
+    def collect_evidence(self, file_path: Path, context: dict) -> List[DetectionEvidence]:
+        if file_path.suffix.lower() not in self.HEADER_EXTENSIONS:
+            return []
+        if self._standing_down(file_path, context):
+            return []
+        evidence: List[DetectionEvidence] = []
+        info = _read_quicktime_brand_info(str(file_path), context)
+        if info:
+            text = info["text"]
+            firm = info["udta"].get("FIRM", b"").decode("latin-1", "ignore").strip("\x00 ")
+            firm_match = self._FIRM_RE.match(firm)
+            m = self._BRAND_RE.search(text)
+            if m or firm_match:
+                evidence.append(self._strong(
+                    f"QuickTime header marker '{m.group(0) if m else 'FIRM ' + firm}'"))
+                model = None
+                hm = self._HERO_RE.search(text)
+                if hm:
+                    model = f"HERO{int(hm.group(1))}"
+                elif firm_match:
+                    model = self.FIRMWARE_MAP.get(firm_match.group(1).upper())
+                if model:
+                    evidence.append(self._strong(f"QuickTime header model={model}", model))
+        if self.FILENAME_RE.match(file_path.stem):
+            evidence.append(self._strong(
+                f"GoPro filename pattern ({file_path.name})",
+                confidence="inferred", method="naming_pattern"))
+        return evidence
+
+    def add_resolve_evidence(self, camera_str: str, cam_type: str, result: CameraDetectionResult) -> bool:
+        if cam_type != self.ECOSYSTEM and not cam_type.upper().startswith("HERO"):
+            return False
+        m = self._HERO_RE.search(camera_str or "")
+        if not m:
+            return False
+        label = f"HERO{int(m.group(1))}"
+        result.add_evidence(DetectionEvidence(
+            method="resolve_metadata", source=f"Camera Type={camera_str}",
+            confidence="strong", camera_type=self.ECOSYSTEM, camera_label=label))
+        if result.camera_label in (self.ECOSYSTEM, "", None):
+            result.camera_label = label
+            if result.confidence != "definitive":
+                result.confidence = "strong"
+        return True
+
+
+# ============================================================================
+# NIKON DETECTOR
+# ============================================================================
+
+class NikonDetector(_HeaderBrandDetector):
+    """Nikon Z bodies. ``.NEV`` (N-RAW) is definitive; ``.MOV``/``.MP4`` need a
+    NIKON marker in the header (``NCDT`` udta atom / make text)."""
+
+    ECOSYSTEM = "Nikon"
+    HEADER_EXTENSIONS = (".mov", ".mp4", ".nev")
+    # Keys carry the NIKON prefix so a short model token ("ZR", "Z f") can only
+    # match where Nikon actually wrote its make + model.
+    MODEL_MAP = {
+        "NIKON Z 6_3": "Z6III",
+        "NIKON Z6_3": "Z6III",
+        "NIKON Z 6III": "Z6III",
+        "NIKON Z 5_2": "Z5II",
+        "NIKON Z50_2": "Z50II",
+        "NIKON Z 7_2": "Z7II",
+        "NIKON Z 6_2": "Z6II",
+        "NIKON Z 9": "Z9",
+        "NIKON Z 8": "Z8",
+        "NIKON Z fc": "Zfc",
+        "NIKON Z f": "Zf",
+        "NIKON Z 30": "Z30",
+        "NIKON ZR": "ZR",
+    }
+    _BRAND_RE = re.compile(r'NIKON')
+
+    def collect_evidence(self, file_path: Path, context: dict) -> List[DetectionEvidence]:
+        ext = file_path.suffix.lower()
+        if ext not in self.HEADER_EXTENSIONS:
+            return []
+        evidence: List[DetectionEvidence] = []
+        if ext == ".nev":
+            evidence.append(self._strong(".nev (N-RAW)", confidence="definitive",
+                                         method="extension"))
+        elif self._standing_down(file_path, context):
+            return []
+        text = _brand_text(file_path, context)
+        if self._BRAND_RE.search(text.upper()):
+            if ext != ".nev":
+                evidence.append(self._strong("QuickTime header marker 'NIKON'"))
+            model = _match_model_map(text, self.MODEL_MAP)
+            if model:
+                evidence.append(self._strong(
+                    f"QuickTime header model={model}", model,
+                    confidence="definitive" if ext == ".nev" else "strong"))
+        return evidence
+
+
+# ============================================================================
+# ATOMOS DETECTOR
+# ============================================================================
+
+class AtomosDetector(_HeaderBrandDetector):
+    """Atomos external ProRes/DNx recorders (Ninja / Shogun / Sumo).
+
+    Strong on an Atomos/Ninja/Shogun/Sumo marker in udta/meta. Stands down on
+    Apple-device and Blackmagic-marked files (those belong to their own
+    detectors)."""
+
+    ECOSYSTEM = "Atomos"
+    MODEL_MAP = {
+        "Ninja V+": "Ninja V+",
+        "Ninja Ultra": "Ninja Ultra",
+        "Ninja Phone": "Ninja Phone",
+        "Ninja V": "Ninja V",
+        "Ninja": "Ninja",
+        "Shogun Connect": "Shogun Connect",
+        "Shogun Ultra": "Shogun Ultra",
+        "Shogun Inferno": "Shogun Inferno",
+        "Shogun Studio": "Shogun Studio",
+        "Shogun 7": "Shogun 7",
+        "Shogun": "Shogun",
+        "Sumo 19": "Sumo 19",
+        "Sumo": "Sumo",
+    }
+    _BRAND_RE = re.compile(r'(?i:\bATOMOS\b)|\bNinja\b|\bShogun\b|\bSumo\b|\bNINJA\b|\bSHOGUN\b')
+
+    def _standing_down(self, file_path: Path, context: dict) -> bool:
+        if _is_apple_device_file(str(file_path), context):
+            return True
+        if file_path.suffix.lower() == ".mov":
+            is_bmd, _ = _blackmagic_detector._read_blackmagic_metadata(str(file_path), context)
+            return is_bmd
+        return False
+
+    def collect_evidence(self, file_path: Path, context: dict) -> List[DetectionEvidence]:
+        if file_path.suffix.lower() not in self.HEADER_EXTENSIONS:
+            return []
+        text = _brand_text(file_path, context)
+        m = self._BRAND_RE.search(text)
+        if not m or self._standing_down(file_path, context):
+            return []
+        evidence = [self._strong(f"QuickTime header marker '{m.group(0)}'")]
+        model = _match_model_map(text, self.MODEL_MAP)
+        if model:
+            evidence.append(self._strong(f"QuickTime header model={model}", model))
+        return evidence
+
+
+
+# ============================================================================
 # AUDIO RECORDER DETECTOR
 # ============================================================================
 
@@ -2389,6 +2912,11 @@ _canon_detector = CanonDetector()
 _sony_detector = SonyDetector()
 _arri_detector = ARRIDetector()
 _apple_detector = AppleDetector()
+_dji_detector = DJIDetector()
+_panasonic_detector = PanasonicDetector()
+_gopro_detector = GoProDetector()
+_nikon_detector = NikonDetector()
+_atomos_detector = AtomosDetector()
 _photo_detector = PhotoDetector()
 _audio_detector = AudioRecorderDetector()
 
@@ -2401,6 +2929,11 @@ DETECTORS: List[BaseDetector] = [
     _sony_detector,       # Path structure (M4ROOT, XDROOT)
     _arri_detector,       # .ari definitive, naming + ALE for .mxf/.mov
     _apple_detector,      # iPhone/iPad QuickTime keys metadata in .mov/.mp4
+    _dji_detector,        # DJI header markers / DJI_ filenames (+ .SRT)
+    _panasonic_detector,  # P2 CONTENTS/VIDEO, LUMIX PANA header
+    _gopro_detector,      # GoPro header / FIRM atom / GX filenames
+    _nikon_detector,      # .nev definitive, NIKON header markers
+    _atomos_detector,     # Atomos Ninja/Shogun header markers
     _photo_detector,      # Photo extensions in known structures
 ]
 
@@ -2414,6 +2947,11 @@ _DETECTOR_MAP: Dict[str, BaseDetector] = {
     "Sony": _sony_detector,
     "ARRI": _arri_detector,
     "Apple": _apple_detector,
+    "DJI": _dji_detector,
+    "Panasonic": _panasonic_detector,
+    "GoPro": _gopro_detector,
+    "Nikon": _nikon_detector,
+    "Atomos": _atomos_detector,
 }
 
 
@@ -2453,10 +2991,24 @@ _PROXY_DIR_RE = re.compile(
 )
 
 
+# Low-res proxy files some bodies write beside every original, under their own
+# extension: GoPro ``GL010123.LRV`` next to ``GX010123.MP4``, DJI
+# ``DJI_0001.LRF`` next to ``DJI_0001.MP4``. Never originals, never transcoded.
+IN_CAMERA_PROXY_EXTENSIONS = frozenset({'.lrv', '.lrf'})
+_IN_CAMERA_PROXY_EXT_REASONS = {
+    '.lrv': "GoPro low-res proxy (.LRV)",
+    '.lrf': "DJI low-res proxy (.LRF)",
+}
+_GOPRO_LRV_STEM_RE = re.compile(r'^GL(\d{6})$', re.IGNORECASE)
+
+
 def in_camera_proxy_reason(file_path) -> Optional[str]:
     """Why ``file_path`` is a camera-written proxy rather than an original, or
     None when it is not one. Pure path inspection — no disk access."""
     p = Path(file_path)
+    ext_reason = _IN_CAMERA_PROXY_EXT_REASONS.get(p.suffix.lower())
+    if ext_reason:
+        return ext_reason
     if _PROXY_STEM_RE.search(p.stem):
         return "camera proxy filename (*_Proxy)"
     posix = p.as_posix().casefold()
@@ -2473,6 +3025,11 @@ def in_camera_proxy_source_stem(file_path) -> str:
     `X_CANON_Proxy` → `X_CANON`, Sony `C0001S03` → `C0001`; a proxy in a
     `Proxy/` folder keeps the original's stem as-is."""
     p = Path(file_path)
+    if p.suffix.lower() == '.lrv':
+        # GoPro names the LRV GL<chapter><number>; the original is GX (HEVC),
+        # the most common recording — best effort, as for the other cases.
+        m = _GOPRO_LRV_STEM_RE.match(p.stem)
+        return f"GX{m.group(1)}" if m else p.stem
     stem = _PROXY_STEM_RE.sub('', p.stem)
     if any(m in p.as_posix().casefold() for m in _SONY_PROXY_DIR_MARKERS):
         m = _SONY_PROXY_STEM_RE.match(stem)

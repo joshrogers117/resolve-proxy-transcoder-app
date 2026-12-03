@@ -975,8 +975,11 @@ class BridgeLogTests(unittest.TestCase):
 
     def test_bridge_threads_profile_into_prepare_render(self):
         src = BRIDGE.read_text()
-        self.assertIn("prepare_render(cards, source_path, output_mode, output_base,\n"
-                      "                                        profile=profile)", src)
+        # The call may grow more keyword args (selected_sources, force_rerender);
+        # what matters is that the profile reaches prepare_render.
+        call = src[src.index("proxy_mod.prepare_render(cards, source_path, output_mode, output_base,"):]
+        call = call[:call.index(")\n")]
+        self.assertIn("profile=profile", call)
         self.assertIn("profile=profile)", src[src.index("def _profile_check_and_estimate"):])
 
 

@@ -156,6 +156,22 @@ No regressions found where a later phase re-opened an earlier fix. Specific inte
    a single shared `_apply_resolve_model_evidence` rather than five copies, reducing the surface
    for inconsistency. All five detectors delegate to it; no detector was left on the old path.
 
+## v2 Phase 2 update (2026-12-02)
+
+Residuals #57, #30 and #38 below are now CLOSED (tests in
+`tests/test_detectors_and_reorg_v2.py`, `ResidualTests`):
+
+- **#57** — the stripped-path Sony fallback also reads the MP4/MXF header for a
+  Sony model string (when MEDIAPRO.XML is missing, or present without a
+  systemKind). Only a positive model string counts.
+- **#30** — MP3 companions also match recorders on the day before/after, by
+  clip-stem overlap only, and are filed under the WAV card's date.
+- **#38** — `_find_photo_folders` never plans a photo move that is the same as,
+  inside, or around a video card folder (stills ride with the card; a wider
+  photo root is scoped down to the photo folder or skipped).
+
+The rows and notes below are kept as the original audit record.
+
 ## Residual known-limitations (by design / acceptable)
 
 These are genuine residuals that remain after the 6 phases. None is a blocker; all are

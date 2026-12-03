@@ -26,6 +26,7 @@ handled on a separate thread so they aren't blocked.
 
 import os
 import sys
+import copy
 import json
 import atexit
 import signal
@@ -166,6 +167,11 @@ _GENERIC_LABEL_MAP = {
     "Sony": "Sony Camera",
     "RED": "RED Camera",
     "Blackmagic": "Blackmagic Camera",
+    "DJI": "DJI Camera",
+    "Panasonic": "Panasonic Camera",
+    "GoPro": "GoPro Camera",
+    "Nikon": "Nikon Camera",
+    "Atomos": "Atomos Recorder",
 }
 
 
@@ -284,6 +290,12 @@ def handle_scan(params):
 
     cards = scan_input_folder(path)
     _state["cards_raw"] = cards
+    # A new scan starts a new job: forget the previous selection / preflight.
+    # (The Resolve clip-property cache is kept: it is keyed on each file's
+    # path, mtime and size, so it stays valid across scans.)
+    _state["selected_sources"] = None
+    _state["force_rerender"] = False
+    _state["preflight_done"] = False
     return {
         "cards": [serialize_card(c) for c in cards],
         # Camera-written proxies the scan recognized and left out (only
@@ -327,13 +339,57 @@ def _profile_param(params):
     return profiles_mod.profile_from_param(params.get("output_profile"))
 
 
+def _selection_from_state():
+    """(selected_sources, force_rerender) remembered from the last preflight /
+    refresh_destination, so later calls estimate and render the same set."""
+    return _state.get("selected_sources"), bool(_state.get("force_rerender", False))
+
+
+def _selection_params(params, remembered=False):
+    """(selected_sources, force_rerender) from params; selected_sources=None
+    means every card. A missing key means "all cards" / no force, except with
+    remembered=True (render), where it falls back to what the last preflight /
+    refresh_destination used, so render does what preflight showed."""
+    if "selected_sources" in params or not remembered:
+        selected = params.get("selected_sources")
+    else:
+        selected = _state.get("selected_sources")
+    if selected is not None:
+        if not isinstance(selected, (list, tuple)) or \
+                not all(isinstance(p, str) for p in selected):
+            raise ValueError("selected_sources must be a list of card source paths")
+        selected = list(selected)
+    if "force_rerender" in params or not remembered:
+        force = bool(params.get("force_rerender", False))
+    else:
+        force = bool(_state.get("force_rerender", False))
+    return selected, force
+
+
+def _output_routing(params, output_path):
+    """(output_mode, output_base) from params; the custom path doubles as the
+    base when output_base wasn't sent (what Swift has always done)."""
+    output_mode = params.get("output_mode", "sibling")
+    output_base = params.get("output_base", "")
+    if output_mode == "custom_root" and not output_base:
+        output_base = output_path
+    return output_mode, output_base
+
+
+def _clips_to_estimate(cards, selected_sources, force_rerender):
+    is_selected = proxy_mod.selected_card_filter(selected_sources)
+    return [c for card in cards if is_selected(card) for c in card.clips
+            if force_rerender or getattr(c, "proxy_state", "missing") != "ok"]
+
+
 def _profile_check_and_estimate(profile, resolve):
     """(profile_check, estimated_gb, space_error) for the cards preflight left
     to render. Shared by preflight and check_output_profile.
 
     Proxy states are re-detected (read-only) for THIS profile at preflight's
     destination, so a profile that names proxies differently (prefix/suffix)
-    estimates the clips it would actually render."""
+    estimates the clips it would actually render. The remembered card
+    selection / force_rerender apply."""
     cards = _state.get("cards_raw", [])
     if cards and _state.get("preflight_done"):
         try:
@@ -343,13 +399,125 @@ def _profile_check_and_estimate(profile, resolve):
                 profile=profile)
         except Exception as e:
             log.warning(f"Could not re-check existing proxies for this profile: {e}")
-    clips = [c for card in cards for c in card.clips
-             if getattr(c, "proxy_state", "missing") != "ok"]
+    selected, force = _selection_from_state()
+    clips = _clips_to_estimate(cards, selected, force)
     estimated = profiles_mod.estimate_output_gb(profile, clips)
     available = _state.get("available_gb", 0.0)
     space_error = proxy_mod.disk_space_error(estimated, available)
     check = profiles_mod.check_profile(_current_project(resolve), profile)
     return check, estimated, space_error
+
+
+# ---------------------------------------------------------------------------
+# Resolve clip-property cache (preflight)
+# ---------------------------------------------------------------------------
+# Importing clips into a temp Resolve project is the slow part of preflight.
+# What Resolve read for a clip is cached per (path, mtime_ns, size), so a
+# re-run of preflight (new scan of the same drive, destination change, ...)
+# only imports clips that are new or changed on disk.
+
+_CACHED_CLIP_FIELDS = ("width", "height", "fps", "audio_channels",
+                       "duration_sec", "codec", "camera_type")
+
+
+def _clip_cache_key(clip):
+    try:
+        st = os.stat(clip.path)
+    except OSError:
+        return None
+    return (str(clip.path), st.st_mtime_ns, st.st_size)
+
+
+def _read_clip_properties_cached(resolve, clips):
+    """read_clip_properties for the clips not already cached; cached ones get
+    their stored values. Mutates and returns the same clip objects in order."""
+    cache = _state.setdefault("clip_props_cache", {})
+    keys = {id(c): _clip_cache_key(c) for c in clips}
+    uncached = []
+    for clip in clips:
+        entry = cache.get(keys[id(clip)]) if keys[id(clip)] else None
+        if entry is None:
+            uncached.append(clip)
+            continue
+        for attr in _CACHED_CLIP_FIELDS:
+            if entry[attr] is not None:
+                setattr(clip, attr, entry[attr])
+        if entry["detection"] is not None:
+            clip.detection = copy.deepcopy(entry["detection"])
+        clip.resolve_props_read = True
+    if uncached:
+        log.info(f"Reading {len(uncached)} clip(s) in Resolve "
+                 f"({len(clips) - len(uncached)} cached)")
+        read_clip_properties(resolve, uncached)
+        for clip in uncached:
+            key = keys[id(clip)]
+            # Only cache clips Resolve actually matched; a failed import is
+            # retried on the next preflight.
+            if key and getattr(clip, "resolve_props_read", False):
+                entry = {attr: getattr(clip, attr) for attr in _CACHED_CLIP_FIELDS}
+                entry["detection"] = copy.deepcopy(clip.detection)
+                cache[key] = entry
+    else:
+        log.info(f"All {len(clips)} clip(s) cached — Resolve import skipped")
+    return clips
+
+
+def _build_preflight_response(cards, pf, profile_check, output_path,
+                              selected_sources, force_rerender):
+    """The preflight result dict (shared by preflight and refresh_destination
+    so Swift can drop either straight into its preflight result)."""
+    general_errors = [e for e in pf.errors if e != pf.space_error]
+
+    # Build camera summary — always use the friendly model label so generic
+    # ecosystem codes ("Canon_MXF", "Sony", "ARRI") never reach the UI.
+    camera_summary = {}
+    total_clips = 0
+    for c in cards:
+        count = len(c.clips)
+        total_clips += count
+        cam = _friendly_label(c.camera_label, c.camera_type)
+        camera_summary[cam] = camera_summary.get(cam, 0) + count
+
+    return {
+        # `errors` excludes the disk-space error and the profile check; both
+        # depend on the output profile and are reported on their own so the
+        # app can refresh them when the profile changes (check_output_profile).
+        "passed": (not general_errors and not pf.space_error
+                   and profile_check["status"] != "error"),
+        "warnings": pf.warnings,
+        "errors": general_errors,
+        "space_error": pf.space_error,
+        "profile_check": profile_check,
+        "total_clips": total_clips,
+        "clips_to_render": pf.clips_to_render,
+        "clips_proxied": pf.clips_proxied,
+        "total_cards": len(cards),
+        "estimated_size_gb": round(pf.disk_space_needed_gb, 2),
+        "available_size_gb": round(pf.disk_space_available_gb, 2),
+        "camera_summary": camera_summary,
+        "cards": [serialize_card(c) for c in cards],
+        "output_path": output_path,
+        "skipped_cards": [
+            {**s, "camera_label": _friendly_label(s.get("camera_label"))}
+            for s in getattr(pf, "skipped_cards", [])
+        ],
+        "selected_sources": selected_sources,
+        "force_rerender": force_rerender,
+    }
+
+
+def _remember_preflight(pf, source_path, output_mode, output_base,
+                        selected_sources, force_rerender):
+    # run_preflight_checks only reads: every card stays in cards_raw, each clip
+    # carrying proxy_state ("ok" ones won't render). Remember the free space,
+    # destination and selection so check_output_profile / render match.
+    _state["available_gb"] = pf.disk_space_available_gb
+    _state["preflight_done"] = True
+    _state["source_path"] = source_path
+    _state["output_mode"] = output_mode
+    _state["output_base"] = output_base
+    _state["selected_sources"] = selected_sources
+    _state["force_rerender"] = force_rerender
 
 
 def handle_preflight(params):
@@ -370,6 +538,8 @@ def handle_preflight(params):
     if not cards:
         raise ValueError("No cards scanned yet. Run scan first.")
 
+    selected_sources, force_rerender = _selection_params(params)
+
     output_path = params.get("output_path", "")
     if not output_path:
         # Auto-derive: same parent as first card
@@ -384,12 +554,7 @@ def handle_preflight(params):
     # output_mode ("sibling"|"custom_root") and, for custom_root, output_base
     # (== the custom destination path). Both optional; defaults preserve the
     # previous sibling behavior.
-    output_mode = params.get("output_mode", "sibling")
-    output_base = params.get("output_base", "")
-    if output_mode == "custom_root" and not output_base:
-        # Swift currently passes the custom path as output_path; accept it as
-        # the base when output_base wasn't sent explicitly.
-        output_base = output_path
+    output_mode, output_base = _output_routing(params, output_path)
 
     # Connect to Resolve
     setup_resolve_env()
@@ -398,17 +563,19 @@ def handle_preflight(params):
         raise ConnectionError("Cannot connect to DaVinci Resolve. Is it running?")
     _state["resolve"] = resolve
 
-    # Read clip properties via Resolve
+    # Read clip properties via Resolve (cached per path/mtime/size, so clips
+    # already read by an earlier preflight aren't imported again)
     all_clips = []
     for card in cards:
         all_clips.extend(card.clips)
-    all_clips = read_clip_properties(resolve, all_clips)
+    all_clips = _read_clip_properties_cached(resolve, all_clips)
 
     # Update cards with enriched clips and refresh card-level labels
     clip_idx = 0
     GENERIC_TYPES = (
         "Canon_MXF", "Canon_CRM", "Canon_MP4",
         "ARRI", "Sony", "RED", "Blackmagic",
+        "DJI", "Panasonic", "GoPro", "Nikon", "Atomos",
     )
     for card in cards:
         count = len(card.clips)
@@ -456,58 +623,61 @@ def handle_preflight(params):
         cards, output_path, source_path, 0,
         output_mode=output_mode, output_base=output_base,
         profile=profile,
+        selected_sources=selected_sources, force_rerender=force_rerender,
     )
-    # run_preflight_checks only reads: every card stays in cards_raw, each clip
-    # carrying proxy_state ("ok" ones won't render). Remember the free space so
-    # check_output_profile can redo the estimate without a full preflight.
-    _state["available_gb"] = pf.disk_space_available_gb
-    _state["preflight_done"] = True
-    # Where preflight looked for proxies, so check_output_profile can re-check
-    # them for another profile without redoing preflight.
-    _state["source_path"] = source_path
-    _state["output_mode"] = output_mode
-    _state["output_base"] = output_base
+    _remember_preflight(pf, source_path, output_mode, output_base,
+                        selected_sources, force_rerender)
 
     profile_check = profiles_mod.check_profile(_current_project(resolve), profile)
     if profile_error:
         profile_check["status"] = "error"
         profile_check["message"] = profile_error
-    general_errors = [e for e in pf.errors if e != pf.space_error]
+    return _build_preflight_response(cards, pf, profile_check, output_path,
+                                     selected_sources, force_rerender)
 
-    # Build camera summary — always use the friendly model label so generic
-    # ecosystem codes ("Canon_MXF", "Sony", "ARRI") never reach the UI.
-    camera_summary = {}
-    total_clips = 0
-    for c in cards:
-        count = len(c.clips)
-        total_clips += count
-        cam = _friendly_label(c.camera_label, c.camera_type)
-        camera_summary[cam] = camera_summary.get(cam, 0) + count
 
-    return {
-        # `errors` excludes the disk-space error and the profile check; both
-        # depend on the output profile and are reported on their own so the
-        # app can refresh them when the profile changes (check_output_profile).
-        "passed": (not general_errors and not pf.space_error
-                   and profile_check["status"] != "error"),
-        "warnings": pf.warnings,
-        "errors": general_errors,
-        "space_error": pf.space_error,
-        "profile_check": profile_check,
-        "total_clips": total_clips,
-        "clips_to_render": pf.clips_to_render,
-        "clips_proxied": pf.clips_proxied,
-        "total_cards": len(cards),
-        "estimated_size_gb": round(pf.disk_space_needed_gb, 2),
-        "available_size_gb": round(pf.disk_space_available_gb, 2),
-        "camera_summary": camera_summary,
-        "cards": [serialize_card(c) for c in cards],
-        "output_path": output_path,
-        "skipped_cards": [
-            {**s, "camera_label": _friendly_label(s.get("camera_label"))}
-            for s in getattr(pf, "skipped_cards", [])
-        ],
-    }
+def handle_refresh_destination(params):
+    """Fast re-check after the destination, output profile, card selection or
+    force_rerender changes: proxy folders, existing-proxy states, disk space,
+    size estimate and the codec check, computed locally from the scanned
+    cards. No temp Resolve project and no media import (the codec check uses
+    an already-connected Resolve if there is one). Returns the same shape as
+    preflight."""
+    if proxy_mod is None or profiles_mod is None:
+        raise RuntimeError("Transcode module not loaded")
+    cards = _state.get("cards_raw", [])
+    if not cards:
+        raise ValueError("No cards scanned yet. Run scan first.")
+
+    profile_error = None
+    try:
+        profile = _profile_param(params)
+    except profiles_mod.ProfileError as e:
+        profile_error = str(e)
+        profile = profiles_mod.default_profile()
+
+    selected_sources, force_rerender = _selection_params(params)
+    output_path = (params.get("output_path") or _state.get("output_path")
+                   or str(Path(cards[0].card_folder).parent))
+    _state["output_path"] = output_path
+    output_mode, output_base = _output_routing(params, output_path)
+
+    source_path = _state.get("source_path") or str(Path(cards[0].card_folder).parent)
+    pf = run_preflight_checks(
+        cards, output_path, source_path, 0,
+        output_mode=output_mode, output_base=output_base,
+        profile=profile,
+        selected_sources=selected_sources, force_rerender=force_rerender,
+    )
+    _remember_preflight(pf, source_path, output_mode, output_base,
+                        selected_sources, force_rerender)
+
+    profile_check = profiles_mod.check_profile(_current_project(_state.get("resolve")), profile)
+    if profile_error:
+        profile_check["status"] = "error"
+        profile_check["message"] = profile_error
+    return _build_preflight_response(cards, pf, profile_check, output_path,
+                                     selected_sources, force_rerender)
 
 
 def handle_render(params, req_id):
@@ -542,13 +712,13 @@ def handle_render(params, req_id):
         if not resolve:
             raise ConnectionError("Cannot connect to DaVinci Resolve. Is it running?")
 
-        output_mode = params.get("output_mode", "sibling")
         # Same base preflight used, so render detects/writes the same folders.
-        output_base = params.get("output_base", "")
-        if output_mode == "custom_root" and not output_base:
-            output_base = output_path
+        output_mode, output_base = _output_routing(params, output_path)
         # Parse the profile before anything touches files.
         profile = _profile_param(params)
+        # Which cards, and whether finished proxies are redone (defaults to
+        # what the last preflight / refresh_destination used).
+        selected_sources, force_rerender = _selection_params(params, remembered=True)
         # "new" (a Proxy_<timestamp> project per render) or "reuse" (one
         # "Proxy Transcoder" project).
         project_mode = params.get("project_mode") or "new"
@@ -559,7 +729,9 @@ def handle_render(params, req_id):
         # timelines from the clips that still need a proxy.
         source_path = str(Path(cards[0].card_folder).parent)
         plan = proxy_mod.prepare_render(cards, source_path, output_mode, output_base,
-                                        profile=profile)
+                                        profile=profile,
+                                        selected_sources=selected_sources,
+                                        force_rerender=force_rerender)
         specs = plan.specs
         if not specs:
             return {
@@ -670,12 +842,19 @@ def handle_reorganize_plan(params):
     # any new collision is still caught. Persisted so reorganize_execute rebuilds
     # the SAME plan when it has to (e.g. job_name change at execute time).
     assignments = params.get("assignments")
+    # Destination layout (standard | date_only | camera_first). Validated
+    # before anything is planned; remembered so execute rebuilds the same one.
+    folder_template = proxy_mod.validate_folder_template(params.get("folder_template"))
     _state["reorg_assignments"] = assignments
+    _state["reorg_folder_template"] = folder_template
     plan = build_reorganize_plan(
-        path, cards, job_name=job_name, assignments=assignments
+        path, cards, job_name=job_name, assignments=assignments,
+        folder_template=folder_template,
     )
     _state["reorg_plan"] = plan
-    return plan.to_dict()
+    result = plan.to_dict()
+    result["folder_template"] = folder_template
+    return result
 
 
 def handle_reorganize_execute(params, req_id):
@@ -694,6 +873,12 @@ def handle_reorganize_execute(params, req_id):
     assignments = params.get("assignments")
     if assignments is None:
         assignments = _state.get("reorg_assignments")
+    folder_template = _state.get("reorg_folder_template", "standard")
+    if params.get("folder_template") and params["folder_template"] != folder_template:
+        # Executing a layout the user never previewed is refused.
+        raise ValueError(
+            f"folder_template {params['folder_template']!r} differs from the "
+            f"previewed plan ({folder_template!r}). Rebuild the plan first.")
     if job_name and job_name != plan.job_name:
         # Rebuild the plan with the new job name. The rebuild can change which
         # cards are blocked/needs_review (different root → different
@@ -704,7 +889,8 @@ def handle_reorganize_execute(params, req_id):
         cards = _state.get("cards_raw", [])
         path = params.get("path", plan.scan_path or str(Path(plan.root_path).parent))
         plan = build_reorganize_plan(
-            path, cards, job_name=job_name, assignments=assignments
+            path, cards, job_name=job_name, assignments=assignments,
+            folder_template=folder_template,
         )
         _state["reorg_plan"] = plan
         if plan.needs_review or plan.blocked:
@@ -919,6 +1105,7 @@ METHODS = {
     "get_log_path": handle_get_log_path,
     "scan": handle_scan,
     "preflight": handle_preflight,
+    "refresh_destination": handle_refresh_destination,
     "detect_job_name": handle_detect_job_name,
     "detect_reorg_log": handle_detect_reorg_log,
     "reorganize_plan": handle_reorganize_plan,
