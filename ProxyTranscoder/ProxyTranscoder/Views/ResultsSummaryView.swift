@@ -39,13 +39,16 @@ struct ResultsSummaryView: View {
                     SkippedCard(cards: skippedCards)
                 }
             }
-            .padding(Spacing.xl)
-            .frame(maxWidth: 820)
-            .frame(maxWidth: .infinity)
+            .padding(Spacing.lg)
         }
+        .scrollBounceBehavior(.basedOnSize)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             actionBar
         }
+    }
+
+    private var totalFailed: Int {
+        appState.renderResult?.totalFailed ?? 0
     }
 
     private var actionBar: some View {
@@ -56,25 +59,36 @@ struct ResultsSummaryView: View {
                 } label: {
                     Label("Reveal in Finder", systemImage: "folder")
                 }
-                .buttonStyle(.bordered)
                 .controlSize(.large)
+            }
+
+            if totalFailed > 0 || failCount > 0 {
+                Button {
+                    Task { await appState.retryFailed() }
+                } label: {
+                    Label("Retry Failed", systemImage: "arrow.clockwise")
+                }
+                .controlSize(.large)
+                .disabled(!appState.resolveConnected)
+                .help("Render again: only clips without a verified proxy are redone")
             }
 
             Spacer()
 
             Button {
-                appState.reset()
+                Task { await appState.returnToReady() }
             } label: {
-                Label("New Job", systemImage: "plus.circle.fill")
-                    .frame(minWidth: 100)
+                Text("Done")
+                    .frame(minWidth: 80)
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
             .keyboardShortcut(.defaultAction)
+            .help("Back to \(appState.selectedFolder?.lastPathComponent ?? "the folder")")
         }
         .padding(.horizontal, Spacing.lg)
         .padding(.vertical, Spacing.md)
-        .background(.thinMaterial)
+        .background(.bar)
         .overlay(Divider(), alignment: .top)
     }
 }
@@ -112,13 +126,13 @@ private struct StatusBanner: View {
     var body: some View {
         HStack(spacing: Spacing.md) {
             Image(systemName: symbol)
-                .font(.system(size: 36))
+                .font(.system(size: 30))
                 .foregroundStyle(color)
                 .symbolRenderingMode(.hierarchical)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(.title2)
+                    .font(.title3)
                     .fontWeight(.semibold)
                 Text(subtitle)
                     .font(.subheadline)

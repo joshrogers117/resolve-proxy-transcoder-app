@@ -283,7 +283,7 @@ private struct CandidateChip: View {
                 if isSuggested && !isSelected {
                     Text("suggested")
                         .font(.caption2)
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(Color.accentColor.opacity(0.75))
                 }
             }
             .font(.caption)

@@ -7,20 +7,14 @@ struct ContentView: View {
         AppShell {
             Group {
                 switch appState.step {
-                case .folderSelection:
-                    FolderPickerView()
+                case .idle, .ready:
+                    MainUtilityView()
                 case .scanning:
-                    StatusView(icon: "magnifyingglass", message: "Scanning for camera cards...")
-                case .scanResults:
-                    ScanResultsView()
+                    ScanningView()
                 case .reorganizing:
                     ReorganizeProgressView()
                 case .reorganizeComplete:
                     ReorganizeCompleteView()
-                case .preflighting:
-                    StatusView(icon: "checklist", message: "Running preflight checks...")
-                case .preflightResults:
-                    PreflightView()
                 case .rendering:
                     RenderProgressView()
                 case .renderComplete:
@@ -34,8 +28,12 @@ struct ContentView: View {
             OutputProfilesEditor()
                 .environment(appState)
         }
+        .sheet(isPresented: Bindable(appState).showReorganize) {
+            ReorganizeView()
+                .environment(appState)
+        }
         .alert(
-            "Bridge Log",
+            "Proxy Transcoder",
             isPresented: Binding(
                 get: { appState.errorBanner != nil },
                 set: { if !$0 { appState.errorBanner = nil } }

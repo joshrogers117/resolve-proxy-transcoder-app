@@ -16,10 +16,9 @@ struct RenderProgressView: View {
                     jobsCard
                 }
             }
-            .padding(Spacing.xl)
-            .frame(maxWidth: 720)
-            .frame(maxWidth: .infinity)
+            .padding(Spacing.lg)
         }
+        .scrollBounceBehavior(.basedOnSize)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             actionBar
         }
@@ -31,7 +30,7 @@ struct RenderProgressView: View {
         VStack(alignment: .leading, spacing: Spacing.md) {
             HStack(spacing: Spacing.md) {
                 Image(systemName: "film.stack")
-                    .font(.system(size: 36))
+                    .font(.system(size: 28))
                     .foregroundStyle(.tint)
                     .symbolRenderingMode(.hierarchical)
 
@@ -49,7 +48,7 @@ struct RenderProgressView: View {
                 Spacer()
 
                 Text("\(appState.renderProgress)%")
-                    .font(.system(.largeTitle, design: .rounded))
+                    .font(.system(size: 30, weight: .bold, design: .rounded))
                     .fontWeight(.bold)
                     .monospacedDigit()
                     .foregroundStyle(.tint)
@@ -95,6 +94,12 @@ struct RenderProgressView: View {
 
     private var actionBar: some View {
         HStack {
+            if let profile = appState.selectedProfile {
+                Text(profile.name)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
             Spacer()
             Button(role: .destructive) {
                 Task { await appState.cancelRender() }
@@ -108,7 +113,7 @@ struct RenderProgressView: View {
         }
         .padding(.horizontal, Spacing.lg)
         .padding(.vertical, Spacing.md)
-        .background(.thinMaterial)
+        .background(.bar)
         .overlay(Divider(), alignment: .top)
     }
 

@@ -56,6 +56,7 @@ struct ReorganizeView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .frame(minWidth: 620, idealWidth: 640, minHeight: 520, idealHeight: 560)
         .onAppear {
             if !treeInitialized, let plan = appState.reorgPlan {
                 expandedIds = defaultExpansion(plan: plan)
@@ -95,7 +96,7 @@ struct ReorganizeView: View {
         return HStack(spacing: Spacing.sm) {
             if pending > 0 {
                 Label(
-                    "\(pending) card\(pending == 1 ? "" : "s") need review before reorganizing",
+                    "\(pending) card\(pending == 1 ? " needs" : "s need") review before reorganizing",
                     systemImage: "exclamationmark.triangle.fill"
                 )
                 .font(.subheadline)
@@ -112,7 +113,7 @@ struct ReorganizeView: View {
 
             Spacer()
 
-            Button(nothingToMove ? "Close" : "Skip") {
+            Button(nothingToMove ? "Close" : "Cancel") {
                 dismiss()
             }
             .buttonStyle(.bordered)
@@ -852,11 +853,10 @@ struct ReorganizeProgressView: View {
                     .progressViewStyle(.linear)
             }
             .cardStyle()
-            .frame(maxWidth: 560)
 
             Spacer()
         }
-        .padding(Spacing.xl)
+        .padding(Spacing.lg)
     }
 }
 
@@ -890,9 +890,7 @@ struct ReorganizeCompleteView: View {
                     )
                 }
             }
-            .padding(Spacing.xl)
-            .frame(maxWidth: 720)
-            .frame(maxWidth: .infinity)
+            .padding(Spacing.lg)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             actionBar(result: result)
@@ -947,7 +945,7 @@ struct ReorganizeCompleteView: View {
 
             Spacer()
 
-            Button("Start Over") {
+            Button("New Folder") {
                 appState.reset()
             }
             .buttonStyle(.bordered)
@@ -957,9 +955,9 @@ struct ReorganizeCompleteView: View {
                 Task { await appState.continueAfterReorganize() }
             } label: {
                 Label("Continue to Proxy Transcode", systemImage: "arrow.right.circle.fill")
-                    .frame(minWidth: 140)
+                    .frame(minWidth: 100)
             }
-            .help("Re-scan the organized folder and continue with its cards")
+            .help("Rescan the organized folder and continue to proxy transcoding")
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
             .keyboardShortcut(.defaultAction)

@@ -24,20 +24,24 @@ ProxyTranscoder/
 ├── ProxyTranscoder.xcodeproj/           # Generated — do NOT edit directly
 ├── ProxyTranscoder/
 │   ├── ProxyTranscoderApp.swift         # @main entry
-│   ├── ContentView.swift                # Workflow router + Resolve status badge
+│   ├── ContentView.swift                # Step router + Profiles / Organize sheets
+│   ├── Shell/                           # AppShell (toolbar: Resolve pill, Open Folder, Profiles), status views
+│   ├── DesignSystem/                    # Spacing/Radius/Chip/SectionCard/FlowLayout/Format helpers
+│   ├── Debug/SnapshotRunner.swift       # `--snapshot-dir <dir>`: 2x PNGs of every screen with sample data, then quit
 │   ├── Models/
-│   │   ├── AppState.swift               # @MainActor @Observable — all app state + workflow actions
+│   │   ├── AppState.swift               # @MainActor @Observable — all app state, auto-preflight, recent folders
 │   │   └── OutputProfile.swift          # Output profile / profile check / render option models
 │   ├── Services/
 │   │   └── PythonBridge.swift           # Subprocess manager, reader thread, request correlation
 │   └── Views/
-│       ├── FolderPickerView.swift       # NSOpenPanel + drag-and-drop
-│       ├── ScanResultsView.swift        # Cards grouped by camera type, detection confidence, proxy status
-│       ├── ReorganizeView.swift         # Reorg plan preview, tree, conflicts, undo, progress, completion
-│       ├── PreflightView.swift          # Validation results, disk space, camera summary, output routing
+│       ├── MainUtilityView.swift        # The one window: idle drop zone + recents, or loaded folder + pinned Start bar
+│       ├── CardsSection.swift           # Source folder header, card list (include/status/review), card inspector sheet
+│       ├── SettingsSections.swift       # Output (profile + spec pills + codec status), Destination, Issues
+│       ├── ReviewAssignmentView.swift   # Needs-review / blocked rows used by the Organize sheet
+│       ├── ReorganizeView.swift         # Organize sheet: plan preview, tree, conflicts; reorg progress + completion
 │       ├── OutputProfilesEditor.swift   # Sheet: create/edit/choose output profiles (codecs from Resolve)
 │       ├── RenderProgressView.swift     # Progress bar, timeline list, cancel
-│       └── ResultsSummaryView.swift     # Per-timeline results, skipped cards, Reveal in Finder
+│       └── ResultsSummaryView.swift     # Per-timeline results, Retry Failed, Done (back to the folder)
 └── Resources/
     └── PythonBridge/
         ├── bridge.py                    # JSON-RPC bridge (threading for render + interrupt methods)
@@ -255,11 +259,13 @@ Render settings come from an **output profile**, a flat JSON object defined in `
 
 ## Workflow States
 
-`folderSelection → scanning → scanResults → [reorganizing → reorganizeComplete →] preflighting → preflightResults → rendering → renderComplete`
+`idle → scanning → ready → rendering → renderComplete → (Done) ready`, with `reorganizing → reorganizeComplete → (Continue) scanning → ready` from the Organize sheet.
 
-Reorganization is optional — triggered from scan results via a sheet. The reorg step moves camera card folders into a standard structure (`{job}/{date}/Videos/{model}/`, `{job}/{date}/Audio/{recorder}/`, `{job}/{date}/Photos/{camera}/`). Undo is available from the completion screen using `_reorganize_log.json`.
+There is no wizard. One compact window (~580×740): dropping a folder or choosing one (drop zone, recents, ⌘O) scans it at once and lands on `.ready`, which shows cards, output profile, destination and the Start button together. Preflight is automatic: `refresh_destination` right after the scan (and on every destination / selection / assignment / re-render change, debounced), then Resolve `preflight` in the background (`isSyncingResolve`) when Resolve is connected — also kicked off when Resolve connects later (`resolveSynced` tracks it per scan). Background results are dropped if a newer scan started (`scanGeneration`). `AppState(previewMode: true)` never starts the bridge or any task (snapshots). Recent folders (5) and the Resolve project mode (default `reuse`) persist in UserDefaults.
 
-Any state can transition to `error` (with back-to-start). The Resolve connection monitor runs every 5s, pauses during rendering.
+Any state can transition to `error`. The Resolve connection monitor runs every 5s, pauses during rendering.
+
+Snapshots: `open -W -n <Debug>/ProxyTranscoder.app --args --snapshot-dir /tmp/ptx_snapshots` (launching via `open` lets the app activate, so accent colors paint; running the binary directly works but renders controls in inactive gray).
 
 ## Testing the Bridge Standalone
 

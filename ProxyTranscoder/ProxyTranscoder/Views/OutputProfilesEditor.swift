@@ -14,6 +14,15 @@ struct OutputProfilesEditor: View {
     @State private var isSaving = false
     @State private var didLoad = false
 
+    init() {}
+
+    /// Preset state (snapshots / previews): skips the load on appear.
+    init(drafts: [OutputProfile], highlighted: String?) {
+        _drafts = State(initialValue: drafts)
+        _highlighted = State(initialValue: highlighted)
+        _didLoad = State(initialValue: true)
+    }
+
     private var formats: [RenderFormatOption] {
         appState.renderOptions ?? RenderFormatOption.offline
     }
@@ -28,7 +37,7 @@ struct OutputProfilesEditor: View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
                 sidebar
-                    .frame(width: 240)
+                    .frame(width: 256)
                 Divider()
                 detail
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -36,7 +45,7 @@ struct OutputProfilesEditor: View {
             Divider()
             bottomBar
         }
-        .frame(minWidth: 800, idealWidth: 840, minHeight: 540, idealHeight: 580)
+        .frame(minWidth: 740, idealWidth: 760, minHeight: 520, idealHeight: 560)
         .task {
             guard !didLoad else { return }
             didLoad = true
@@ -421,10 +430,12 @@ private struct ProfileForm: View {
                     LabeledContent("Max size") {
                         HStack(spacing: Spacing.xs) {
                             TextField("Width", value: $profile.maxWidth, format: .number.grouping(.never))
+                                .labelsHidden()
                                 .multilineTextAlignment(.trailing)
                                 .frame(width: 70)
                             Text("×").foregroundStyle(.secondary)
                             TextField("Height", value: $profile.maxHeight, format: .number.grouping(.never))
+                                .labelsHidden()
                                 .multilineTextAlignment(.trailing)
                                 .frame(width: 70)
                         }
@@ -457,6 +468,7 @@ private struct ProfileForm: View {
                         LabeledContent("Target") {
                             HStack(spacing: Spacing.xs) {
                                 TextField("Mbps", value: mbps, format: .number.precision(.fractionLength(0...1)))
+                                    .labelsHidden()
                                     .multilineTextAlignment(.trailing)
                                     .frame(width: 80)
                                 Text("Mbps")

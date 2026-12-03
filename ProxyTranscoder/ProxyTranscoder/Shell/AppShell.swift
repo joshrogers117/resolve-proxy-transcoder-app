@@ -1,5 +1,7 @@
 import SwiftUI
 
+/// The window chrome: a minimal native toolbar (Resolve status on the
+/// leading edge, Open Folder + Profiles on the trailing edge). No wizard.
 struct AppShell<Content: View>: View {
     @Environment(AppState.self) private var appState
     @ViewBuilder let content: () -> Content
@@ -8,11 +10,28 @@ struct AppShell<Content: View>: View {
         content()
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .toolbar {
-                ToolbarItem(placement: .principal) {
-                    WorkflowBreadcrumb()
+                ToolbarItem(placement: .navigation) {
+                    ResolveStatusPill()
                 }
-                ToolbarItem(placement: .primaryAction) {
-                    ResolveStatusBadge()
+                if #available(macOS 26.0, *) {
+                    ToolbarSpacer(.flexible)
+                }
+                ToolbarItemGroup(placement: .primaryAction) {
+                    if appState.step == .ready {
+                        Button {
+                            appState.chooseFolderAndScan()
+                        } label: {
+                            Label("Open Folder…", systemImage: "folder")
+                        }
+                        .help("Open another shoot folder or card (⌘O)")
+                    }
+                    Button {
+                        appState.showProfilesEditor = true
+                    } label: {
+                        Label("Profiles…", systemImage: "slider.horizontal.3")
+                    }
+                    .help("Output profiles (⌘,)")
+                    .disabled(appState.step == .rendering)
                 }
             }
     }
