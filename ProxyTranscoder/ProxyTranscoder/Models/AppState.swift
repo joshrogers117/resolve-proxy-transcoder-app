@@ -60,6 +60,11 @@ struct ClipInfo: Codable, Identifiable {
     let fps: Double?
     let audioChannels: Int?
     let codec: String?
+    let durationSec: Double?
+    /// "ok" (usable proxy), "bad" (same-name proxy that's unusable) or "missing".
+    let proxyState: String?
+    /// Why a "bad" proxy is unusable, e.g. "A001C003.mov has no movie index…".
+    let proxyProblem: String?
 
     var id: String { path }
 
@@ -67,6 +72,9 @@ struct ClipInfo: Codable, Identifiable {
         case filename, path, resolution, fps, codec
         case `extension` = "extension"
         case audioChannels = "audio_channels"
+        case durationSec = "duration_sec"
+        case proxyState = "proxy_state"
+        case proxyProblem = "proxy_problem"
     }
 }
 
@@ -89,6 +97,8 @@ struct CardInfo: Codable, Identifiable {
     // Proxy status (Phase 3): "none", "partial", "complete"
     let proxyStatus: String?
     let proxyFolder: String?
+    /// Clips whose same-name proxy is unusable (replaced at render start).
+    let proxyBadCount: Int?
     // Needs-review safety gate (Phase 5)
     let needsReview: Bool?
     let reviewReason: String?
@@ -131,6 +141,7 @@ struct CardInfo: Codable, Identifiable {
         case collisionWarning = "collision_warning"
         case proxyStatus = "proxy_status"
         case proxyFolder = "proxy_folder"
+        case proxyBadCount = "proxy_bad_count"
         case needsReview = "needs_review"
         case reviewReason = "review_reason"
         case suggestedLabel = "suggested_label"
@@ -180,7 +191,14 @@ struct PreflightResult: Codable {
     let errors: [String]
     let totalClips: Int
     let totalCards: Int
-    let estimatedSizeGb: Double
+    /// Clips without a usable proxy (what Render will do) / with one already.
+    let clipsToRender: Int?
+    let clipsProxied: Int?
+    // These three depend on the output profile and are refreshed in place
+    // (check_output_profile) when the user picks another one.
+    var estimatedSizeGb: Double
+    var spaceError: String?
+    var profileCheck: ProfileCheck?
     let availableSizeGb: Double
     let cameraSummary: [String: Int]
     let cards: [CardInfo]
@@ -191,12 +209,30 @@ struct PreflightResult: Codable {
         case passed, warnings, errors, cards
         case totalClips = "total_clips"
         case totalCards = "total_cards"
+        case clipsToRender = "clips_to_render"
+        case clipsProxied = "clips_proxied"
         case estimatedSizeGb = "estimated_size_gb"
+        case spaceError = "space_error"
+        case profileCheck = "profile_check"
         case availableSizeGb = "available_size_gb"
         case cameraSummary = "camera_summary"
         case outputPath = "output_path"
         case skippedCards = "skipped_cards"
     }
+
+    /// Everything that blocks the render, including the profile-dependent
+    /// disk-space and codec checks. Use this (not `passed`) after a profile
+    /// change, since `passed` is from the original preflight.
+    var blockingErrors: [String] {
+        var all = errors
+        if let spaceError { all.append(spaceError) }
+        if let check = profileCheck, check.isError {
+            all.append(check.message ?? "This Resolve can't render the chosen output profile.")
+        }
+        return all
+    }
+
+    var isReady: Bool { blockingErrors.isEmpty }
 }
 
 // MARK: - Render Models
@@ -210,6 +246,10 @@ struct RenderResultItem: Codable, Identifiable {
     let outputClipCount: Int
     let success: Bool
     let error: String?
+    /// Render settings Resolve refused for this job (it still rendered).
+    let warnings: [String]?
+    /// Clips whose proxy is missing or failed verification ("file: problem").
+    let failedClips: [String]?
 
     var id: String { timelineName }
 
@@ -220,7 +260,8 @@ struct RenderResultItem: Codable, Identifiable {
         case outputDir = "output_dir"
         case sourceClipCount = "source_clip_count"
         case outputClipCount = "output_clip_count"
-        case success, error
+        case success, error, warnings
+        case failedClips = "failed_clips"
     }
 }
 
@@ -228,11 +269,21 @@ struct RenderResult: Codable {
     let results: [RenderResultItem]
     let totalRendered: Int
     let totalFailed: Int
+    let profileName: String?
+    let profileSummary: String?
+    /// Clips skipped because they already had a usable proxy (resume).
+    let clipsAlreadyDone: Int?
+    /// Unusable proxies deleted at render start so they could be re-rendered.
+    let unusableRemoved: Int?
 
     enum CodingKeys: String, CodingKey {
         case results
         case totalRendered = "total_rendered"
         case totalFailed = "total_failed"
+        case profileName = "profile_name"
+        case profileSummary = "profile_summary"
+        case clipsAlreadyDone = "clips_already_done"
+        case unusableRemoved = "unusable_removed"
     }
 }
 
@@ -448,6 +499,25 @@ final class AppState {
     var isRefreshingPreflight: Bool = false
     private var preflightRefreshTask: Task<Void, Never>?
 
+    // Output profiles (render format / codec / bitrate). Built-ins + the
+    // user's saved profiles; the selection is saved with them by the bridge.
+    var outputProfiles: [OutputProfile] = []
+    var selectedProfileID: String = OutputProfile.defaultID
+    var profilesFilePath: String?
+    var profileLoadWarnings: [String] = []
+    var isCheckingProfile: Bool = false
+    var showProfilesEditor: Bool = false
+    // What this Resolve can render, for the profile editor (nil = not loaded).
+    var renderOptions: [RenderFormatOption]?
+    var renderOptionsError: String?
+    var isLoadingRenderOptions: Bool = false
+
+    var selectedProfile: OutputProfile? {
+        outputProfiles.first { $0.id == selectedProfileID }
+    }
+    var builtinProfiles: [OutputProfile] { outputProfiles.filter(\.builtin) }
+    var userProfiles: [OutputProfile] { outputProfiles.filter { !$0.builtin } }
+
     // Resolve connection
     var resolveConnected: Bool = false
     var resolveVersion: String?
@@ -460,6 +530,7 @@ final class AppState {
 
     init() {
         startResolveMonitor()
+        Task { [weak self] in await self?.loadOutputProfiles() }
     }
 
     // MARK: - Resolve Monitor
@@ -534,6 +605,7 @@ final class AppState {
             } else if let outputPath {
                 params["output_path"] = outputPath
             }
+            addProfileParam(to: &params)
 
             let result: PreflightResult = try await bridge.send(method: "preflight", params: params)
             preflightResult = result
@@ -571,6 +643,7 @@ final class AppState {
                 params["output_path"] = customPath
                 params["output_base"] = customPath
             }
+            addProfileParam(to: &params)
             let result: PreflightResult = try await bridge.send(method: "preflight", params: params)
             preflightResult = result
             cards = result.cards
@@ -597,6 +670,7 @@ final class AppState {
                 params["output_path"] = outputPath
             }
             params["output_mode"] = outputMode
+            addProfileParam(to: &params)
             // Rendering proxies in place is safe regardless of camera model, so
             // render is NOT gated on needs_review. But DO apply any assignments
             // the user made so proxies route to the corrected model folder.
@@ -784,6 +858,100 @@ final class AppState {
         renderMessage = "Cancelling..."
     }
 
+    // MARK: - Output Profiles
+
+    private func addProfileParam(to params: inout [String: Any]) {
+        if let profile = selectedProfile {
+            params["output_profile"] = profile.bridgeObject()
+        }
+    }
+
+    private func apply(_ response: OutputProfilesResponse) {
+        outputProfiles = response.profiles
+        selectedProfileID = response.selectedId
+        profilesFilePath = response.path
+        profileLoadWarnings = response.warnings
+    }
+
+    func loadOutputProfiles() async {
+        do {
+            let response: OutputProfilesResponse = try await bridge.send(method: "output_profiles")
+            apply(response)
+        } catch {
+            profileLoadWarnings = ["Couldn't load output profiles: \(error.localizedDescription)"]
+        }
+    }
+
+    /// Choose the profile renders use. Saved right away; at preflight the
+    /// codec, size estimate and disk-space check are refreshed in place.
+    func selectProfile(_ id: String) async {
+        guard id != selectedProfileID, outputProfiles.contains(where: { $0.id == id }) else { return }
+        selectedProfileID = id
+        do {
+            let response: OutputProfilesResponse = try await bridge.send(
+                method: "save_output_profiles",
+                params: ["profiles": userProfiles.map { $0.bridgeObject() }, "selected_id": id]
+            )
+            apply(response)
+        } catch {
+            profileLoadWarnings = ["Couldn't save the profile choice: \(error.localizedDescription)"]
+        }
+        await refreshProfileCheck()
+    }
+
+    /// Save the user's profiles and choose `selecting`. Throws the bridge's
+    /// validation message so the editor can show it; nothing is saved then.
+    func saveUserProfiles(_ profiles: [OutputProfile], selecting: String) async throws {
+        let response: OutputProfilesResponse = try await bridge.send(
+            method: "save_output_profiles",
+            params: ["profiles": profiles.map { $0.bridgeObject() }, "selected_id": selecting]
+        )
+        apply(response)
+        await refreshProfileCheck()
+    }
+
+    /// Ask Resolve which formats and codecs it can render (profile editor).
+    func loadRenderOptions() async {
+        guard !isLoadingRenderOptions else { return }
+        isLoadingRenderOptions = true
+        defer { isLoadingRenderOptions = false }
+        do {
+            let response: RenderOptionsResponse = try await bridge.send(method: "render_options")
+            renderOptions = response.formats
+            renderOptionsError = nil
+        } catch {
+            renderOptionsError = error.localizedDescription
+        }
+    }
+
+    /// Re-check the selected profile against Resolve and redo the size estimate
+    /// and disk-space check, without re-running preflight (which touches files).
+    func refreshProfileCheck() async {
+        guard step == .preflightResults, preflightResult != nil else { return }
+        isCheckingProfile = true
+        defer { isCheckingProfile = false }
+        var params: [String: Any] = [:]
+        addProfileParam(to: &params)
+        do {
+            let response: ProfileCheckResponse = try await bridge.send(
+                method: "check_output_profile", params: params
+            )
+            preflightResult?.profileCheck = response.profileCheck
+            preflightResult?.spaceError = response.spaceError
+            if let estimate = response.estimatedSizeGb {
+                preflightResult?.estimatedSizeGb = estimate
+            }
+            validateCustomOutput()
+        } catch {
+            preflightResult?.profileCheck = ProfileCheck(
+                status: "error",
+                message: "Couldn't check the output profile: \(error.localizedDescription)",
+                profileId: selectedProfileID, profileName: selectedProfile?.name,
+                formatLabel: nil, codecLabel: nil, fileExtension: nil, summary: nil
+            )
+        }
+    }
+
     // MARK: - Output Validation
 
     func validateCustomOutput() {
@@ -824,7 +992,8 @@ final class AppState {
 
     /// Whether the render button should be enabled
     var canStartRender: Bool {
-        guard preflightResult?.passed == true else { return false }
+        guard preflightResult?.isReady == true, !isCheckingProfile else { return false }
+        if preflightResult?.clipsToRender == 0 { return false }  // nothing left to render
         if outputMode == "custom_root" {
             return customOutputPath != nil && customOutputError == nil
         }

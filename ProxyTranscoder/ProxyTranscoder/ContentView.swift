@@ -30,5 +30,9 @@ struct ContentView: View {
                 }
             }
         }
+        .sheet(isPresented: Bindable(appState).showProfilesEditor) {
+            OutputProfilesEditor()
+                .environment(appState)
+        }
     }
 }

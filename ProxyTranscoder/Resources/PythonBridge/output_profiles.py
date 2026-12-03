@@ -1,0 +1,805 @@
+"""
+Output profiles: the format, codec, bitrate and size proxies are rendered with.
+
+A profile is plain data, one flat JSON object. Built-in profiles live here,
+user profiles live in a JSON file (`profiles_path()`), and the Swift editor
+builds new ones from the codec list Resolve itself reports.
+
+Flexibility comes from asking Resolve instead of hard-coding it. Format and
+codec ids are whatever `GetRenderFormats()` / `GetRenderCodecs()` return on
+this machine, matched tolerantly (id or description, ignoring case and
+punctuation). A codec a future Resolve adds works without code changes, and a
+codec this machine lacks is caught at preflight instead of Resolve quietly
+rendering with whatever the loaded preset had.
+
+What a profile can NOT change, because Premiere relinking and our post-render
+verification depend on it: one file per source clip named with the source
+stem, unique filenames off, the source frame rate, and the source aspect
+ratio (resolution only scales down evenly).
+
+No Resolve import here: functions that talk to Resolve take the project
+object, so everything is testable with a fake.
+"""
+
+import json
+import logging
+import os
+import re
+import tempfile
+import uuid
+from dataclasses import asdict, dataclass, replace
+from datetime import datetime
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
+
+log = logging.getLogger("output_profiles")
+
+PROFILES_FILE_VERSION = 1
+DEFAULT_PROFILE_ID = "builtin.h264-auto"
+BUILTIN_PREFIX = "builtin."
+
+
+class ProfileError(ValueError):
+    """The profile is invalid, or this Resolve can't render it."""
+
+
+class ProfileUnverifiable(RuntimeError):
+    """Resolve didn't report its formats/codecs, so the profile can't be checked."""
+
+
+def _norm(value) -> str:
+    """Lowercase alphanumerics only: 'Apple ProRes 422 Proxy' -> 'appleprores422proxy'."""
+    return re.sub(r"[^a-z0-9]", "", str(value or "").casefold())
+
+
+# ---------------------------------------------------------------------------
+# Containers
+# ---------------------------------------------------------------------------
+
+# Containers a proxy may be written in. Each writes ONE file per clip whose stem
+# is the source stem. Left out on purpose: image sequences (a file per frame),
+# MXF OP-Atom (a file per track, suffixed _V01/_A01), MKV (Premiere can't
+# import it). Matching uses the normalized Resolve id OR label, because Resolve
+# ids aren't file extensions (e.g. 'mxf_op1a').
+@dataclass(frozen=True)
+class _Container:
+    key: str            # canonical key used in built-ins and by default
+    label: str
+    extension: str      # what Resolve writes, which detection/verification look for
+    aliases: Tuple[str, ...]
+    network_optimization: bool  # Resolve's "NetworkOptimization" (moov atom first)
+
+
+_CONTAINERS = (
+    _Container("mov", "QuickTime", ".mov", ("mov", "quicktime"), True),
+    _Container("mp4", "MP4", ".mp4", ("mp4", "mpeg4"), True),
+    _Container("mxf_op1a", "MXF OP1A", ".mxf", ("mxfop1a",), False),
+)
+
+# Every extension a proxy can have, whatever profile made it. Existing-proxy
+# detection and cleanup use the union so switching profiles never makes a card
+# that is already proxied look un-proxied.
+PROXY_OUTPUT_EXTENSIONS = frozenset(c.extension for c in _CONTAINERS)
+
+
+def _container_for(format_id: str, format_label: str = "") -> Optional[_Container]:
+    if "atom" in _norm(format_id) or "atom" in _norm(format_label):
+        return None
+    keys = {_norm(format_id), _norm(format_label)} - {""}
+    for c in _CONTAINERS:
+        if keys & set(c.aliases):
+            return c
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Codec families
+# ---------------------------------------------------------------------------
+
+LONG_GOP_FAMILIES = frozenset({"h264", "h265"})
+
+
+def codec_family(codec_id: str, codec_label: str = "") -> str:
+    """'h264' | 'h265' | 'prores' | 'dnxhr' | 'dnxhd' | 'other'.
+
+    Only long-GOP codecs (H.264/H.265) take a bitrate. ProRes and DNx are
+    fixed-rate: their data rate comes from the flavour and the frame size.
+    """
+    s = f"{codec_id} {codec_label}".casefold()
+    if "prores" in s:
+        return "prores"
+    if "dnxhr" in s:
+        return "dnxhr"
+    if "dnxhd" in s:
+        return "dnxhd"
+    if "intra" in s:
+        return "other"   # AVC-Intra, XAVC Intra, FFV1 Intra: fixed-rate classes
+    if re.search(r"h\.?\s?265|hevc", s):
+        return "h265"
+    if re.search(r"h\.?\s?264|\bavc\b", s):
+        return "h264"
+    return "other"
+
+
+# ---------------------------------------------------------------------------
+# Profile
+# ---------------------------------------------------------------------------
+
+# No "quality" mode: Resolve 21.2 refuses every VideoQuality word (Least..Best)
+# for H.264/H.265 (checked live 2026-11-10); only 0 and kbps are accepted.
+BITRATE_MODES = ("auto", "fixed")
+ENCODING_PROFILES = {
+    "h264": ("Baseline", "Main", "High"),
+    "h265": ("Main", "Main10"),
+}
+RESOLUTIONS = {"source": 1, "half": 2, "quarter": 4}
+AUDIO_CODECS = ("auto", "aac", "lpcm")
+MIN_KBPS = 500
+MAX_KBPS = 400_000
+
+_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_RESOLVE_TOKEN_RE = re.compile(r"^[A-Za-z0-9 _.+-]{1,64}$")
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+@dataclass(frozen=True)
+class OutputProfile:
+    id: str
+    name: str
+    format: str                 # Resolve render format id, e.g. "mov"
+    codec: str                  # Resolve render codec id, e.g. "H264"
+    codec_label: str = ""       # Resolve's description ("H.264"); a fallback match
+    bitrate_mode: str = "auto"  # auto (resolution/fps ladder) | fixed
+    bitrate_kbps: int = 0       # fixed mode
+    encoding_profile: str = ""  # H.264/H.265 only; "" = Resolve's default
+    resolution: str = "source"  # source | half | quarter (aspect always kept)
+    audio_codec: str = "auto"   # auto | aac | lpcm
+    builtin: bool = False
+
+    @property
+    def family(self) -> str:
+        return codec_family(self.codec, self.codec_label)
+
+    @property
+    def container(self) -> _Container:
+        c = _container_for(self.format)
+        assert c is not None, self.format  # normalize_profile guarantees it
+        return c
+
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        # Derived, output-only: lets the UI show the right controls offline.
+        d["family"] = self.family
+        d["extension"] = self.container.extension
+        d["summary"] = describe(self)
+        return d
+
+
+def _clean_text(value, field_name: str, max_len: int, required: bool = True) -> str:
+    text = re.sub(r"\s+", " ", str(value or ""))   # tabs/newlines become spaces
+    text = _CONTROL_RE.sub("", text).strip()[:max_len].strip()
+    if required and not text:
+        raise ProfileError(f"Profile {field_name} is empty.")
+    return text
+
+
+def normalize_profile(data: dict, *, builtin: bool = False) -> OutputProfile:
+    """Validate an untrusted profile dict (from the Swift app or the profiles
+    file) and return an OutputProfile. Raises ProfileError with a message fit
+    to show the user. Derived keys (family, extension, summary) are ignored."""
+    if not isinstance(data, dict):
+        raise ProfileError("Profile must be an object.")
+
+    pid = str(data.get("id") or "").strip()
+    if not pid:
+        pid = f"user.{uuid.uuid4().hex[:8]}"
+    if not _ID_RE.match(pid):
+        raise ProfileError(f"Profile id {pid!r} has characters that aren't allowed.")
+    if pid.startswith(BUILTIN_PREFIX) != builtin:
+        raise ProfileError(
+            f"Profile id {pid!r}: ids starting with '{BUILTIN_PREFIX}' are reserved "
+            "for built-in profiles.")
+
+    name = _clean_text(data.get("name"), "name", 60)
+
+    fmt = str(data.get("format") or "").strip()
+    if not _RESOLVE_TOKEN_RE.match(fmt):
+        raise ProfileError(f"{name}: format is missing or invalid.")
+    container = _container_for(fmt)
+    if container is None:
+        allowed = ", ".join(c.label for c in _CONTAINERS)
+        raise ProfileError(
+            f"{name}: {fmt!r} can't hold proxies. Use {allowed} "
+            "(one file per clip, named after the source).")
+
+    codec = str(data.get("codec") or "").strip()
+    if not _RESOLVE_TOKEN_RE.match(codec):
+        raise ProfileError(f"{name}: codec is missing or invalid.")
+    codec_label = _clean_text(data.get("codec_label"), "codec label", 64, required=False)
+    family = codec_family(codec, codec_label)
+
+    mode = str(data.get("bitrate_mode") or "auto")
+    if mode not in BITRATE_MODES:
+        raise ProfileError(f"{name}: bitrate mode {mode!r} isn't one of {', '.join(BITRATE_MODES)}.")
+    kbps = 0
+    if mode == "fixed":
+        try:
+            kbps = int(data.get("bitrate_kbps") or 0)
+        except (TypeError, ValueError):
+            kbps = 0
+        if not MIN_KBPS <= kbps <= MAX_KBPS:
+            raise ProfileError(
+                f"{name}: bitrate must be between {MIN_KBPS:,} and {MAX_KBPS:,} kbps.")
+
+    enc = str(data.get("encoding_profile") or "")
+    if enc:
+        allowed_enc = ENCODING_PROFILES.get(family, ())
+        if enc not in allowed_enc:
+            raise ProfileError(
+                f"{name}: encoding profile {enc!r} doesn't apply to this codec.")
+
+    resolution = str(data.get("resolution") or "source")
+    if resolution not in RESOLUTIONS:
+        raise ProfileError(f"{name}: resolution must be source, half or quarter.")
+
+    audio = str(data.get("audio_codec") or "auto")
+    if audio not in AUDIO_CODECS:
+        raise ProfileError(f"{name}: audio must be auto, aac or lpcm.")
+    if audio == "aac" and container.key == "mxf_op1a":
+        raise ProfileError(f"{name}: MXF proxies need PCM audio, not AAC.")
+
+    return OutputProfile(
+        id=pid, name=name, format=fmt, codec=codec, codec_label=codec_label,
+        bitrate_mode=mode, bitrate_kbps=kbps,
+        encoding_profile=enc, resolution=resolution, audio_codec=audio,
+        builtin=builtin,
+    )
+
+
+# Built-ins. Codec ids are the ones Resolve 21.2 reports (checked live on the
+# Mac Studio, 2026-11-10); codec_label is the description it shows, so the
+# tolerant matcher still finds the codec if a future Resolve renames the id.
+# The first one reproduces the app's original hard-coded settings exactly.
+_BUILTIN_SPECS = (
+    dict(id="builtin.h264-auto", name="H.264 (auto bitrate)",
+         format="mov", codec="H264", codec_label="H.264"),
+    dict(id="builtin.h265-auto", name="H.265 (auto bitrate)",
+         format="mov", codec="H265", codec_label="H.265"),
+    dict(id="builtin.prores-proxy", name="ProRes 422 Proxy",
+         format="mov", codec="ProRes422P", codec_label="Apple ProRes 422 Proxy"),
+    dict(id="builtin.prores-lt", name="ProRes 422 LT",
+         format="mov", codec="ProRes422LT", codec_label="Apple ProRes 422 LT"),
+)
+
+BUILTIN_PROFILES: Tuple[OutputProfile, ...] = tuple(
+    normalize_profile(s, builtin=True) for s in _BUILTIN_SPECS)
+_BUILTIN_BY_ID = {p.id: p for p in BUILTIN_PROFILES}
+
+
+def default_profile() -> OutputProfile:
+    return _BUILTIN_BY_ID[DEFAULT_PROFILE_ID]
+
+
+def profile_from_param(value: Union[None, str, dict],
+                       path: Optional[Path] = None) -> OutputProfile:
+    """Turn a bridge `output_profile` param into a profile.
+
+    None -> the default (the app's original H.264 behaviour). A string is an id
+    looked up among built-ins and saved profiles. A dict is a full profile; a
+    built-in id always resolves to the built-in definition so a caller can't
+    redefine one."""
+    if value is None or value == "":
+        return default_profile()
+    if isinstance(value, str):
+        if value in _BUILTIN_BY_ID:
+            return _BUILTIN_BY_ID[value]
+        for p in _load_user_profiles(path)[0]:
+            if p.id == value:
+                return p
+        raise ProfileError(f"No output profile with id {value!r}.")
+    if isinstance(value, dict):
+        pid = str(value.get("id") or "")
+        if pid in _BUILTIN_BY_ID:
+            return _BUILTIN_BY_ID[pid]
+        return normalize_profile(value)
+    raise ProfileError("output_profile must be an id or an object.")
+
+
+def with_fixed_bitrate(profile: OutputProfile, kbps: int) -> OutputProfile:
+    """Legacy `bitrate=` callers: a positive bitrate overrides an auto profile."""
+    if kbps > 0 and profile.bitrate_mode == "auto":
+        return replace(profile, bitrate_mode="fixed", bitrate_kbps=int(kbps))
+    return profile
+
+
+# ---------------------------------------------------------------------------
+# Derived settings
+# ---------------------------------------------------------------------------
+
+def auto_bitrate_kbps(width: int, height: int, fps: float) -> int:
+    """The original auto ladder: by frame size and frame rate."""
+    pixels = (width or 0) * (height or 0)
+    fps = fps or 0
+    if pixels <= 3840 * 2160 and fps <= 30:
+        return 8000
+    if pixels <= 3840 * 2160 and fps <= 60:
+        return 16000
+    if pixels > 3840 * 2160 and fps <= 30:
+        return 12000
+    return 20000
+
+
+def output_dimensions(profile: OutputProfile, width: int, height: int) -> Tuple[int, int]:
+    """Output frame size. Scaling keeps the aspect ratio and even dimensions,
+    which Premiere needs to attach a smaller proxy to its original."""
+    div = RESOLUTIONS[profile.resolution]
+    if div == 1 or not width or not height:
+        return int(width or 0), int(height or 0)
+
+    def even(v: float) -> int:
+        return max(2, int(round(v / 2.0)) * 2)
+
+    return even(width / div), even(height / div)
+
+
+def video_quality_value(profile: OutputProfile, family: str,
+                        out_w: int, out_h: int, fps: float) -> Optional[int]:
+    """Resolve's VideoQuality for this job, or None to leave it alone.
+
+    Fixed-rate codecs (ProRes/DNx) never get one: the flavour sets the rate."""
+    takes_rate = family in LONG_GOP_FAMILIES or family == "other"
+    if not takes_rate:
+        return None
+    if profile.bitrate_mode == "fixed":
+        return profile.bitrate_kbps
+    if family in LONG_GOP_FAMILIES:
+        return auto_bitrate_kbps(out_w, out_h, fps)
+    return None  # unknown codec on auto: Resolve's own default
+
+
+def audio_codec_value(profile: OutputProfile, family: str) -> Optional[str]:
+    """Resolve's AudioCodec, or None to keep Resolve's default for the codec
+    (PCM for ProRes/DNx/MXF). Auto = AAC alongside H.264/H.265 in MOV/MP4,
+    which is what the app always did."""
+    if profile.audio_codec in ("aac", "lpcm"):
+        return profile.audio_codec
+    if family in LONG_GOP_FAMILIES and profile.container.key in ("mov", "mp4"):
+        return "aac"
+    return None
+
+
+def describe(profile: OutputProfile, format_label: str = "", codec_label: str = "") -> str:
+    """One line for the UI and logs: 'QuickTime · H.264 · auto bitrate · source size'."""
+    parts = [format_label or profile.container.label,
+             codec_label or profile.codec_label or profile.codec]
+    fam = profile.family
+    if fam in LONG_GOP_FAMILIES or fam == "other":
+        if profile.bitrate_mode == "fixed":
+            parts.append(f"{profile.bitrate_kbps / 1000:g} Mbps")
+        elif fam in LONG_GOP_FAMILIES:
+            parts.append("auto bitrate")
+    if profile.encoding_profile:
+        parts.append(profile.encoding_profile)
+    parts.append({"source": "source size", "half": "half size",
+                  "quarter": "quarter size"}[profile.resolution])
+    audio = audio_codec_value(profile, fam)
+    parts.append({"aac": "AAC", "lpcm": "PCM", None: "PCM"}[audio])
+    return " · ".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Matching against what this Resolve offers
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class ResolvedProfile:
+    """A profile bound to the exact ids this Resolve accepts."""
+    profile: OutputProfile
+    format_id: str
+    format_label: str
+    codec_id: str
+    codec_label: str
+    extension: str
+    family: str
+    verified: bool      # False = Resolve couldn't be asked; ids are the profile's own
+
+    @property
+    def summary(self) -> str:
+        return describe(self.profile, self.format_label, self.codec_label)
+
+    def check_dict(self, status: str = "ok", message: Optional[str] = None) -> dict:
+        return {
+            "status": status,
+            "message": message,
+            "profile_id": self.profile.id,
+            "profile_name": self.profile.name,
+            "format_label": self.format_label,
+            "codec_label": self.codec_label,
+            "extension": self.extension,
+            "summary": self.summary,
+        }
+
+
+def static_resolution(profile: OutputProfile) -> ResolvedProfile:
+    """Bind a profile without asking Resolve (estimates, offline use)."""
+    c = profile.container
+    return ResolvedProfile(
+        profile=profile, format_id=profile.format, format_label=c.label,
+        codec_id=profile.codec, codec_label=profile.codec_label or profile.codec,
+        extension=c.extension, family=profile.family, verified=False,
+    )
+
+
+def _as_dict(value) -> Dict[str, str]:
+    if isinstance(value, dict):
+        return {str(k): str(v) for k, v in value.items()}
+    return {}
+
+
+def resolve_against(profile: OutputProfile, formats: Dict[str, str],
+                    get_codecs: Callable[[str], Dict[str, str]]) -> ResolvedProfile:
+    """Bind a profile to this Resolve's format/codec ids.
+
+    `formats` is GetRenderFormats() ({label: id}); `get_codecs(format_id)` is
+    GetRenderCodecs ({description: id}). Raises ProfileUnverifiable when Resolve
+    reports nothing, ProfileError when it lacks the format or codec."""
+    formats = _as_dict(formats)
+    if not formats:
+        raise ProfileUnverifiable("Resolve didn't report its render formats.")
+
+    want = profile.container
+    fmt_hit: Optional[Tuple[str, str]] = None
+    for label, fid in formats.items():
+        if _container_for(fid, label) is want:
+            exact = _norm(fid) == _norm(profile.format)
+            if fmt_hit is None or exact:
+                fmt_hit = (label, fid)
+            if exact:
+                break
+    if fmt_hit is None:
+        raise ProfileError(
+            f"{profile.name}: this Resolve can't render {want.label} files.")
+    fmt_label, fmt_id = fmt_hit
+
+    codecs = _as_dict(get_codecs(fmt_id))
+    if not codecs:
+        raise ProfileUnverifiable(f"Resolve didn't report codecs for {fmt_label}.")
+
+    wanted = {_norm(profile.codec), _norm(profile.codec_label)} - {""}
+    best: Optional[Tuple[int, str, str]] = None   # (rank, desc, id); lower rank wins
+    for desc, cid in codecs.items():
+        if cid == profile.codec:
+            rank = 0
+        elif _norm(cid) in wanted:
+            rank = 1
+        elif _norm(desc) in wanted:
+            rank = 2
+        else:
+            continue
+        if best is None or rank < best[0]:
+            best = (rank, desc, cid)
+    if best is None:
+        offered = ", ".join(sorted(codecs.keys(), key=str.casefold))
+        raise ProfileError(
+            f"{profile.name}: this Resolve doesn't offer "
+            f"{profile.codec_label or profile.codec} in {fmt_label}. "
+            f"It offers: {offered}.")
+    _, codec_desc, codec_id = best
+
+    return ResolvedProfile(
+        profile=profile, format_id=fmt_id, format_label=fmt_label,
+        codec_id=codec_id, codec_label=codec_desc,
+        extension=want.extension, family=codec_family(codec_id, codec_desc),
+        verified=True,
+    )
+
+
+def resolve_for_project(project, profile: OutputProfile) -> ResolvedProfile:
+    """resolve_against() using a live Resolve project's getters."""
+    try:
+        formats = project.GetRenderFormats()
+    except Exception as e:  # Resolve scripting raises odd things when busy
+        raise ProfileUnverifiable(f"Couldn't read render formats from Resolve: {e}")
+
+    def get_codecs(fid):
+        try:
+            return project.GetRenderCodecs(fid)
+        except Exception as e:
+            raise ProfileUnverifiable(f"Couldn't read codecs from Resolve: {e}")
+
+    return resolve_against(profile, formats, get_codecs)
+
+
+def check_profile(project, profile: OutputProfile) -> dict:
+    """Preflight check as a JSON-ready dict: status ok | unverified | error."""
+    if project is None:
+        r = static_resolution(profile)
+        return r.check_dict("unverified",
+                            "Couldn't reach a Resolve project to confirm the codec. "
+                            "It will be checked when the render starts.")
+    try:
+        return resolve_for_project(project, profile).check_dict("ok")
+    except ProfileUnverifiable as e:
+        return static_resolution(profile).check_dict(
+            "unverified", f"{e} The codec will be checked when the render starts.")
+    except ProfileError as e:
+        return static_resolution(profile).check_dict("error", str(e))
+
+
+def list_render_options(formats: Dict[str, str],
+                        get_codecs: Callable[[str], Dict[str, str]]) -> List[dict]:
+    """The formats a proxy may use, with the codecs this Resolve offers for
+    each, for the profile editor's pickers."""
+    out = []
+    for label, fid in _as_dict(formats).items():
+        c = _container_for(fid, label)
+        if c is None:
+            continue
+        try:
+            codecs = _as_dict(get_codecs(fid))
+        except Exception as e:
+            log.warning("GetRenderCodecs(%r) failed: %s", fid, e)
+            codecs = {}
+        out.append({
+            "id": fid,
+            "label": label,
+            "extension": c.extension,
+            "codecs": sorted(
+                ({"id": cid, "label": desc, "family": codec_family(cid, desc),
+                  "long_gop": codec_family(cid, desc) in LONG_GOP_FAMILIES}
+                 for desc, cid in codecs.items()),
+                key=lambda d: d["label"].casefold()),
+        })
+    out.sort(key=lambda d: [c.key for c in _CONTAINERS].index(
+        _container_for(d["id"], d["label"]).key))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Applying a profile to a Resolve render job
+# ---------------------------------------------------------------------------
+
+def apply_to_project(project, resolved: ResolvedProfile, *, width: int, height: int,
+                     fps: float, target_dir: str) -> Tuple[Optional[str], List[str]]:
+    """Set format, codec and render settings for one job.
+
+    Returns (error, warnings). An error means the job must NOT be queued:
+    Resolve didn't take the format/codec, so it would render something else.
+    Warnings are settings Resolve refused (audio codec, encoding profile,
+    bitrate); the job still renders, and post-render verification still
+    counts the output files in target_dir.
+    Call after loading the base preset, which resets these settings."""
+    profile = resolved.profile
+    warnings: List[str] = []
+
+    set_ok = bool(project.SetCurrentRenderFormatAndCodec(resolved.format_id, resolved.codec_id))
+    try:
+        current = project.GetCurrentRenderFormatAndCodec()
+    except Exception:
+        current = None
+    took = None
+    if isinstance(current, dict) and current.get("format") and current.get("codec"):
+        took = (_norm(current["format"]) in {_norm(resolved.format_id), _norm(resolved.format_label)}
+                and _norm(current["codec"]) in {_norm(resolved.codec_id), _norm(resolved.codec_label)})
+    if took is False or (took is None and not set_ok):
+        got = ""
+        if isinstance(current, dict):
+            got = f" (it's set to {current.get('format')} / {current.get('codec')})"
+        return (f"Resolve didn't accept {resolved.format_label} / {resolved.codec_label}"
+                f"{got}. Nothing was queued for this timeline."), warnings
+
+    out_w, out_h = output_dimensions(profile, width, height)
+    settings = {
+        "SelectAllFrames": True,
+        "TargetDir": target_dir,
+        "ExportVideo": True,
+        "ExportAudio": True,
+        "FormatWidth": out_w,
+        "FormatHeight": out_h,
+        "FrameRate": fps,
+        # MUST stay False: per-card proxy dirs prevent cross-card overwrite, and
+        # a uniquified name would break the exact-stem post-render check.
+        "UseUniqueFilenames": False,
+    }
+    if profile.container.network_optimization:
+        settings["NetworkOptimization"] = True
+    if not project.SetRenderSettings(settings):
+        warnings.append("Resolve reported a problem applying the render settings; "
+                        "check the output folder and frame size of this timeline.")
+
+    # The rest go one call each, so one refused value can't drop the others.
+    audio = audio_codec_value(profile, resolved.family)
+    if audio and not project.SetRenderSettings({"AudioCodec": audio}):
+        warnings.append(f"Resolve refused audio codec {audio}; it used its default.")
+
+    if profile.encoding_profile and resolved.family in LONG_GOP_FAMILIES:
+        if not project.SetRenderSettings({"EncodingProfile": profile.encoding_profile}):
+            warnings.append(f"Resolve refused encoding profile {profile.encoding_profile}.")
+
+    # Bitrate last, so nothing above (or the preset) overrides it.
+    vq = video_quality_value(profile, resolved.family, out_w, out_h, fps)
+    if vq is not None and not project.SetRenderSettings({"VideoQuality": vq}):
+        warnings.append(f"Resolve refused video quality {vq}; it used its default.")
+
+    return None, warnings
+
+
+# ---------------------------------------------------------------------------
+# Size estimate
+# ---------------------------------------------------------------------------
+
+# Published data rates in Mbps at 1920x1080, 29.97 fps (Apple ProRes white
+# paper; Avid DNxHR specs). Scaled by pixel count and frame rate.
+_INTRA_MBPS_1080P30 = (
+    # (family, flavour tokens checked in order, Mbps)
+    ("prores", "4444xq", 500), ("prores", "4444", 330), ("prores", "proxy", 45),
+    ("prores", "lt", 102), ("prores", "hq", 220), ("prores", "", 147),
+    ("dnxhr", "444", 440), ("dnxhr", "hqx", 220), ("dnxhr", "hq", 220),
+    ("dnxhr", "sq", 145), ("dnxhr", "lb", 45), ("dnxhr", "", 145),
+    ("dnxhd", "", 145),
+)
+_AAC_KBPS_PER_CH = 256
+_PCM_KBPS_PER_CH = 48 * 24        # 48 kHz x 24-bit
+_FALLBACK_CHANNELS = 4             # conservative when Resolve gave no channel count
+
+
+def video_kbps_estimate(resolved: ResolvedProfile, out_w: int, out_h: int, fps: float) -> float:
+    fam = resolved.family
+    if fam in ("prores", "dnxhr", "dnxhd"):
+        flavour = _norm(f"{resolved.codec_id} {resolved.codec_label}")
+        for f, token, mbps in _INTRA_MBPS_1080P30:
+            if f == fam and token in flavour:
+                scale = (out_w * out_h) / (1920 * 1080) * (fps / 29.97)
+                return mbps * 1000 * scale
+    vq = video_quality_value(resolved.profile, fam, out_w, out_h, fps)
+    if vq is not None:
+        return float(vq)
+    return float(auto_bitrate_kbps(out_w, out_h, fps))  # unknown codec on auto: ladder
+
+
+def estimate_output_gb(profile: OutputProfile, clips: Sequence,
+                       resolved: Optional[ResolvedProfile] = None) -> float:
+    """Estimated total proxy size in GB for these clips (MediaClip-like:
+    duration_sec, width, height, fps, audio_channels)."""
+    resolved = resolved or static_resolution(profile)
+    audio = audio_codec_value(profile, resolved.family)
+    per_ch = _AAC_KBPS_PER_CH if audio == "aac" else _PCM_KBPS_PER_CH
+    total_bits = 0.0
+    for c in clips:
+        dur = getattr(c, "duration_sec", None) or 0
+        if dur <= 0:
+            continue
+        w = getattr(c, "width", None) or 1920
+        h = getattr(c, "height", None) or 1080
+        fps = getattr(c, "fps", None) or 29.97
+        ch = getattr(c, "audio_channels", None) or _FALLBACK_CHANNELS
+        out_w, out_h = output_dimensions(profile, w, h)
+        kbps = video_kbps_estimate(resolved, out_w, out_h, fps) + per_ch * ch
+        total_bits += kbps * 1000 * dur
+    return total_bits / 8 / (1024 ** 3)
+
+
+# ---------------------------------------------------------------------------
+# Storage
+# ---------------------------------------------------------------------------
+
+def profiles_path() -> Path:
+    """User profiles file. A plain JSON file so the same set can be copied to
+    another machine. PROXY_TRANSCODER_PROFILES overrides it (tests)."""
+    override = os.environ.get("PROXY_TRANSCODER_PROFILES")
+    if override:
+        return Path(override)
+    return Path.home() / "Library" / "Application Support" / "ProxyTranscoder" / "output_profiles.json"
+
+
+def _load_user_profiles(path: Optional[Path] = None) -> Tuple[List[OutputProfile], str, List[str]]:
+    """(user profiles, selected id, warnings). Never raises: a bad file or a bad
+    entry is reported and skipped, and the built-ins still work."""
+    path = path or profiles_path()
+    warnings: List[str] = []
+    if not path.exists():
+        return [], DEFAULT_PROFILE_ID, warnings
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        return [], DEFAULT_PROFILE_ID, [f"Couldn't read {path.name}: {e}"]
+    if not isinstance(data, dict):
+        return [], DEFAULT_PROFILE_ID, [f"{path.name} isn't a profiles file."]
+
+    profiles: List[OutputProfile] = []
+    seen = set(_BUILTIN_BY_ID)
+    for raw in data.get("profiles") or []:
+        try:
+            p = normalize_profile(raw)
+        except ProfileError as e:
+            warnings.append(f"Skipped a saved profile: {e}")
+            continue
+        if p.id in seen:
+            warnings.append(f"Skipped a saved profile with a duplicate id ({p.id}).")
+            continue
+        seen.add(p.id)
+        profiles.append(p)
+
+    selected = str(data.get("selected_id") or DEFAULT_PROFILE_ID)
+    if selected not in seen:
+        selected = DEFAULT_PROFILE_ID
+    return profiles, selected, warnings
+
+
+def _listing(user: List[OutputProfile], selected: str, path: Path,
+             warnings: List[str]) -> dict:
+    return {
+        "profiles": [p.to_dict() for p in BUILTIN_PROFILES] + [p.to_dict() for p in user],
+        "selected_id": selected,
+        "default_id": DEFAULT_PROFILE_ID,
+        "path": str(path),
+        "warnings": warnings,
+    }
+
+
+def load_profiles(path: Optional[Path] = None) -> dict:
+    """Built-ins + saved profiles + the saved selection, JSON-ready."""
+    path = path or profiles_path()
+    user, selected, warnings = _load_user_profiles(path)
+    return _listing(user, selected, path, warnings)
+
+
+def _atomic_write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def save_profiles(user_profiles: Sequence[dict], selected_id: Optional[str] = None,
+                  path: Optional[Path] = None) -> dict:
+    """Validate and save the user's profiles (built-ins are never written).
+
+    All-or-nothing: one invalid profile raises ProfileError and nothing is
+    written. An unreadable existing file is moved aside rather than lost."""
+    path = path or profiles_path()
+    profiles: List[OutputProfile] = []
+    seen = set(_BUILTIN_BY_ID)
+    for raw in user_profiles or []:
+        if isinstance(raw, dict) and str(raw.get("id") or "") in _BUILTIN_BY_ID:
+            continue  # the app may echo built-ins back; they aren't saved
+        p = normalize_profile(raw)
+        if p.id in seen:
+            raise ProfileError(f"Two profiles share the id {p.id}.")
+        seen.add(p.id)
+        profiles.append(p)
+
+    selected = selected_id if selected_id in seen else DEFAULT_PROFILE_ID
+
+    if path.exists():
+        try:
+            json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            aside = path.with_name(
+                f"{path.name}.unreadable-{datetime.now().strftime('%Y%m%d-%H%M%S')}")
+            try:
+                os.replace(path, aside)
+                log.warning("Moved unreadable profiles file aside: %s", aside)
+            except OSError as e:
+                log.warning("Couldn't move unreadable profiles file aside: %s", e)
+
+    payload = {
+        "version": PROFILES_FILE_VERSION,
+        "selected_id": selected,
+        "profiles": [
+            {k: v for k, v in asdict(p).items() if k != "builtin"} for p in profiles
+        ],
+    }
+    _atomic_write_json(path, payload)
+    return _listing(profiles, selected, path, [])

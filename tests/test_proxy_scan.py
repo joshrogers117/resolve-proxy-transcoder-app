@@ -986,7 +986,12 @@ class UseUniqueFilenamesGuardTests(unittest.TestCase):
     is caught without a live Resolve."""
 
     def test_render_sets_use_unique_filenames_false(self):
-        src = inspect.getsource(engine.render_proxies)
+        # The render settings are applied by output_profiles.apply_to_project
+        # (whatever the profile); render_proxies must route through it.
+        import output_profiles
+        self.assertIn("_apply_output_profile(",
+                      inspect.getsource(engine.render_proxies))
+        src = inspect.getsource(output_profiles.apply_to_project)
         # The active render setting (key: value), tolerant of quote style/space.
         setting = re.search(
             r'["\']UseUniqueFilenames["\']\s*:\s*(True|False)', src)

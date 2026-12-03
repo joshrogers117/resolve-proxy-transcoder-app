@@ -76,6 +76,12 @@ except ImportError as e:
     log.error(f"Failed to import resolve_proxy_transcode: {e}")
     proxy_mod = None
 
+try:
+    profiles_mod = importlib.import_module("output_profiles")
+except ImportError as e:
+    log.error(f"Failed to import output_profiles: {e}")
+    profiles_mod = None
+
 # Persistent state between commands
 _state = {
     "cards_raw": [],
@@ -206,6 +212,7 @@ def serialize_card(card):
         # Proxy status (Phase 3): "none", "partial", "complete"
         "proxy_status": getattr(card, "proxy_status", "none"),
         "proxy_folder": getattr(card, "proxy_folder", None),
+        "proxy_bad_count": getattr(card, "proxy_bad_count", 0),
         # Needs-review safety gate (Phase 0 — findings #1 #15 #16 #17 #23 #31)
         "needs_review": getattr(card, "needs_review", False),
         "review_reason": getattr(card, "review_reason", ""),
@@ -224,6 +231,10 @@ def serialize_card(card):
                 "fps": c.fps,
                 "audio_channels": c.audio_channels,
                 "codec": c.codec,
+                "duration_sec": c.duration_sec,
+                # "ok" | "bad" | "missing", and why a "bad" proxy is unusable
+                "proxy_state": getattr(c, "proxy_state", "missing"),
+                "proxy_problem": getattr(c, "proxy_problem", None),
             }
             for c in card.clips
         ],
@@ -241,6 +252,9 @@ def serialize_render_result(r):
         "output_clip_count": r.output_clip_count,
         "success": r.success,
         "error": r.error,
+        "warnings": list(getattr(r, "warnings", []) or []),
+        # Clips whose proxy is missing or failed verification ("file: problem").
+        "failed_clips": list(getattr(r, "failed_clips", []) or []),
     }
 
 
@@ -285,10 +299,50 @@ def handle_check_resolve(params):
         return {"connected": False, "version": None}
 
 
+def _current_project(resolve):
+    """Resolve's open project (for render-format queries), or None."""
+    if not resolve:
+        return None
+    try:
+        return resolve.GetProjectManager().GetCurrentProject()
+    except Exception as e:
+        log.warning(f"Could not get Resolve's current project: {e}")
+        return None
+
+
+def _profile_param(params):
+    """The output profile from params["output_profile"] (id, object, or absent
+    for the default H.264 profile). Raises ProfileError if it's invalid."""
+    if profiles_mod is None:
+        raise RuntimeError("output_profiles module not loaded")
+    return profiles_mod.profile_from_param(params.get("output_profile"))
+
+
+def _profile_check_and_estimate(profile, resolve):
+    """(profile_check, estimated_gb, space_error) for the cards preflight left
+    to render. Shared by preflight and check_output_profile."""
+    clips = [c for card in _state.get("cards_raw", []) for c in card.clips
+             if getattr(c, "proxy_state", "missing") != "ok"]
+    estimated = profiles_mod.estimate_output_gb(profile, clips)
+    available = _state.get("available_gb", 0.0)
+    space_error = proxy_mod.disk_space_error(estimated, available)
+    check = profiles_mod.check_profile(_current_project(resolve), profile)
+    return check, estimated, space_error
+
+
 def handle_preflight(params):
     """Run preflight checks. Requires Resolve connection to read clip properties."""
     if proxy_mod is None:
         raise RuntimeError("Transcode module not loaded")
+
+    # A bad profile doesn't stop preflight; it's reported as the profile check
+    # (and blocks the render) so the user can pick another one in place.
+    profile_error = None
+    try:
+        profile = _profile_param(params)
+    except profiles_mod.ProfileError as e:
+        profile_error = str(e)
+        profile = profiles_mod.default_profile()
 
     cards = _state.get("cards_raw", [])
     if not cards:
@@ -376,11 +430,22 @@ def handle_preflight(params):
 
     # Run preflight
     source_path = str(Path(cards[0].card_folder).parent)
-    bitrate = 8000  # default for estimation
     pf = run_preflight_checks(
-        cards, output_path, source_path, bitrate,
+        cards, output_path, source_path, 0,
         output_mode=output_mode, output_base=output_base,
+        profile=profile,
     )
+    # run_preflight_checks only reads: every card stays in cards_raw, each clip
+    # carrying proxy_state ("ok" ones won't render). Remember the free space so
+    # check_output_profile can redo the estimate without a full preflight.
+    _state["available_gb"] = pf.disk_space_available_gb
+    _state["preflight_done"] = True
+
+    profile_check = profiles_mod.check_profile(_current_project(resolve), profile)
+    if profile_error:
+        profile_check["status"] = "error"
+        profile_check["message"] = profile_error
+    general_errors = [e for e in pf.errors if e != pf.space_error]
 
     # Build camera summary — always use the friendly model label so generic
     # ecosystem codes ("Canon_MXF", "Sony", "ARRI") never reach the UI.
@@ -393,10 +458,18 @@ def handle_preflight(params):
         camera_summary[cam] = camera_summary.get(cam, 0) + count
 
     return {
-        "passed": pf.ok,
+        # `errors` excludes the disk-space error and the profile check; both
+        # depend on the output profile and are reported on their own so the
+        # app can refresh them when the profile changes (check_output_profile).
+        "passed": (not general_errors and not pf.space_error
+                   and profile_check["status"] != "error"),
         "warnings": pf.warnings,
-        "errors": pf.errors,
+        "errors": general_errors,
+        "space_error": pf.space_error,
+        "profile_check": profile_check,
         "total_clips": total_clips,
+        "clips_to_render": pf.clips_to_render,
+        "clips_proxied": pf.clips_proxied,
         "total_cards": len(cards),
         "estimated_size_gb": round(pf.disk_space_needed_gb, 2),
         "available_size_gb": round(pf.disk_space_available_gb, 2),
@@ -442,17 +515,39 @@ def handle_render(params, req_id):
         if not resolve:
             raise ConnectionError("Cannot connect to DaVinci Resolve. Is it running?")
 
-        # Build timeline specs
-        specs = build_timeline_specs(cards)
-        if not specs:
-            raise ValueError("No timeline specs could be built from scanned cards")
+        output_mode = params.get("output_mode", "sibling")
+        # Same base preflight used, so render detects/writes the same folders.
+        output_base = params.get("output_base", "")
+        if output_mode == "custom_root" and not output_base:
+            output_base = output_path
+        # Parse the profile before anything touches files.
+        profile = _profile_param(params)
 
+        # Resume: re-detect proxies now, replace only unusable ones, and build
+        # timelines from the clips that still need a proxy.
+        source_path = str(Path(cards[0].card_folder).parent)
+        plan = proxy_mod.prepare_render(cards, source_path, output_mode, output_base)
+        specs = plan.specs
+        if not specs:
+            return {
+                "results": [],
+                "profile_name": profile.name,
+                "profile_summary": profiles_mod.describe(profile),
+                "total_rendered": 0,
+                "total_failed": 0,
+                "clips_already_done": plan.clips_already_done,
+                "unusable_removed": plan.unusable_removed,
+            }
+
+        done_note = (f", {plan.clips_already_done} already done"
+                     if plan.clips_already_done else "")
         # Send initial progress
         _write_json({
             "id": req_id,
             "progress": {
                 "pct": 0,
-                "message": f"Starting render: {len(specs)} timeline(s)",
+                "message": (f"Starting render: {plan.clips_to_render} clips in "
+                            f"{len(specs)} timeline(s){done_note}"),
                 "timelines": [
                     {
                         "name": s.timeline_name,
@@ -480,12 +575,12 @@ def handle_render(params, req_id):
             })
 
         # Render — pass output_mode for alternate destination support
-        output_mode = params.get("output_mode", "sibling")
         results = render_proxies(
             resolve, specs, output_path,
             auto_render=True,
             progress_callback=progress_callback,
             output_mode=output_mode,
+            profile=profile,
         )
 
         # Results already have post-render cleanup applied by render_proxies()
@@ -497,8 +592,12 @@ def handle_render(params, req_id):
 
         return {
             "results": [serialize_render_result(r) for r in results],
+            "profile_name": profile.name,
+            "profile_summary": profiles_mod.describe(profile),
             "total_rendered": total_rendered,
             "total_failed": total_failed,
+            "clips_already_done": plan.clips_already_done,
+            "unusable_removed": plan.unusable_removed,
         }
     finally:
         _streaming_active.clear()
@@ -697,6 +796,68 @@ def handle_detect_reorg_log(params):
     return {"found": False}
 
 
+def handle_check_output_profile(params):
+    """Re-check a different output profile after preflight, without redoing it:
+    the codec against this Resolve, plus the size estimate and disk-space
+    check for the cards preflight left to render. Touches no files."""
+    if proxy_mod is None or profiles_mod is None:
+        raise RuntimeError("Transcode module not loaded")
+    if not _state.get("preflight_done"):
+        raise ValueError("Run preflight first.")
+    try:
+        profile = _profile_param(params)
+    except profiles_mod.ProfileError as e:
+        return {
+            "profile_check": {"status": "error", "message": str(e)},
+            "estimated_size_gb": None,
+            "space_error": None,
+        }
+    resolve = _state.get("resolve")
+    if not resolve:
+        setup_resolve_env()
+        resolve = connect_to_resolve()
+        _state["resolve"] = resolve
+    check, estimated, space_error = _profile_check_and_estimate(profile, resolve)
+    return {
+        "profile_check": check,
+        "estimated_size_gb": round(estimated, 2),
+        "space_error": space_error,
+    }
+
+
+def handle_output_profiles(params):
+    """Built-in + saved output profiles and the saved selection."""
+    if profiles_mod is None:
+        raise RuntimeError("output_profiles module not loaded")
+    return profiles_mod.load_profiles()
+
+
+def handle_save_output_profiles(params):
+    """Save the user's profiles (all-or-nothing) and the selected id."""
+    if profiles_mod is None:
+        raise RuntimeError("output_profiles module not loaded")
+    return profiles_mod.save_profiles(
+        params.get("profiles") or [], params.get("selected_id"))
+
+
+def handle_render_options(params):
+    """Formats a proxy may use and the codecs this Resolve offers for each,
+    straight from Resolve, for the profile editor."""
+    if proxy_mod is None or profiles_mod is None:
+        raise RuntimeError("Transcode module not loaded")
+    setup_resolve_env()
+    resolve = connect_to_resolve()
+    if not resolve:
+        raise ConnectionError("Open DaVinci Resolve to list its codecs.")
+    _state["resolve"] = resolve
+    project = _current_project(resolve)
+    if project is None:
+        raise ConnectionError("Open a project in DaVinci Resolve to list its codecs.")
+    formats = profiles_mod.list_render_options(
+        project.GetRenderFormats(), project.GetRenderCodecs)
+    return {"formats": formats, "resolve_version": resolve.GetVersionString()}
+
+
 def handle_cancel(params):
     """Signal render and reorganize cancellation.
 
@@ -726,6 +887,10 @@ METHODS = {
     "detect_job_name": handle_detect_job_name,
     "detect_reorg_log": handle_detect_reorg_log,
     "reorganize_plan": handle_reorganize_plan,
+    "check_output_profile": handle_check_output_profile,
+    "output_profiles": handle_output_profiles,
+    "save_output_profiles": handle_save_output_profiles,
+    "render_options": handle_render_options,
 }
 
 # Methods that can be handled while a render is in progress (thread-safe)

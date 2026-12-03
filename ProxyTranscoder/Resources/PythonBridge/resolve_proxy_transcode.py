@@ -56,6 +56,24 @@ from detectors import (
     in_camera_proxy_source_stem,
 )
 
+# Render format / codec / bitrate profiles (see output_profiles.py)
+from output_profiles import (
+    PROXY_OUTPUT_EXTENSIONS,
+    OutputProfile,
+    ProfileError,
+    ProfileUnverifiable,
+    apply_to_project as _apply_output_profile,
+    auto_bitrate_kbps,
+    default_profile,
+    estimate_output_gb,
+    resolve_for_project as _resolve_profile_for_project,
+    static_resolution as _static_profile_resolution,
+    with_fixed_bitrate,
+)
+
+# Is a proxy file finished, and how long is it? (see proxy_verify.py)
+from proxy_verify import probe_proxy, duration_matches
+
 # ============================================================================
 # LOGGING
 # ============================================================================
@@ -238,6 +256,12 @@ class MediaClip:
     codec: Optional[str] = None
     duration_sec: Optional[float] = None
     is_phantom: bool = False
+    # Existing-proxy state for this clip, set by _detect_existing_proxies:
+    # "ok" (a finished proxy of the right length), "bad" (a same-name file
+    # that's unfinished, too short, too small or stale; replaced at render
+    # start) or "missing". Only clips that aren't "ok" are rendered.
+    proxy_state: str = "missing"
+    proxy_problem: Optional[str] = None
 
 
 @dataclass
@@ -249,7 +273,8 @@ class CardInfo:
     card_folder: str       # path to the card folder
     clips: List[MediaClip] = field(default_factory=list)
     already_proxied: bool = False   # True if all clips have existing proxies
-    proxied_count: int = 0          # Number of clips with existing proxies
+    proxied_count: int = 0          # Number of clips with a usable proxy
+    proxy_bad_count: int = 0        # Clips whose same-name proxy is unusable
     # Detection evidence aggregated from clips
     detection: Optional[CameraDetectionResult] = None
     # Card identity collision tracking (Phase 2)
@@ -305,6 +330,11 @@ class TimelineSpec:
     # set by _finalize_spec_proxy_dirs() at render time so render uses exactly
     # the directory detection/cleanup target.
     proxy_dir: str = ""
+    # True when proxy_dir came from prepare_render(), i.e. from the card's own
+    # derive_proxy_dir() over the FULL card set for the chosen mode. Render
+    # then keeps it: re-deciding subfolders from only the clips being
+    # rendered could drop a subfolder and write into another card's folder.
+    proxy_dir_final: bool = False
 
     @property
     def timeline_name(self) -> str:
@@ -317,19 +347,7 @@ class TimelineSpec:
     @property
     def suggested_bitrate(self) -> int:
         """Auto-suggest bitrate based on resolution and frame rate."""
-        pixels = self.width * self.height
-        # UHD or below at ≤30fps → 8000
-        if pixels <= 3840 * 2160 and self.fps <= 30:
-            return 8000
-        # UHD at 48-60fps → 16000
-        elif pixels <= 3840 * 2160 and self.fps <= 60:
-            return 16000
-        # >UHD at ≤30fps → 12000
-        elif pixels > 3840 * 2160 and self.fps <= 30:
-            return 12000
-        # >UHD at >30fps → 20000
-        else:
-            return 20000
+        return auto_bitrate_kbps(self.width, self.height, self.fps)
 
 
 @dataclass
@@ -345,7 +363,19 @@ class RenderResult:
     error: Optional[str] = None
     duration_sec: float = 0
     xml_files_cleaned: int = 0
+    # Render settings Resolve refused for this job (audio codec, bitrate...).
+    # The job still rendered; these are surfaced so it isn't silent.
+    warnings: List[str] = field(default_factory=list)
+    # Clips whose proxy is missing or failed verification after the render,
+    # as "filename: problem". The next run renders exactly these again.
+    failed_clips: List[str] = field(default_factory=list)
     _expected_stems: Optional[set] = field(default=None, repr=False)
+    # The clips this job rendered; post-render verification checks each one's
+    # proxy (finished container, right length).
+    _expected_clips: Optional[List["MediaClip"]] = field(default=None, repr=False)
+    # Extension(s) this job's profile writes. Post-render verification counts
+    # only these, so a leftover file from another profile can't pass as output.
+    _output_extensions: Optional[frozenset] = field(default=None, repr=False)
 
 
 # ============================================================================
@@ -965,93 +995,130 @@ def _clip_mtime(clip: MediaClip) -> Optional[float]:
         return None
 
 
+def _proxy_problem(path: Path, clip: MediaClip, size: Optional[int] = None,
+                   mtime: Optional[float] = None, check_mtime: bool = True) -> Optional[str]:
+    """Why this proxy file can't stand in for `clip`, or None if it can.
+
+    In order: non-trivial size (#48 #77), not genuinely older than its source
+    (HOLE 5, with camera clock skew tolerance), a finished container
+    (proxy_verify: QuickTime moov/mdat/video track, MXF footer), and, when the
+    source length is known (after preflight), the same length. Problems read
+    after the file name: "A001C003.mov is cut short: ..."."""
+    try:
+        if size is None or mtime is None:
+            st = path.stat()
+            size, mtime = st.st_size, st.st_mtime
+    except OSError as e:
+        return f"couldn't be read ({e.strerror or e})"
+    if size < _MIN_PROXY_BYTES:
+        return f"is only {size:,} bytes"
+    if check_mtime:
+        # Provenance: a real proxy is rendered after the source exists, so its
+        # mtime must be >= the source's, modulo camera clock skew
+        # (_PROXY_MTIME_SKEW_TOLERANCE_SEC). A source mtime in the FUTURE is
+        # provably from an unreliable clock, so the comparison is skipped. If
+        # the source mtime can't be read, the other checks still apply.
+        src_mtime = _clip_mtime(clip)
+        if (src_mtime is not None
+                and src_mtime - mtime > _PROXY_MTIME_SKEW_TOLERANCE_SEC
+                and src_mtime <= time.time()):
+            return "is older than its source clip"
+    probe = probe_proxy(path)
+    if not probe.complete:
+        return probe.problem or "isn't a finished proxy"
+    if not duration_matches(probe.duration_sec, clip.duration_sec, clip.fps):
+        return (f"is {probe.duration_sec:.1f} s long but the source is "
+                f"{clip.duration_sec:.1f} s")
+    return None
+
+
+def _proxy_files_by_stem(proxy_folder: Path) -> Dict[str, List[Tuple[Path, int, float]]]:
+    """stem -> [(path, size, mtime)] for every proxy-type file in a folder.
+    A stem can have several files (e.g. .mov from one profile, .mxf from
+    another); a clip is covered if any of them is usable."""
+    out: Dict[str, List[Tuple[Path, int, float]]] = defaultdict(list)
+    try:
+        entries = list(proxy_folder.iterdir())
+    except OSError:
+        return out
+    for f in entries:
+        try:
+            if not f.is_file() or f.suffix.lower() not in PROXY_OUTPUT_EXTENSIONS:
+                continue
+            st = f.stat()
+            out[f.stem].append((f, st.st_size, st.st_mtime))
+        except OSError:
+            out[f.stem].append((f, 0, 0.0))
+    return out
+
+
 def _detect_existing_proxies(cards: List[CardInfo], scan_dir: Path,
                              output_mode: str = "sibling",
                              output_base: str = ""):
     """
-    Card-scoped proxy detection, for the ACTUAL chosen output_mode/output_base.
+    Card-scoped, per-clip proxy detection for the ACTUAL chosen
+    output_mode/output_base.
 
-    For each card, finds the corresponding _Proxy folder and checks how many
-    clips already have a *usable* proxy file. Sets proxy_status:
-    - "complete": every clip has a usable proxy → skip this card
-    - "partial": some clips have proxies → will clean & re-render all
+    Every clip gets `proxy_state`: "ok" (a usable proxy), "bad" (a same-name
+    file that isn't usable: see `_proxy_problem`, reason in `proxy_problem`)
+    or "missing". Each card gets:
+    - "complete": every clip is ok → nothing to render for this card
+    - "partial": some clips have a proxy file (usable or not) → only the clips
+      that aren't ok are rendered; bad files are replaced at render start
     - "none": no proxies found
+    plus `proxied_count` (ok clips) and `proxy_bad_count`.
 
-    The proxy folder is derived from `derive_proxy_dir(card, output_mode,
-    output_base)` — the SAME helper render and cleanup use, with the SAME mode
-    inputs — so detection, cleanup, and render can never disagree on the
-    directory (findings #49, HOLE 4). The folder is card/offload scoped so two
-    distinct cards never share one proxy folder (#24 #46).
+    The folder is `derive_proxy_dir(card, output_mode, output_base)`, the SAME
+    helper render and cleanup use with the same mode inputs, so they can never
+    disagree on the directory (findings #49, HOLE 4), and it's card/offload
+    scoped so two distinct cards never share one proxy folder (#24 #46).
 
-    "complete" is decided by more than a filename-stem coincidence (#48 #77 +
-    HOLE 5): a candidate proxy must (a) exist, (b) be non-trivially sized, AND
-    (c) be at least as new as its source clip (a real proxy is rendered AFTER
-    the source exists) — modulo bounded camera clock skew
-    (_PROXY_MTIME_SKEW_TOLERANCE_SEC), because camera-written source mtimes can
-    lead the machine clock by hours; source mtimes in the future are ignored as
-    provably unreliable. A stale/aborted/hand-placed same-name file (older than
-    the source by more than the skew bound) therefore cannot silently mark a
-    card complete and skip its footage.
-
-    Also maintains backward-compatible already_proxied/proxied_count fields.
+    Usable means more than a filename coincidence (#48 #77 + HOLE 5): a
+    non-trivial size, not older than the source beyond camera clock skew, a
+    finished container (a crashed or stopped render leaves a same-name file
+    that is big enough but has no QuickTime index / MXF footer), and, once
+    preflight has read the source length from Resolve, the same length.
+    Detection only reads; nothing is deleted here.
     """
     for card in cards:
+        card.proxy_status = "none"
+        card.proxied_count = 0
+        card.proxy_bad_count = 0
+        card.already_proxied = False
+        card.proxy_folder = None
+        for clip in card.clips:
+            clip.proxy_state = "missing"
+            clip.proxy_problem = None
+
         # Canonical, card-scoped proxy folder for the chosen mode. This is the
         # exact location render writes to and the only folder cleanup is ever
         # allowed to touch — never a shared label-only folder.
         proxy_folder = Path(derive_proxy_dir(card, output_mode, output_base))
         if not proxy_folder.exists():
             continue
-
-        # Collect proxy files (stem -> (size, mtime)) from this card's folder.
-        proxy_files: Dict[str, Tuple[int, float]] = {}
-        try:
-            for f in proxy_folder.iterdir():
-                if f.is_file() and f.suffix.lower() in ('.mov', '.mp4'):
-                    try:
-                        st = f.stat()
-                        proxy_files[f.stem] = (st.st_size, st.st_mtime)
-                    except OSError:
-                        proxy_files[f.stem] = (0, 0.0)
-        except OSError:
-            continue
-
+        proxy_files = _proxy_files_by_stem(proxy_folder)
         if not proxy_files:
             continue
 
-        # Count clips that have a usable proxy: a stem match AND a real proxy —
-        # non-trivially-sized AND not older than the source clip. A coincidental,
-        # zero-byte, or stale same-name file does not count toward "complete"
-        # (#48 #77 + HOLE 5).
-        matched = 0
-        usable = 0
         for clip in card.clips:
-            stems = _acceptable_proxy_stems(clip)
-            hit = stems & proxy_files.keys()
-            if hit:
-                matched += 1
-                src_mtime = _clip_mtime(clip)
-                for s in hit:
-                    size, p_mtime = proxy_files[s]
-                    if size < _MIN_PROXY_BYTES:
-                        continue
-                    # Provenance: a real proxy is rendered after the source
-                    # exists, so its mtime must be >= the source's — modulo
-                    # camera clock skew (_PROXY_MTIME_SKEW_TOLERANCE_SEC): a
-                    # camera clock hours ahead of the machine gives sources
-                    # mtimes that lead the proxy's render time even though the
-                    # proxy is genuinely newer. A source mtime in the FUTURE is
-                    # provably from an unreliable clock, so the comparison is
-                    # skipped entirely (size gate still applies). If we cannot
-                    # read the source mtime, fall back to the size gate alone.
-                    if (src_mtime is not None
-                            and src_mtime - p_mtime > _PROXY_MTIME_SKEW_TOLERANCE_SEC
-                            and src_mtime <= time.time()):
-                        continue
-                    usable += 1
+            candidates = [entry for s in sorted(_acceptable_proxy_stems(clip))
+                          for entry in proxy_files.get(s, [])]
+            if not candidates:
+                continue
+            problem = None
+            for path, size, mtime in candidates:
+                problem = _proxy_problem(path, clip, size, mtime)
+                if problem is None:
+                    clip.proxy_state = "ok"
                     break
+            if clip.proxy_state != "ok":
+                clip.proxy_state = "bad"
+                clip.proxy_problem = f"{candidates[0][0].name} {problem}"
 
+        usable = sum(1 for c in card.clips if c.proxy_state == "ok")
+        bad = sum(1 for c in card.clips if c.proxy_state == "bad")
         card.proxied_count = usable
+        card.proxy_bad_count = bad
         card.proxy_folder = str(proxy_folder)
 
         if usable >= card.clip_count and card.clip_count > 0:
@@ -1059,13 +1126,10 @@ def _detect_existing_proxies(cards: List[CardInfo], scan_dir: Path,
             card.already_proxied = True
             log.debug(f"Card {card.card_id} ({card.camera_label}): fully proxied "
                       f"({usable}/{card.clip_count} in {proxy_folder.name})")
-        elif matched > 0:
-            # Some clips have a proxy present (even if a few are too small to be
-            # trusted) — clean & re-render the whole card to be safe.
+        elif usable or bad:
             card.proxy_status = "partial"
-            card.already_proxied = False
             log.debug(f"Card {card.card_id} ({card.camera_label}): partially proxied "
-                      f"({usable} usable / {matched} present / {card.clip_count} "
+                      f"({usable} usable, {bad} unusable, {card.clip_count} clips "
                       f"in {proxy_folder.name})")
 
 
@@ -1083,12 +1147,32 @@ def _cleanup_proxy_dir(proxy_dir: Path, clips: List[MediaClip]) -> int:
         clip_stems |= _acceptable_proxy_stems(c)
     deleted = 0
     for f in proxy_dir.iterdir():
-        if f.is_file() and f.stem in clip_stems and f.suffix.lower() in ('.mov', '.mp4'):
+        if f.is_file() and f.stem in clip_stems and f.suffix.lower() in PROXY_OUTPUT_EXTENSIONS:
             try:
                 f.unlink()
                 deleted += 1
             except OSError as e:
                 log.warning(f"Failed to delete partial proxy {f}: {e}")
+    return deleted
+
+
+def remove_unusable_proxies(card: CardInfo) -> int:
+    """Delete this card's UNUSABLE proxies (clips in state "bad": unfinished,
+    wrong length, too small or stale) so the render can replace them. Usable
+    proxies are kept; only the missing/bad clips get rendered.
+
+    Called at render start (prepare_render), never at preflight: checking
+    must not change files. Scoped like cleanup_partial_proxies: only this
+    card's own proxy folder, only stems of this card's bad clips."""
+    if not card.proxy_folder:
+        return 0
+    bad = [c for c in card.clips if c.proxy_state == "bad"]
+    if not bad:
+        return 0
+    deleted = _cleanup_proxy_dir(Path(card.proxy_folder), bad)
+    if deleted:
+        log.info(f"Removed {deleted} unusable proxies for {card.card_id} "
+                 f"({card.camera_label}) before re-rendering them")
     return deleted
 
 
@@ -3546,6 +3630,11 @@ class PreflightResult:
     disk_space_available_gb: float = 0
     estimated_render_time_min: float = 0
     skipped_cards: List[dict] = field(default_factory=list)  # Cards skipped due to complete proxies
+    # The insufficient-space error, also in `errors`. Kept separately so the app
+    # can recompute it when the output profile (and so the estimate) changes.
+    space_error: Optional[str] = None
+    clips_to_render: int = 0     # clips without a usable proxy
+    clips_proxied: int = 0       # clips that already have one
 
     def add_warning(self, msg: str):
         self.warnings.append(msg)
@@ -3553,6 +3642,15 @@ class PreflightResult:
     def add_error(self, msg: str):
         self.errors.append(msg)
         self.ok = False
+
+
+def disk_space_error(needed_gb: float, available_gb: float) -> Optional[str]:
+    """The preflight insufficient-space error, or None. Keeps 10% headroom.
+    available_gb <= 0 means free space is unknown, which never blocks."""
+    if available_gb > 0 and needed_gb > available_gb * 0.9:
+        return (f"Insufficient disk space: need ~{needed_gb:.1f} GB, "
+                f"only {available_gb:.1f} GB available")
+    return None
 
 
 def estimate_proxy_size(clips: List[MediaClip], bitrate_kbps: int) -> float:
@@ -3570,7 +3668,8 @@ def estimate_proxy_size(clips: List[MediaClip], bitrate_kbps: int) -> float:
 def run_preflight_checks(cards: List[CardInfo], output_path: str,
                           source_path: str, bitrate: int,
                           output_mode: str = "sibling",
-                          output_base: str = "") -> PreflightResult:
+                          output_base: str = "",
+                          profile: Optional[OutputProfile] = None) -> PreflightResult:
     """Run pre-flight validation before rendering.
 
     output_mode/output_base thread the chosen render destination through to
@@ -3578,6 +3677,9 @@ def run_preflight_checks(cards: List[CardInfo], output_path: str,
     SAME folder render will write to — not just the scan-time sibling default
     (finding #49 residual). When output_mode=="custom_root", output_base is the
     custom destination root. Defaults to "sibling" (proxies next to source).
+
+    profile: the output profile, used for the size estimate. None keeps the
+    legacy estimate from `bitrate` (kbps).
     """
     log.info("preflight: output_path=%r source_path=%r output_mode=%r output_base=%r",
              output_path, source_path, output_mode, output_base)
@@ -3662,11 +3764,14 @@ def run_preflight_checks(cards: List[CardInfo], output_path: str,
             )
             log.warning("df fallback failed for %s: %s", probe, e)
 
-    # Handle proxy status per card (uses scan-time detection from _detect_existing_proxies)
+    # Report proxy status per card. Preflight only READS: finished cards are
+    # skipped at render, unusable proxies are replaced when the render starts
+    # (prepare_render), and the card list is left intact so a re-check (e.g.
+    # after changing destination) still sees every card.
     skipped_cards = []
-    for card in cards[:]:  # iterate copy since we may remove items
+    pending_clips: List[MediaClip] = []
+    for card in cards:
         if card.proxy_status == "complete":
-            # Fully proxied → skip entirely
             skipped_cards.append({
                 "card_id": card.card_id,
                 "camera_label": card.camera_label,
@@ -3676,24 +3781,38 @@ def run_preflight_checks(cards: List[CardInfo], output_path: str,
             result.add_warning(
                 f"{card.camera_label} {card.card_id}: Skipping — all {card.clip_count} clips already proxied"
             )
-            cards.remove(card)
-        elif card.proxy_status == "partial":
-            # Partially proxied → clean existing proxies for this card, re-render all
-            cleaned = cleanup_partial_proxies(card)
+            continue
+        pending = [c for c in card.clips if c.proxy_state != "ok"]
+        pending_clips.extend(pending)
+        if card.proxied_count:
             result.add_warning(
-                f"{card.camera_label} {card.card_id}: Cleaned {cleaned} partial proxies — will re-render all {card.clip_count} clips"
+                f"{card.camera_label} {card.card_id}: {card.proxied_count} of "
+                f"{card.clip_count} clips already have proxies — only the other "
+                f"{len(pending)} will render"
+            )
+        bad = [c for c in card.clips if c.proxy_state == "bad"]
+        if bad:
+            example = bad[0].proxy_problem or bad[0].filename
+            more = f" (and {len(bad) - 1} more)" if len(bad) > 1 else ""
+            result.add_warning(
+                f"{card.camera_label} {card.card_id}: {len(bad)} existing "
+                f"prox{'y is' if len(bad) == 1 else 'ies are'} unusable and will be "
+                f"replaced when the render starts: {example}{more}"
             )
     result.skipped_cards = skipped_cards
+    result.clips_to_render = len(pending_clips)
+    result.clips_proxied = sum(card.proxied_count for card in cards)
 
-    # Estimate disk space needed
-    all_clips = [c for card in cards for c in card.clips ]
-    result.disk_space_needed_gb = estimate_proxy_size(all_clips, bitrate)
-    if result.disk_space_available_gb > 0:
-        if result.disk_space_needed_gb > result.disk_space_available_gb * 0.9:
-            result.add_error(
-                f"Insufficient disk space: need ~{result.disk_space_needed_gb:.1f} GB, "
-                f"only {result.disk_space_available_gb:.1f} GB available"
-            )
+    # Estimate disk space needed (only what will actually render)
+    all_clips = pending_clips
+    if profile is not None:
+        result.disk_space_needed_gb = estimate_output_gb(profile, all_clips)
+    else:
+        result.disk_space_needed_gb = estimate_proxy_size(all_clips, bitrate)
+    result.space_error = disk_space_error(
+        result.disk_space_needed_gb, result.disk_space_available_gb)
+    if result.space_error:
+        result.add_error(result.space_error)
 
     # No clips at all
     total_clips = sum(c.clip_count for c in cards)
@@ -4190,7 +4309,8 @@ def derive_proxy_dir(card: CardInfo, output_mode: str = "sibling",
 
 
 def build_timeline_specs(cards: List[CardInfo], output_mode: str = "sibling",
-                         output_base: str = "") -> List[TimelineSpec]:
+                         output_base: str = "", clip_filter=None,
+                         final_dirs: bool = False) -> List[TimelineSpec]:
     """
     Group clips into timeline specs.
     Each card becomes one timeline, unless a card has mixed specs.
@@ -4199,6 +4319,12 @@ def build_timeline_specs(cards: List[CardInfo], output_mode: str = "sibling",
     the mode is finalized); render_proxies re-finalizes per-spec proxy dirs for
     the actual mode via _finalize_spec_proxy_dirs, so the authoritative
     assignment always matches what render writes (HOLE 1).
+
+    clip_filter: only clips it accepts go into timelines (resume: clips with
+    no usable proxy). Proxy dirs are still assigned from EVERY clip of EVERY
+    card, so a subset lands in the same folder as the card's other proxies.
+    final_dirs: the caller passed the real output mode, so each spec's
+    proxy_dir is set from its card now and render keeps it.
     """
     specs = []
 
@@ -4208,9 +4334,10 @@ def build_timeline_specs(cards: List[CardInfo], output_mode: str = "sibling",
     _assign_proxy_dirs(cards, output_mode, output_base)
 
     for card in cards:
-        active_clips = [c for c in card.clips ]
+        active_clips = [c for c in card.clips if clip_filter is None or clip_filter(c)]
         if not active_clips:
             continue
+        card_proxy_dir = derive_proxy_dir(card, output_mode, output_base) if final_dirs else ""
 
         # Group by (width, height, fps, audio_channels)
         groups: Dict[tuple, List[MediaClip]] = defaultdict(list)
@@ -4250,6 +4377,8 @@ def build_timeline_specs(cards: List[CardInfo], output_mode: str = "sibling",
                 card_folder=card.card_folder,
                 offload_index=card.offload_index,
                 proxy_subfolder=card.proxy_subfolder,
+                proxy_dir=card_proxy_dir,
+                proxy_dir_final=final_dirs,
             )
             specs.append(spec)
 
@@ -4257,10 +4386,49 @@ def build_timeline_specs(cards: List[CardInfo], output_mode: str = "sibling",
     return specs
 
 
+@dataclass
+class RenderPlan:
+    """What a render will do, decided at render start (prepare_render)."""
+    specs: List[TimelineSpec]
+    clips_to_render: int
+    clips_already_done: int
+    unusable_removed: int
+    cards_complete: int
+
+
+def prepare_render(cards: List[CardInfo], scan_dir: str,
+                   output_mode: str = "sibling", output_base: str = "") -> RenderPlan:
+    """Decide exactly what to render, for the chosen destination.
+
+    1. Assign proxy dirs over the FULL card set (finished cards included), so
+       subfolder decisions match detection and a new card can't land in a
+       finished card's folder.
+    2. Re-detect proxies now (not trusting a stale preflight): files may have
+       changed since.
+    3. Delete only UNUSABLE proxies ("bad" clips), card- and stem-scoped.
+    4. Build timelines from the clips without a usable proxy (resume): a
+       render that stopped at clip 180 of 205 renders the last 25.
+    """
+    _assign_proxy_dirs(cards, output_mode, output_base)
+    _detect_existing_proxies(cards, Path(scan_dir), output_mode, output_base)
+    removed = sum(remove_unusable_proxies(card) for card in cards)
+    specs = build_timeline_specs(
+        cards, output_mode, output_base,
+        clip_filter=lambda c: c.proxy_state != "ok", final_dirs=True,
+    )
+    to_render = sum(len(s.clips) for s in specs)
+    done = sum(card.proxied_count for card in cards)
+    complete = sum(1 for card in cards if card.proxy_status == "complete")
+    log.info(f"Render plan: {to_render} clips to render, {done} already have "
+             f"proxies ({complete} cards complete), {removed} unusable removed")
+    return RenderPlan(specs, to_render, done, removed, complete)
+
+
 def render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
                    bitrate: int = 0, auto_render: bool = False,
                    progress_callback=None,
-                   output_mode: str = "sibling") -> List[RenderResult]:
+                   output_mode: str = "sibling",
+                   profile: Optional[OutputProfile] = None) -> List[RenderResult]:
     """
     Create Resolve project, timelines, and render jobs for proxy transcoding.
 
@@ -4269,11 +4437,28 @@ def render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
     2. Import clips into bin
     3. Create timeline from clips (named same as card)
     4. Switch to Deliver, load Premiere XML preset
-    5. Set codec H.264, render at source res, restrict bitrate, uncheck unique names
+    5. Apply the output profile (format, codec, bitrate, size; default H.264
+       at source res with the auto bitrate ladder), unique names off
     6. Set output to {CameraType}_Proxy folder
     7. Add to render queue
+
+    The profile is checked against this Resolve's formats/codecs BEFORE any
+    project is created; a profile Resolve can't render raises ProfileError and
+    nothing happens. Per job, a format/codec Resolve doesn't take means that
+    timeline is not queued (it would render something else).
     """
     pm = resolve.GetProjectManager()
+    profile = with_fixed_bitrate(profile or default_profile(), bitrate)
+
+    # Fail before touching anything if this Resolve can't render the profile.
+    probe = pm.GetCurrentProject()
+    resolved = None
+    if probe:
+        try:
+            resolved = _resolve_profile_for_project(probe, profile)
+        except ProfileUnverifiable as e:
+            log.warning(f"Output profile not verified up front ({e}); "
+                        "relying on the per-job format/codec check")
     project_name = f"Proxy_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
 
     project = pm.CreateProject(project_name)
@@ -4285,6 +4470,23 @@ def render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
         log.error(f"Could not create project '{project_name}'")
         return []
 
+    if resolved is None:
+        try:
+            resolved = _resolve_profile_for_project(project, profile)
+        except ProfileUnverifiable as e:
+            log.warning(f"Output profile not verified ({e}); "
+                        "relying on the per-job format/codec check")
+            resolved = _static_profile_resolution(profile)
+        except ProfileError:
+            # Leave nothing behind for a render that can't happen.
+            try:
+                pm.CloseProject(project)
+                pm.DeleteProject(project_name)
+            except Exception:
+                pass
+            raise
+    log.info(f"Output profile: {profile.name} ({resolved.summary})")
+
     pool = project.GetMediaPool()
     root = pool.GetRootFolder()
     results = []
@@ -4295,7 +4497,10 @@ def render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
     # output_mode/output_base now that the mode is known (HOLE 1). This makes
     # render write to the same card-scoped dirs detection/cleanup target, and
     # guarantees distinct cards get distinct dirs in custom_root too.
-    _finalize_spec_proxy_dirs(specs, output_mode, output_base)
+    # Specs from prepare_render already carry each card's final dir (decided
+    # over the full card set); re-deciding from this subset could differ.
+    if not (specs and all(s.proxy_dir_final for s in specs)):
+        _finalize_spec_proxy_dirs(specs, output_mode, output_base)
 
     for spec in specs:
         log.info(
@@ -4311,10 +4516,9 @@ def render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
             output_dir="",
             source_clip_count=len(spec.clips),
             _expected_stems={Path(c.filename).stem for c in spec.clips},
+            _expected_clips=list(spec.clips),
+            _output_extensions=frozenset({resolved.extension}),
         )
-
-        # Use per-spec bitrate or auto-suggest
-        job_bitrate = bitrate if bitrate > 0 else spec.suggested_bitrate
 
         # Create bin
         bin_folder = pool.AddSubFolder(root, spec.timeline_name)
@@ -4384,45 +4588,35 @@ def render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
                 project.LoadRenderPreset(preset)
                 break
 
-        # Set format: QuickTime / H.264
-        project.SetCurrentRenderFormatAndCodec("mov", "H264")
-
         # Individual clips mode
         project.SetCurrentRenderMode(0)
 
-        # Render settings
-        project.SetRenderSettings({
-            "SelectAllFrames": True,
-            "TargetDir": proxy_dir,
-            "ExportVideo": True,
-            "ExportAudio": True,
-            "FormatWidth": spec.width,
-            "FormatHeight": spec.height,
-            "FrameRate": spec.fps,
-            "AudioCodec": "aac",
-            "NetworkOptimization": True,
-            # MUST stay False (HOLE 3). The per-card proxy directories
-            # (_assign_proxy_dirs / derive_proxy_dir) are what prevent
-            # cross-card overwrite — every distinct card renders into its OWN
-            # _Proxy folder for the chosen mode, so same-basename proxies from
-            # two offloads (reels restarting at A001C001) never share a dir.
-            # UseUniqueFilenames:True would make Resolve append a suffix to the
-            # output stem, breaking _post_render_cleanup's exact-stem
-            # verification (it counts only outputs whose stem is in
-            # _expected_stems) and producing false render-failure reports.
-            "UseUniqueFilenames": False,
-        })
-
-        # Set bitrate AFTER other settings to prevent preset from overriding
-        # Per Resolve docs: 0=automatic, [1->MAX]=bitrate in kbps
-        project.SetRenderSettings({"VideoQuality": job_bitrate})
+        # Format, codec, size, audio and bitrate from the output profile.
+        # UseUniqueFilenames MUST stay False (HOLE 3): the per-card proxy
+        # directories (_assign_proxy_dirs / derive_proxy_dir) are what prevent
+        # cross-card overwrite, and a uniquified output stem would break
+        # _post_render_cleanup's exact-stem verification. apply_to_project
+        # always sets it False, whatever the profile.
+        error, setting_warnings = _apply_output_profile(
+            project, resolved, width=spec.width, height=spec.height,
+            fps=spec.fps, target_dir=proxy_dir,
+        )
+        result.warnings.extend(setting_warnings)
+        for w in setting_warnings:
+            log.warning(f"  {spec.timeline_name}: {w}")
+        if error:
+            # Resolve would render a different format/codec than chosen —
+            # don't queue it (fail-safe; the user picks another profile).
+            log.error(f"  {spec.timeline_name}: {error}")
+            result.error = error
+            results.append(result)
+            continue
 
         # Add to render queue
         job_id = project.AddRenderJob()
         if job_id:
             log.info(
-                f"  Queued: {spec.timeline_name} -> {proxy_dir}/ "
-                f"({job_bitrate} kbps, {spec.audio_channels}ch AAC)"
+                f"  Queued: {spec.timeline_name} -> {proxy_dir}/ ({resolved.summary})"
             )
             result.success = True
         else:
@@ -4593,15 +4787,40 @@ def _post_render_cleanup(result: RenderResult) -> RenderResult:
         return result
 
     # Count output media files scoped to this job's expected outputs
+    extensions = result._output_extensions or PROXY_OUTPUT_EXTENSIONS
     all_media = [
         f for f in output_dir.iterdir()
-        if f.is_file() and f.suffix.lower() in {'.mov', '.mp4'}
+        if f.is_file() and f.suffix.lower() in extensions
     ]
-    if result._expected_stems is not None:
-        output_files = [f for f in all_media if f.stem in result._expected_stems]
+    if result._expected_clips is not None:
+        # Verify each clip's proxy: written, finished, and the source's length.
+        by_stem: Dict[str, List[Path]] = defaultdict(list)
+        for f in all_media:
+            by_stem[f.stem].append(f)
+        verified = 0
+        result.failed_clips = []
+        for clip in result._expected_clips:
+            files = [f for s in sorted(_acceptable_proxy_stems(clip)) for f in by_stem.get(s, [])]
+            problem = "has no proxy (nothing was written)"
+            for f in files:
+                p = _proxy_problem(f, clip, check_mtime=False)
+                if p is None:
+                    problem = None
+                    break
+                problem = f"{f.name} {p}"
+            if problem is None:
+                verified += 1
+            else:
+                result.failed_clips.append(
+                    problem if files else f"{clip.filename} {problem}")
+        result.output_clip_count = verified
+        for line in result.failed_clips:
+            log.warning(f"  {result.timeline_name}: {line}")
     else:
-        output_files = all_media
-    result.output_clip_count = len(output_files)
+        if result._expected_stems is not None:
+            all_media = [f for f in all_media if f.stem in result._expected_stems]
+        result.output_clip_count = sum(
+            1 for f in all_media if probe_proxy(f).complete)
 
     # Delete XML artifacts from Premiere XML preset
     xml_files = list(output_dir.glob("*.xml"))
@@ -4760,9 +4979,13 @@ def run_proxy_workflow(input_path: str, output_path: str = None,
         print(f"{'='*60}")
         return True
 
-    # Step 5: Render
+    # Step 5: Render only what still needs a proxy (resume)
+    plan = prepare_render(cards, input_path, "sibling", output_path)
+    if not plan.specs:
+        log.info("Every clip already has a usable proxy; nothing to render.")
+        return True
     results = render_proxies(
-        resolve, specs, output_path,
+        resolve, plan.specs, output_path,
         bitrate=bitrate, auto_render=auto_render
     )
 

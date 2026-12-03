@@ -1,0 +1,248 @@
+"""
+Is a proxy file finished, and how long is it?
+
+A name match is not enough to trust a proxy. A render that crashes or is
+stopped, or a copy that is cut off, leaves a same-name file that is big enough
+to pass a size check. This reads just the container headers (a few small reads
+per file, never the media) to tell a finished proxy from an unfinished one:
+
+  * QuickTime / MP4: every top-level atom fits in the file, there is a `moov`
+    (the index QuickTime writes when the render finishes) and an `mdat`, and
+    there's a video track. The video track's duration is returned so callers
+    can compare it with the source clip.
+  * MXF OP1A: there's a header partition and a footer partition (written when
+    the render finishes), found through the Random Index Pack at the end of
+    the file. Duration isn't read for MXF.
+
+Callers decide what to do with the answer; nothing here deletes anything.
+"""
+
+import os
+import struct
+from dataclasses import dataclass
+from typing import Iterator, Optional, Tuple
+
+
+@dataclass(frozen=True)
+class ProxyProbe:
+    complete: bool
+    duration_sec: Optional[float] = None   # video track duration, if known
+    problem: Optional[str] = None          # why it isn't usable (complete=False)
+
+
+def _bad(problem: str) -> ProxyProbe:
+    return ProxyProbe(False, None, problem)
+
+
+def probe_proxy(path) -> ProxyProbe:
+    """Inspect a proxy file's container. Never raises for a bad file."""
+    ext = os.path.splitext(str(path))[1].lower()
+    try:
+        if ext in (".mov", ".mp4"):
+            return _probe_quicktime(str(path))
+        if ext == ".mxf":
+            return _probe_mxf(str(path))
+    except OSError as e:
+        return _bad(f"couldn't be read ({e.strerror or e})")
+    return _bad(f"isn't a proxy type the app writes ({ext or 'no extension'})")
+
+
+def duration_matches(proxy_sec: Optional[float], source_sec: Optional[float],
+                     fps: Optional[float]) -> bool:
+    """True when the proxy's length matches its source, or when either length
+    is unknown (nothing to compare). The tolerance (3 frames, 0.5% or 0.15 s,
+    whichever is largest) absorbs rounding, yet a render that stopped early is
+    short by far more."""
+    if not proxy_sec or not source_sec or source_sec <= 0:
+        return True
+    frame = 1.0 / fps if fps and fps > 0 else 1.0 / 24
+    tolerance = max(3 * frame, 0.005 * source_sec, 0.15)
+    return abs(proxy_sec - source_sec) <= tolerance
+
+
+# ---------------------------------------------------------------------------
+# QuickTime / MP4
+# ---------------------------------------------------------------------------
+
+_MAX_TOP_LEVEL_ATOMS = 256
+_MAX_CHILD_ATOMS = 512
+
+
+def _be32(b: bytes) -> int:
+    return struct.unpack(">I", b)[0]
+
+
+def _be64(b: bytes) -> int:
+    return struct.unpack(">Q", b)[0]
+
+
+def _atoms(f, start: int, end: int, limit: int) -> Iterator[Tuple[bytes, int, int, int]]:
+    """Yield (type, atom_start, body_start, atom_end) for atoms in [start, end).
+    Raises ValueError on an atom that doesn't fit, with the reason."""
+    off = start
+    count = 0
+    while off < end and count < limit:
+        if end - off < 8:
+            raise ValueError("ends in the middle of an atom header")
+        f.seek(off)
+        hdr = f.read(16)
+        if len(hdr) < 8:
+            raise ValueError("ends in the middle of an atom header")
+        size = _be32(hdr[0:4])
+        kind = hdr[4:8]
+        body = off + 8
+        if size == 1:
+            if len(hdr) < 16:
+                raise ValueError("ends in the middle of an atom header")
+            size = _be64(hdr[8:16])
+            body = off + 16
+        elif size == 0:
+            size = end - off          # "extends to the end of the file"
+        if size < body - off:
+            raise ValueError(f"has a damaged '{kind.decode('latin-1')}' atom")
+        if off + size > end:
+            missing = off + size - end
+            raise ValueError(
+                f"is cut short: its '{kind.decode('latin-1')}' atom is missing "
+                f"{missing:,} bytes")
+        yield kind, off, body, off + size
+        off += size
+        count += 1
+
+
+def _child(f, start: int, end: int, wanted: bytes) -> Optional[Tuple[int, int]]:
+    for kind, _a, body, a_end in _atoms(f, start, end, _MAX_CHILD_ATOMS):
+        if kind == wanted:
+            return body, a_end
+    return None
+
+
+def _media_duration(f, mdhd_body: int) -> Optional[float]:
+    """mdhd: version(1) flags(3) then times; returns duration / timescale."""
+    f.seek(mdhd_body)
+    b = f.read(32)
+    if len(b) < 24:
+        return None
+    if b[0] == 1:
+        if len(b) < 32:
+            return None
+        timescale, duration = _be32(b[20:24]), _be64(b[24:32])
+    else:
+        timescale, duration = _be32(b[12:16]), _be32(b[16:20])
+    if not timescale:
+        return None
+    return duration / float(timescale)
+
+
+def _probe_quicktime(path: str) -> ProxyProbe:
+    size = os.path.getsize(path)
+    if size < 16:
+        return _bad("is empty or almost empty")
+    with open(path, "rb") as f:
+        try:
+            top = {kind: (body, a_end)
+                   for kind, _a, body, a_end in _atoms(f, 0, size, _MAX_TOP_LEVEL_ATOMS)}
+        except ValueError as e:
+            return _bad(str(e))
+        if b"moov" not in top:
+            return _bad("has no movie index (moov), so the render didn't finish")
+        if b"mdat" not in top:
+            return _bad("has no media data (mdat)")
+
+        moov_body, moov_end = top[b"moov"]
+        video_sec: Optional[float] = None
+        has_video = False
+        try:
+            for kind, _a, trak_body, trak_end in _atoms(f, moov_body, moov_end, _MAX_CHILD_ATOMS):
+                if kind != b"trak":
+                    continue
+                mdia = _child(f, trak_body, trak_end, b"mdia")
+                if not mdia:
+                    continue
+                hdlr = _child(f, mdia[0], mdia[1], b"hdlr")
+                if not hdlr:
+                    continue
+                f.seek(hdlr[0])
+                hb = f.read(12)
+                if len(hb) < 12 or hb[8:12] != b"vide":
+                    continue
+                has_video = True
+                mdhd = _child(f, mdia[0], mdia[1], b"mdhd")
+                if mdhd:
+                    d = _media_duration(f, mdhd[0])
+                    if d is not None:
+                        video_sec = d if video_sec is None else max(video_sec, d)
+        except ValueError as e:
+            return _bad(f"has a damaged movie index: it {e}")
+        if not has_video:
+            return _bad("has no video track")
+        if video_sec is not None and video_sec <= 0:
+            return _bad("has an empty video track")
+        return ProxyProbe(True, video_sec, None)
+
+
+# ---------------------------------------------------------------------------
+# MXF OP1A
+# ---------------------------------------------------------------------------
+
+# Partition pack keys: this 13-byte prefix, then kind (0x02 header, 0x03 body,
+# 0x04 footer), status, 0x00. The Random Index Pack (RIP) ends every finished
+# file and points at each partition; its last 4 bytes are its own length.
+_PARTITION_PREFIX = bytes.fromhex("060e2b34020501010d01020101")
+_RIP_KEY = bytes.fromhex("060e2b34020501010d01020101110100")
+_TAIL_SCAN = 1 << 20
+
+
+def _ber_length(buf: bytes, off: int) -> Optional[Tuple[int, int]]:
+    """(length, bytes used) for a BER length at buf[off]."""
+    if off >= len(buf):
+        return None
+    first = buf[off]
+    if first < 0x80:
+        return first, 1
+    n = first & 0x7F
+    if n == 0 or n > 8 or off + 1 + n > len(buf):
+        return None
+    return int.from_bytes(buf[off + 1:off + 1 + n], "big"), 1 + n
+
+
+def _is_partition(key: bytes, kind: int) -> bool:
+    return len(key) >= 16 and key[:13] == _PARTITION_PREFIX and key[13] == kind
+
+
+def _probe_mxf(path: str) -> ProxyProbe:
+    size = os.path.getsize(path)
+    if size < 64:
+        return _bad("is empty or almost empty")
+    with open(path, "rb") as f:
+        if not _is_partition(f.read(16), 0x02):
+            return _bad("isn't an MXF file (no header partition)")
+
+        # Preferred: the RIP's last entry is the footer partition.
+        f.seek(size - 4)
+        rip_len = _be32(f.read(4))
+        if 20 <= rip_len <= min(size, _TAIL_SCAN):
+            f.seek(size - rip_len)
+            rip = f.read(rip_len)
+            if rip[:16] == _RIP_KEY:
+                ber = _ber_length(rip, 16)
+                if ber:
+                    length, used = ber
+                    entries = rip[16 + used:16 + used + length - 4]
+                    if len(entries) >= 12 and len(entries) % 12 == 0:
+                        last_offset = _be64(entries[-8:])
+                        if last_offset + 16 <= size:
+                            f.seek(last_offset)
+                            if _is_partition(f.read(16), 0x04):
+                                return ProxyProbe(True, None, None)
+
+        # Fallback: a footer partition key somewhere in the tail.
+        tail_start = max(0, size - _TAIL_SCAN)
+        f.seek(tail_start)
+        tail = f.read(size - tail_start)
+        pos = tail.find(_PARTITION_PREFIX)
+        while pos != -1:
+            if pos + 14 <= len(tail) and tail[pos + 13] == 0x04:
+                return ProxyProbe(True, None, None)
+            pos = tail.find(_PARTITION_PREFIX, pos + 1)
+    return _bad("has no footer partition, so the render didn't finish")

@@ -30,6 +30,13 @@ struct PreflightView: View {
                         value: formatGB(pf.estimatedSizeGb),
                         icon: "internaldrive"
                     )
+                    .overlay(alignment: .topTrailing) {
+                        if appState.isCheckingProfile {
+                            ProgressView()
+                                .controlSize(.small)
+                                .padding(Spacing.sm)
+                        }
+                    }
                     StatCard(
                         title: "Available",
                         value: formatGB(pf.availableSizeGb),
@@ -49,8 +56,10 @@ struct PreflightView: View {
                     CameraSummaryCard(cameraSummary: pf.cameraSummary)
                 }
 
-                if !pf.errors.isEmpty {
-                    IssuesCard(title: "Errors", symbol: "xmark.octagon", tone: .red, items: pf.errors)
+                // The profile's own problem is shown in the Render Settings card.
+                let errors = pf.errors + [pf.spaceError].compactMap { $0 }
+                if !errors.isEmpty {
+                    IssuesCard(title: "Errors", symbol: "xmark.octagon", tone: .red, items: errors)
                 }
 
                 if !pf.warnings.isEmpty {
@@ -65,6 +74,8 @@ struct PreflightView: View {
                 if !reviewCards.isEmpty {
                     NeedsReviewNoteCard(cards: reviewCards)
                 }
+
+                RenderSettingsCard(check: pf.profileCheck)
 
                 OutputCard(outputPath: pf.outputPath)
             }
@@ -116,13 +127,13 @@ private struct StatusBanner: View {
 
     var body: some View {
         HStack(spacing: Spacing.md) {
-            Image(systemName: pf.passed ? "checkmark.seal.fill" : "xmark.seal.fill")
+            Image(systemName: pf.isReady ? "checkmark.seal.fill" : "xmark.seal.fill")
                 .font(.system(size: 36))
-                .foregroundStyle(pf.passed ? .green : .red)
+                .foregroundStyle(pf.isReady ? .green : .red)
                 .symbolRenderingMode(.hierarchical)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(pf.passed ? "Preflight Passed" : "Preflight Failed")
+                Text(pf.isReady ? "Preflight Passed" : "Preflight Failed")
                     .font(.title2)
                     .fontWeight(.semibold)
                 Text(subtitle)
@@ -136,20 +147,21 @@ private struct StatusBanner: View {
     }
 
     private var subtitle: String {
-        if pf.passed {
-            let skipped = pf.skippedCards ?? []
-            let clipsToRender = skipped.reduce(pf.totalClips) { $0 - $1.clipCount }
-            if clipsToRender <= 0 && !skipped.isEmpty {
-                return "Every card is already proxied — nothing to render"
+        if pf.isReady {
+            let clipsToRender = pf.clipsToRender ?? pf.totalClips
+            let proxied = pf.clipsProxied ?? 0
+            if clipsToRender <= 0 {
+                return "Every clip already has a proxy — nothing to render"
             }
             let clipWord = clipsToRender == 1 ? "clip" : "clips"
-            if !skipped.isEmpty {
-                return "Ready to render \(clipsToRender) \(clipWord) (\(skipped.count) card\(skipped.count == 1 ? "" : "s") already proxied)"
+            if proxied > 0 {
+                return "Ready to render \(clipsToRender) \(clipWord) (\(proxied) already have proxies)"
             }
-            return "Ready to render \(pf.totalClips) \(pf.totalClips == 1 ? "clip" : "clips") from \(pf.totalCards) card\(pf.totalCards == 1 ? "" : "s")"
+            return "Ready to render \(clipsToRender) \(clipWord) from \(pf.totalCards) card\(pf.totalCards == 1 ? "" : "s")"
         }
-        if !pf.errors.isEmpty {
-            return "\(pf.errors.count) error\(pf.errors.count == 1 ? "" : "s") must be resolved before rendering"
+        let blocking = pf.blockingErrors
+        if !blocking.isEmpty {
+            return "\(blocking.count) error\(blocking.count == 1 ? "" : "s") must be resolved before rendering"
         }
         return "Fix the issues below before rendering"
     }
@@ -288,6 +300,93 @@ private struct NeedsReviewNoteCard: View {
                         Chip(text: "\(card.clipCount) clips", tone: .neutral, monospacedDigits: true)
                     }
                 }
+            }
+        }
+    }
+}
+
+// MARK: - Render Settings (output profile)
+
+private struct RenderSettingsCard: View {
+    @Environment(AppState.self) private var appState
+    let check: ProfileCheck?
+
+    private var selection: Binding<String> {
+        Binding(
+            get: { appState.selectedProfileID },
+            set: { id in Task { await appState.selectProfile(id) } }
+        )
+    }
+
+    var body: some View {
+        SectionCard(title: "Render Settings", symbol: "slider.horizontal.3") {
+            VStack(alignment: .leading, spacing: Spacing.md) {
+                HStack(spacing: Spacing.sm) {
+                    Picker("Output profile", selection: selection) {
+                        Section("Built-in") {
+                            ForEach(appState.builtinProfiles) { profile in
+                                Text(profile.name).tag(profile.id)
+                            }
+                        }
+                        if !appState.userProfiles.isEmpty {
+                            Section("Your Profiles") {
+                                ForEach(appState.userProfiles) { profile in
+                                    Text(profile.name).tag(profile.id)
+                                }
+                            }
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: 320)
+                    .disabled(appState.outputProfiles.isEmpty)
+
+                    Button("Edit Profiles…") {
+                        appState.showProfilesEditor = true
+                    }
+                    .buttonStyle(.bordered)
+
+                    Spacer()
+                }
+
+                if let summary = check?.summary ?? appState.selectedProfile?.summary {
+                    Text(summary)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+
+                statusRow
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var statusRow: some View {
+        if appState.isCheckingProfile {
+            HStack(spacing: Spacing.xs) {
+                ProgressView().controlSize(.small)
+                Text("Checking with Resolve…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        } else if let check {
+            switch check.status {
+            case "ok":
+                Label("Resolve can render this.", systemImage: "checkmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.green)
+            case "error":
+                Label(check.message ?? "Resolve can't render this profile.",
+                      systemImage: "xmark.octagon.fill")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            default:
+                Label(check.message ?? "Not confirmed with Resolve yet.",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }

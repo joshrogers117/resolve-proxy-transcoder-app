@@ -26,7 +26,8 @@ ProxyTranscoder/
 │   ├── ProxyTranscoderApp.swift         # @main entry
 │   ├── ContentView.swift                # Workflow router + Resolve status badge
 │   ├── Models/
-│   │   └── AppState.swift               # @MainActor @Observable — all app state + workflow actions
+│   │   ├── AppState.swift               # @MainActor @Observable — all app state + workflow actions
+│   │   └── OutputProfile.swift          # Output profile / profile check / render option models
 │   ├── Services/
 │   │   └── PythonBridge.swift           # Subprocess manager, reader thread, request correlation
 │   └── Views/
@@ -34,12 +35,15 @@ ProxyTranscoder/
 │       ├── ScanResultsView.swift        # Cards grouped by camera type, detection confidence, proxy status
 │       ├── ReorganizeView.swift         # Reorg plan preview, tree, conflicts, undo, progress, completion
 │       ├── PreflightView.swift          # Validation results, disk space, camera summary, output routing
+│       ├── OutputProfilesEditor.swift   # Sheet: create/edit/choose output profiles (codecs from Resolve)
 │       ├── RenderProgressView.swift     # Progress bar, timeline list, cancel
 │       └── ResultsSummaryView.swift     # Per-timeline results, skipped cards, Reveal in Finder
 └── Resources/
     └── PythonBridge/
         ├── bridge.py                    # JSON-RPC bridge (threading for render + interrupt methods)
         ├── detectors.py                 # Per-brand camera detector modules (evidence-fusion architecture)
+        ├── output_profiles.py           # Render format/codec/bitrate profiles: validation, Resolve matching, storage
+        ├── proxy_verify.py              # Is a proxy file finished (QuickTime moov / MXF footer), and how long
         └── resolve_proxy_transcode.py   # Core engine (scan, preflight, render, reorganize)
 ```
 
@@ -134,12 +138,16 @@ Cards are grouped by `(camera_label, card_id, card_folder)` — the `card_folder
 
 Proxy folders are derived through **one shared helper** — `derive_proxy_dir` / `_assign_proxy_dirs` / `_proxy_base_dir` / `_resolve_proxy_subfolders` — used identically by detection, cleanup, AND render, for **both** sibling and custom-root output modes. Disambiguation is **collision-aware**: cards sharing a camera-type `_Proxy` folder get per-card subfolders ONLY when their proxy filename stems actually overlap (casefolded union of `_acceptable_proxy_stems`); cards with disjoint filenames (e.g. ARRI reels, which embed the reel in every clip name) share the flat per-camera folder that editors expect. Because detection, cleanup, and render all agree on the directory and are stem-scoped, `cleanup_partial_proxies()` can never delete another card's proxies.
 
-`output_mode` / `output_base` now thread all the way into preflight (not just render), so existing-proxy detection runs against the ACTUAL chosen destination. Status is one of:
-- `"complete"` — every clip has a usable proxy → skipped at preflight. A proxy counts as usable only if a stem-matching file is `>= 8KB` (`_MIN_PROXY_BYTES`) AND its mtime is `>= source` mtime minus a camera-clock skew tolerance (`_PROXY_MTIME_SKEW_TOLERANCE_SEC`, 26h — camera clocks run hours off the machine clock; source mtimes in the future are ignored as provably unreliable). A zero-byte / truncated / genuinely stale same-name file does NOT mark a card complete.
-- `"partial"` — some clips have proxies → existing proxies cleaned, full re-render
+`output_mode` / `output_base` now thread all the way into preflight (not just render), so existing-proxy detection runs against the ACTUAL chosen destination.
+
+**Per-clip state** (`MediaClip.proxy_state`): `ok` (usable proxy), `bad` (a same-name file that isn't usable; reason in `proxy_problem`, e.g. "A001C003.mov has no movie index (moov), so the render didn't finish") or `missing`. A proxy is usable only if ALL of: `>= 8KB` (`_MIN_PROXY_BYTES`); mtime `>= source` mtime minus a camera-clock skew tolerance (`_PROXY_MTIME_SKEW_TOLERANCE_SEC`, 26h; future source mtimes are ignored as unreliable); a **finished container** (`proxy_verify.probe_proxy`: QuickTime/MP4 has every top-level atom intact, a `moov` index, `mdat` and a video track; MXF has a footer partition via the Random Index Pack); and, once preflight has read the source length from Resolve, the **same length** (`duration_matches`: within max(3 frames, 0.5%, 0.15 s)). A crashed or stopped render leaves a same-name file big enough to pass a size check; these checks catch it. Any proxy extension counts (a finished `.mxf` from another profile covers the clip). Card status:
+- `"complete"` — every clip ok → skipped
+- `"partial"` — some clips have a proxy file → **resume**: only clips that aren't ok render; usable proxies are kept
 - `"none"` — no proxies found
 
-`cleanup_partial_proxies()` deletes only proxy files whose stems match clips in the card, scoped to that card's own derived `_Proxy` folder.
+**Preflight only reads** — it deletes nothing and no longer drops finished cards from the bridge's card list (a re-check after a destination change still lists them). It reports `clips_to_render` / `clips_proxied` and per-card "N of M already have proxies" / "K unusable, replaced at render start" warnings; the estimate covers only clips that will render.
+
+**`prepare_render(cards, scan_dir, mode, base)`** (bridge `render` and CLI) runs at render start: assigns proxy dirs over the FULL card set, re-detects (files may have changed since preflight), `remove_unusable_proxies()` deletes only `bad` clips' files (card-folder + stem scoped), and builds timelines from clips that aren't ok (`build_timeline_specs(clip_filter=..., final_dirs=True)`). Each spec carries `proxy_dir` from its card's `derive_proxy_dir` with `proxy_dir_final=True`, and `render_proxies` keeps it instead of re-deciding subfolders from only the specs being rendered — that re-decision used to drop a new card's collision subfolder when the overlapping card was already finished, so it rendered into the shared folder and never got detected. `cleanup_partial_proxies()` (delete all of a card's stem-matching proxies) still exists, scoped the same way, but nothing calls it now.
 
 **`UseUniqueFilenames` is `False`** — collision-aware per-card subfolders already prevent cross-card filename collisions, and keeping source stems intact keeps post-render stem verification accurate.
 
@@ -188,6 +196,17 @@ Two modes for proxy output, selectable at preflight:
 
 The `output_mode` / `output_base` parameters flow from Swift → bridge.py → preflight AND `render_proxies()`. Both modes resolve their `_Proxy` directory through the single shared `_proxy_base_dir` / `derive_proxy_dir` helper (see Proxy Status Detection), so detection, cleanup, and render always agree on the destination.
 
+## Output Profiles (render format / codec / bitrate)
+
+Render settings come from an **output profile**, a flat JSON object defined in `output_profiles.py` (and mirrored by `OutputProfile` in Swift): `format`, `codec` (+ `codec_label`), `bitrate_mode` (`auto` = the original 8–20 Mbps resolution/fps ladder, or `fixed` kbps; no quality-word mode, Resolve 21.2 refuses every `VideoQuality` word), `encoding_profile` (H.264/H.265 only), `resolution` (`source`/`half`/`quarter`, aspect and even dimensions kept), `audio_codec` (`auto` = AAC with H.264/H.265 in MOV/MP4, else Resolve's PCM default).
+- **Built-ins** (`builtin.*`, read-only): H.264 auto (the default, and exactly the app's original hard-coded settings), H.265 auto, ProRes 422 Proxy, ProRes 422 LT. **User profiles** + the selected id live in `~/Library/Application Support/ProxyTranscoder/output_profiles.json` (`PROXY_TRANSCODER_PROFILES` overrides; atomic writes; all-or-nothing save; an unreadable file is moved aside, never lost). Copy that file to share profiles between machines.
+- **Untrusted data**: `normalize_profile()` validates everything. Only containers that write ONE source-named file per clip are allowed (QuickTime, MP4, MXF OP1A); image sequences, MXF OP-Atom and MKV are rejected. A user id can't claim the `builtin.` prefix, and a built-in id sent from Swift always resolves to the built-in definition.
+- **Codecs come from Resolve, not hard-coded.** `resolve_against()` matches the profile to `GetRenderFormats()` / `GetRenderCodecs()` tolerantly (exact id, normalized id, or normalized description), so a Resolve with different ids still matches. The bridge `render_options` method feeds the editor's pickers. Built-in codec ids were checked against live Resolve 21.2 on the Mac Studio (2026-11-10): ProRes 422 Proxy is `ProRes422P`, LT `ProRes422LT`, H.264 `H264`, H.265 `H265`; QuickTime is `mov`, MXF OP1A `mxf_op1a` (OP-Atom is plain `mxf`, rejected). `FrameRate` is only accepted when it matches the current timeline's rate, which render_proxies sets to the source fps first.
+- **Fail-safe**: preflight returns `profile_check` (`ok` / `unverified` / `error`; `error` blocks render). `render_proxies` re-checks before creating the project (`ProfileError` → nothing created). Per job, `apply_to_project` reads back `GetCurrentRenderFormatAndCodec()`, and a job whose format/codec Resolve didn't take is **not queued**. Refused audio/encoding/bitrate settings become `RenderResult.warnings` (shown in results). ProRes/DNx never get `VideoQuality`. `UseUniqueFilenames` is always False and frame rate always follows the source, whatever the profile.
+- **Extensions**: detection and cleanup accept every proxy extension (`PROXY_OUTPUT_EXTENSIONS` = .mov/.mp4/.mxf), so switching profiles never makes a proxied card look un-proxied. Post-render verification counts only the job's own extension (`RenderResult._output_extensions`).
+- **Estimate**: `estimate_output_gb()` uses kbps for H.264/H.265 and published ProRes/DNxHR data rates scaled by pixels × fps; PCM vs AAC audio.
+- **Flow**: Swift sends the selected profile as `output_profile` to `preflight` and `render`. Switching profile at preflight calls `check_output_profile`, which redoes the codec check, estimate and disk-space error for the cards preflight left, WITHOUT re-running preflight (that touches files). Preflight's `errors` exclude `space_error` and the profile check; Swift's `PreflightResult.blockingErrors` / `isReady` combine them. The editor opens from Preflight ("Edit Profiles…") or the app menu ("Output Profiles…", ⌘,).
+
 **Custom output validation** — when the user selects a custom folder, `validateCustomOutput()` checks directory existence, writability (via test file create/delete), and available disk space against the preflight estimate. The render button is gated by `canStartRender` which incorporates validation state.
 
 ## Key Technical Decisions
@@ -206,7 +225,7 @@ The `output_mode` / `output_base` parameters flow from Swift → bridge.py → p
 - **Never `print()` to stdout in the Python engine** — all output to stdout is JSON protocol. Use `log.info()` (goes to stderr) for diagnostics. The `bridge.py` debug log file (`~/Desktop/proxy-transcoder-debug.log`) is non-fatal — if the Desktop is unwritable, file logging is silently skipped.
 - **Timeline frame counts from Resolve API** — `timeline.GetEndFrame() - timeline.GetStartFrame()` after timeline creation. These include timecode offset but the difference is correct content frame count.
 - **`read_clip_properties()` matches by full path** — imported Resolve items are matched back to `MediaClip` objects by `GetClipProperty("File Path")`, not filename. Falls back to filename matching only for single unambiguous candidates. This prevents duplicate basenames across offloads from overwriting each other's metadata.
-- **Post-render verification is job-scoped** — `_post_render_cleanup()` tracks `_expected_stems` per render job and only counts output files matching those stems, not the entire shared output folder. `_post_render_cleanup` is called once in `render_proxies()` — bridge.py does NOT call it again.
+- **Post-render verification is job-scoped and per clip** — `_post_render_cleanup()` checks each clip in `RenderResult._expected_clips`: a proxy with its stem and the job's extension must exist, be a finished container and match the source length. `output_clip_count` counts verified clips; the rest go to `failed_clips` ("file: problem", shown in the results; the next render retries exactly those). It never counts other files in the shared folder. `_post_render_cleanup` is called once in `render_proxies()` — bridge.py does NOT call it again.
 
 ## Known Design Issues
 
@@ -237,13 +256,13 @@ echo '{"id":1,"method":"scan","params":{"path":"/path/to/cards"}}' | python3 Pro
 
 ## Testing (synthetic-fixture harness)
 
-A synthetic-fixture test harness lives in `tests/` (stdlib `unittest`). Tests build temp dirs with tiny stub media via `fixtures.py` — they **never touch real footage**. Run:
+A synthetic-fixture test harness lives in `tests/` (stdlib `unittest`). Tests build temp dirs with tiny stub media via `fixtures.py` — they **never touch real footage**. `write_proxy_file()` writes a minimal FINISHED container (QuickTime with a timed video track, or MXF with footer + RIP); `broken=` / `duration_sec=` simulate crashed, cut-off or short renders. Run:
 
 ```bash
-python3 -m unittest discover -s tests   # currently 220 tests
+python3 -m unittest discover -s tests   # currently 280 tests
 ```
 
-Suites: `test_detection`, `test_misidentification`, `test_assignments`, `test_dates`, `test_proxy_scan`, `test_reorg_safety`, `test_safety`, `test_longtail`, `test_iphone`, `test_canon_cinema`, `test_in_camera_proxies`. The audit findings, implementation plan, and coverage map live in `docs/audit/` (`AUDIT-FINDINGS.md`, `IMPLEMENTATION-PLAN.md`).
+Suites: `test_detection`, `test_misidentification`, `test_assignments`, `test_dates`, `test_proxy_scan`, `test_reorg_safety`, `test_safety`, `test_longtail`, `test_iphone`, `test_canon_cinema`, `test_in_camera_proxies`, `test_output_profiles`, `test_resume_verify`. The audit findings, implementation plan, and coverage map live in `docs/audit/` (`AUDIT-FINDINGS.md`, `IMPLEMENTATION-PLAN.md`).
 
 ## Distribution (Phase 3 — not yet implemented)
 

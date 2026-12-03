@@ -16,6 +16,7 @@ folder along with the card, and never flags it as unclassified media.
 import os
 import shutil
 import tempfile
+import time
 import unittest
 
 import tests  # noqa: F401  — bootstraps sys.path to the PythonBridge dir
@@ -138,6 +139,13 @@ class InCameraProxyReorgTests(unittest.TestCase):
         shutil.rmtree(self.root, ignore_errors=True)
 
     def _plan(self):
+        # XFVC names don't carry a date the engine parses, so the card dates
+        # from clip mtime: pin it so the expected 20261110 folder doesn't
+        # depend on the day the suite runs.
+        pinned = time.mktime((2026, 11, 10, 12, 0, 0, 0, 0, -1))
+        for dirpath, _dirs, files in os.walk(self.job):
+            for name in files:
+                os.utime(os.path.join(dirpath, name), (pinned, pinned))
         cards = scan_input_folder(self.job)
         return build_reorganize_plan(self.job, cards).to_dict()
 

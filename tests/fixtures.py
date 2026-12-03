@@ -1078,19 +1078,73 @@ def make_loose_red_card(root, reel="A001", folder_name="A001",
     return card
 
 
-def write_proxy_file(proxy_dir, stem, size_bytes=9 * 1024, ext=".mov"):
-    """Write a fake proxy file ``{proxy_dir}/{stem}{ext}`` of ``size_bytes``.
+def _qt_atom(kind, body):
+    return struct.pack(">I", 8 + len(body)) + kind + body
 
-    Used by the Phase-4 proxy-status / cleanup tests. ``size_bytes`` of 0 writes
-    a zero-byte file (below the engine's _MIN_PROXY_BYTES threshold), so the
-    card cannot be wrongly marked complete (finding #48). Creates ``proxy_dir``
-    if needed. Returns the proxy file path.
+
+def _qt_proxy_header(duration_sec):
+    """ftyp + a moov with one video track whose mdhd says duration_sec."""
+    timescale = 24000
+    dur = int(round(duration_sec * timescale))
+    mvhd = _qt_atom(b"mvhd", b"\x00\x00\x00\x00" + struct.pack(">IIII", 0, 0, timescale, dur) + b"\x00" * 80)
+    mdhd = _qt_atom(b"mdhd", b"\x00\x00\x00\x00" + struct.pack(">IIII", 0, 0, timescale, dur) + b"\x00\x00\x00\x00")
+    hdlr = _qt_atom(b"hdlr", b"\x00\x00\x00\x00" + b"mhlr" + b"vide" + b"\x00" * 12)
+    trak = _qt_atom(b"trak", _qt_atom(b"mdia", mdhd + hdlr))
+    return _qt_atom(b"ftyp", b"qt  \x00\x00\x02\x00qt  ") + _qt_atom(b"moov", mvhd + trak)
+
+
+_MXF_PP = bytes.fromhex("060e2b34020501010d01020101")
+_MXF_RIP = bytes.fromhex("060e2b34020501010d01020101110100")
+
+
+def _mxf_partition(kind):
+    body = b"\x00" * 88
+    return _MXF_PP + bytes([kind, 0x04, 0x00]) + b"\x83" + len(body).to_bytes(3, "big") + body
+
+
+def write_proxy_file(proxy_dir, stem, size_bytes=9 * 1024, ext=".mov",
+                     duration_sec=10.0, broken=None):
+    """Write a fake proxy ``{proxy_dir}/{stem}{ext}`` of about ``size_bytes``.
+
+    It is a minimal FINISHED container, so proxy verification accepts it:
+    .mov/.mp4 get ftyp + moov (one video track lasting ``duration_sec``) +
+    mdat padding; .mxf gets header partition + padding + footer partition +
+    Random Index Pack. ``size_bytes`` of 0 writes a zero-byte file, and a size
+    below the engine's _MIN_PROXY_BYTES (8 KB) still fails the size gate
+    (finding #48).
+
+    ``broken`` simulates a render that didn't finish:
+      "no_moov"   — QuickTime media data but no moov index (crashed render)
+      "truncated" — the mdat says it's longer than the file (cut-off copy)
+      "no_footer" — MXF without footer partition / RIP
+    Creates ``proxy_dir`` if needed. Returns the proxy file path.
     """
     _mkdir(proxy_dir)
     path = os.path.join(proxy_dir, stem + ext)
+    if not size_bytes:
+        open(path, "wb").close()
+        return path
+    if ext.lower() == ".mxf":
+        header = _mxf_partition(0x02)
+        footer = _mxf_partition(0x04)
+        rip_entries = struct.pack(">IQ", 0, 0)
+        pad = max(0, size_bytes - len(header) - len(footer) - 64)
+        footer_offset = len(header) + pad
+        rip_entries += struct.pack(">IQ", 0, footer_offset)
+        rip_body = rip_entries + struct.pack(">I", 16 + 1 + len(rip_entries) + 4)
+        rip = _MXF_RIP + bytes([len(rip_entries) + 4]) + rip_body
+        data = header + b"\x00" * pad
+        if broken != "no_footer":
+            data += footer + rip
+    else:
+        header = b"" if broken == "no_moov" else _qt_proxy_header(duration_sec)
+        if broken == "no_moov":
+            header = _qt_atom(b"ftyp", b"qt  \x00\x00\x02\x00qt  ")
+        mdat_len = max(8, size_bytes - len(header))
+        declared = mdat_len + (4096 if broken == "truncated" else 0)
+        data = header + struct.pack(">I", declared) + b"mdat" + b"\x00" * (mdat_len - 8)
     with open(path, "wb") as f:
-        if size_bytes:
-            f.write(b"\x00" * size_bytes)
+        f.write(data)
     return path
 
 

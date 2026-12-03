@@ -283,7 +283,8 @@ private struct CardSidebarRow: View {
         case "complete":
             Chip(text: "Proxied", symbol: "checkmark", tone: .success)
         case "partial":
-            Chip(text: "Partial", symbol: "arrow.clockwise", tone: .warning)
+            Chip(text: "\(card.proxiedCount)/\(card.clipCount)", symbol: "arrow.clockwise",
+                 tone: .warning, monospacedDigits: true)
         default:
             if card.alreadyProxied {
                 Chip(text: "Proxied", symbol: "checkmark", tone: .success)
@@ -390,6 +391,21 @@ private struct CardDetailView: View {
                     else { Text(clip.extension.uppercased()).foregroundStyle(.secondary) }
                 }
                 .width(min: 70, ideal: 100)
+                TableColumn("Proxy") { clip in
+                    switch clip.proxyState {
+                    case "ok":
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                            .help("Has a finished proxy")
+                    case "bad":
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                            .help((clip.proxyProblem ?? "Unusable proxy") + ". It will be replaced when you render.")
+                    default:
+                        Text("—").foregroundStyle(.tertiary)
+                    }
+                }
+                .width(min: 44, ideal: 54)
             }
         }
     }
@@ -421,7 +437,8 @@ private struct CardDetailView: View {
         case "complete":
             Chip(text: "Fully Proxied", symbol: "checkmark.circle.fill", tone: .success)
         case "partial":
-            Chip(text: "Partial — will re-render", symbol: "arrow.clockwise.circle.fill", tone: .warning)
+            Chip(text: "\(card.proxiedCount)/\(card.clipCount) proxied — will finish the rest",
+                 symbol: "arrow.clockwise.circle.fill", tone: .warning, monospacedDigits: true)
         default:
             if card.alreadyProxied {
                 Chip(text: "Proxied", symbol: "checkmark.circle.fill", tone: .success)

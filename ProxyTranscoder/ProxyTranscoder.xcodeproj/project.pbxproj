@@ -8,6 +8,7 @@
 
 /* Begin PBXBuildFile section */
 		01411D220CEB7889CF6147D8 /* Spacing.swift in Sources */ = {isa = PBXBuildFile; fileRef = B26D666DCC43AB82A33DC730 /* Spacing.swift */; };
+		0356DAB239F977EF55DF42BE /* OutputProfile.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0CCCB5055B5F9858672914F /* OutputProfile.swift */; };
 		05605D984AC9C26CB3FC8ABC /* Chip.swift in Sources */ = {isa = PBXBuildFile; fileRef = 025D56377EB011DF1A1820F0 /* Chip.swift */; };
 		079CADEAE66D789B2EA20FBB /* StatCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5831C107D240C7EF31115059 /* StatCard.swift */; };
 		1DB99E55FA486F3D0F6E9F48 /* SectionLabel.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBF0C40D2FDFEABD06E5D762 /* SectionLabel.swift */; };
@@ -21,6 +22,7 @@
 		651750679D782B70BCB4D90C /* ReviewAssignmentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 808FC8032049C3E653FEFC26 /* ReviewAssignmentView.swift */; };
 		704B5BA461E6EDCCDFA87726 /* CardStyle.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7FB2DCD7BD21B9BF48A3B58C /* CardStyle.swift */; };
 		7FF801B632977301DB38106B /* AppShell.swift in Sources */ = {isa = PBXBuildFile; fileRef = FAF8BCABDE4E553FBA7235D3 /* AppShell.swift */; };
+		82CD674E771F2123B1B933D1 /* OutputProfilesEditor.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8C4FF739A03BCE11F58682E /* OutputProfilesEditor.swift */; };
 		A39E05F04D60CB281D5B58E0 /* ScanResultsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F9C3A6D6810C755D18837D89 /* ScanResultsView.swift */; };
 		AA9F3A31F7F55F4169F7DB80 /* PythonBridge in Resources */ = {isa = PBXBuildFile; fileRef = 9C490C356E068E9A1A66B1A2 /* PythonBridge */; };
 		B1D57AFD264A944DC25E16C7 /* ResultsSummaryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 42D2CA713C1742C90CEB7D1C /* ResultsSummaryView.swift */; };
@@ -53,6 +55,8 @@
 		ABF8BE38F9B679AA70679E0B /* ReorganizeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReorganizeView.swift; sourceTree = "<group>"; };
 		B26D666DCC43AB82A33DC730 /* Spacing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Spacing.swift; sourceTree = "<group>"; };
 		DAEAC6310F18C54203F68DF9 /* AppState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppState.swift; sourceTree = "<group>"; };
+		E8C4FF739A03BCE11F58682E /* OutputProfilesEditor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OutputProfilesEditor.swift; sourceTree = "<group>"; };
+		F0CCCB5055B5F9858672914F /* OutputProfile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OutputProfile.swift; sourceTree = "<group>"; };
 		F9C3A6D6810C755D18837D89 /* ScanResultsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanResultsView.swift; sourceTree = "<group>"; };
 		FAF8BCABDE4E553FBA7235D3 /* AppShell.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppShell.swift; sourceTree = "<group>"; };
 		FBF0C40D2FDFEABD06E5D762 /* SectionLabel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SectionLabel.swift; sourceTree = "<group>"; };
@@ -117,6 +121,7 @@
 			isa = PBXGroup;
 			children = (
 				DAEAC6310F18C54203F68DF9 /* AppState.swift */,
+				F0CCCB5055B5F9858672914F /* OutputProfile.swift */,
 			);
 			path = Models;
 			sourceTree = "<group>";
@@ -135,6 +140,7 @@
 			isa = PBXGroup;
 			children = (
 				96650013409C57A5F6F4A531 /* FolderPickerView.swift */,
+				E8C4FF739A03BCE11F58682E /* OutputProfilesEditor.swift */,
 				1144D49D913160C1A724B874 /* PreflightView.swift */,
 				A11E6785300AAEFA87FC7AF6 /* RenderProgressView.swift */,
 				ABF8BE38F9B679AA70679E0B /* ReorganizeView.swift */,
@@ -218,6 +224,8 @@
 				05605D984AC9C26CB3FC8ABC /* Chip.swift in Sources */,
 				409860DAC454D4F35FA58C34 /* ContentView.swift in Sources */,
 				EDFED6D5645847E247C249DA /* FolderPickerView.swift in Sources */,
+				0356DAB239F977EF55DF42BE /* OutputProfile.swift in Sources */,
+				82CD674E771F2123B1B933D1 /* OutputProfilesEditor.swift in Sources */,
 				5E5ED157A2E34645556DEE16 /* PreflightView.swift in Sources */,
 				DF068D5E586E7258CBE2DE31 /* ProxyTranscoderApp.swift in Sources */,
 				E743744E7271640D4C625B0B /* PythonBridge.swift in Sources */,

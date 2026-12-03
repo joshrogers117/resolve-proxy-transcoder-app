@@ -25,7 +25,10 @@ struct ResultsSummaryView: View {
                 StatusBanner(
                     failCount: failCount,
                     totalRendered: appState.renderResult?.totalRendered ?? 0,
-                    skippedCount: skippedCards.count
+                    skippedCount: skippedCards.count,
+                    profileName: appState.renderResult?.profileName,
+                    profileSummary: appState.renderResult?.profileSummary,
+                    alreadyDone: appState.renderResult?.clipsAlreadyDone ?? 0
                 )
 
                 if !results.isEmpty {
@@ -82,6 +85,9 @@ private struct StatusBanner: View {
     let failCount: Int
     let totalRendered: Int
     let skippedCount: Int
+    var profileName: String? = nil
+    var profileSummary: String? = nil
+    var alreadyDone: Int = 0
 
     private var symbol: String {
         failCount == 0 ? "checkmark.seal.fill" : "exclamationmark.triangle.fill"
@@ -98,6 +104,7 @@ private struct StatusBanner: View {
     private var subtitle: String {
         var parts: [String] = ["\(totalRendered) clip\(totalRendered == 1 ? "" : "s") rendered"]
         if failCount > 0 { parts.append("\(failCount) failed") }
+        if alreadyDone > 0 { parts.append("\(alreadyDone) already had proxies") }
         if skippedCount > 0 { parts.append("\(skippedCount) card\(skippedCount == 1 ? "" : "s") skipped") }
         return parts.joined(separator: " · ")
     }
@@ -116,6 +123,12 @@ private struct StatusBanner: View {
                 Text(subtitle)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
+                if let profileName {
+                    Text("Rendered with \(profileName)" + (profileSummary.map { ": \($0)" } ?? ""))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
             }
 
             Spacer()
@@ -170,6 +183,15 @@ private struct ResultRow: View {
                         .foregroundStyle(.red)
                         .lineLimit(2)
                 }
+                if let failed = result.failedClips, !failed.isEmpty {
+                    FailedClipsList(lines: failed)
+                }
+                ForEach(result.warnings ?? [], id: \.self) { warning in
+                    Label(warning, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .lineLimit(2)
+                }
             }
 
             Spacer()
@@ -196,6 +218,36 @@ private struct ResultRow: View {
                     .foregroundStyle(.secondary)
                     .help("Reveal in Finder")
                 }
+            }
+        }
+    }
+}
+
+/// Clips whose proxy is missing or failed verification. Rendering again
+/// retries exactly these; the rest are kept.
+private struct FailedClipsList: View {
+    let lines: [String]
+    @State private var expanded = false
+
+    private var shown: [String] { expanded ? lines : Array(lines.prefix(3)) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("\(lines.count) clip\(lines.count == 1 ? "" : "s") failed verification — render again to retry \(lines.count == 1 ? "it" : "them")")
+                .font(.caption)
+                .fontWeight(.medium)
+                .foregroundStyle(.red)
+            ForEach(shown, id: \.self) { line in
+                Text(line)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .textSelection(.enabled)
+            }
+            if lines.count > 3 {
+                Button(expanded ? "Show fewer" : "Show all \(lines.count)") { expanded.toggle() }
+                    .buttonStyle(.link)
+                    .font(.caption)
             }
         }
     }
