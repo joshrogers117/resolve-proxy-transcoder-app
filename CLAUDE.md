@@ -64,7 +64,7 @@ xcodebuild -scheme ProxyTranscoder -configuration Debug build
 
 Or open `ProxyTranscoder.xcodeproj` in Xcode and Cmd+R.
 
-Requires: Xcode, macOS 14+, Python 3 (for the bridge subprocess), DaVinci Resolve Studio (must be running for preflight/render).
+Requires: Xcode, macOS 14+, DaVinci Resolve Studio (must be running for preflight/render; bundles `ResolvePython` on Resolve 20/21+, falling back to system/Homebrew Python 3 on older versions).
 
 ## Fail-Safe Design Principle (governing principle)
 

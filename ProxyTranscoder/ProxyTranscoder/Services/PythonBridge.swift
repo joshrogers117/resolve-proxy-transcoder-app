@@ -46,9 +46,13 @@ final class PythonBridge: @unchecked Sendable {
     // MARK: - Process Lifecycle
 
     private func findPython() -> String? {
-        // Homebrew / python.org first: on a Mac without the Command Line
-        // Tools, /usr/bin/python3 is only a stub that pops an install dialog.
+        // Prefer DaVinci Resolve's own bundled universal Python 3 so users on
+        // Resolve 20/21+ don't need a separate Python install. Fall back to
+        // Homebrew / python.org before /usr/bin/python3 (which is only a CLT
+        // install stub on a fresh Mac).
         let candidates = [
+            "/Applications/DaVinci Resolve/DaVinci Resolve.app/Contents/Resources/ResolvePython/ResolvePython",
+            "/Applications/DaVinci Resolve/DaVinci Resolve.app/Contents/Applications/ResolvePython",
             "/opt/homebrew/bin/python3",
             "/usr/local/bin/python3",
             "/Library/Frameworks/Python.framework/Versions/Current/bin/python3",
@@ -488,7 +492,7 @@ enum BridgeError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .pythonNotFound:
-            return "Python 3 not found. Install Python from python.org or Homebrew (or the Xcode Command Line Tools)."
+            return "Python 3 not found. Install DaVinci Resolve Studio (which includes ResolvePython) or install Python 3 from python.org / Homebrew."
         case .bridgeScriptNotFound:
             return "Bridge script not found in app bundle."
         case .notRunning:
