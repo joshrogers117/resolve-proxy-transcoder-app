@@ -46,11 +46,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct ProxyTranscoderApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var appState: AppState
+    @State private var updater: UpdaterController
 
     init() {
         let snapshotDir = SnapshotRunner.requestedDirectory
-        // Snapshot mode never starts the Python bridge or the Resolve monitor.
-        _appState = State(initialValue: AppState(previewMode: snapshotDir != nil))
+        let isSnapshot = snapshotDir != nil
+        // Snapshot mode never starts the Python bridge, Resolve monitor, or Sparkle updater.
+        let state = AppState(previewMode: isSnapshot)
+        let updaterController = UpdaterController(disabled: isSnapshot)
+        updaterController.isBusy = { [weak state] in
+            guard let state else { return false }
+            return state.step == .rendering || state.step == .reorganizing
+        }
+        updaterController.onWillRelaunch = { [weak state] in
+            state?.bridge.stop()
+        }
+        _appState = State(initialValue: state)
+        _updater = State(initialValue: updaterController)
         if let snapshotDir {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
                 MainActor.assumeIsolated {
@@ -73,6 +85,12 @@ struct ProxyTranscoderApp: App {
         .windowStyle(.titleBar)
         .windowToolbarStyle(.unified(showsTitle: false))
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") {
+                    updater.checkForUpdates()
+                }
+                .disabled(!updater.canCheckForUpdates)
+            }
             CommandGroup(replacing: .newItem) {
                 Button("Open Folder…") {
                     appState.chooseFolderAndScan()
@@ -84,7 +102,7 @@ struct ProxyTranscoderApp: App {
                 Button("Output Profiles…") {
                     appState.showProfilesEditor = true
                 }
-                .keyboardShortcut(",", modifiers: .command)
+                .keyboardShortcut(",", modifiers: [.command, .option])
                 .disabled(!appState.canOpenProfilesEditor)
             }
             CommandGroup(after: .help) {
@@ -94,5 +112,69 @@ struct ProxyTranscoderApp: App {
                 }
             }
         }
+        Settings {
+            ProductionSettings()
+                .environment(appState)
+                .environment(updater)
+        }
+    }
+}
+
+private struct ProductionSettings: View {
+    @Environment(AppState.self) private var appState
+    @Environment(UpdaterController.self) private var updater
+
+    var body: some View {
+        @Bindable var updater = updater
+
+        Form {
+            Section("Updates") {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(updater.versionDisplayString)
+                            .font(.body)
+                        if let lastCheck = updater.lastUpdateCheckDate {
+                            Text("Last checked \(lastCheck.formatted(date: .abbreviated, time: .shortened))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer()
+                    Button("Check for Updates…") {
+                        updater.checkForUpdates()
+                    }
+                    .disabled(!updater.canCheckForUpdates)
+                }
+
+                Toggle("Automatically check for updates", isOn: $updater.automaticallyChecksForUpdates)
+                    .disabled(!updater.isAvailable)
+
+                Toggle("Automatically download updates", isOn: $updater.automaticallyDownloadsUpdates)
+                    .disabled(!updater.isAvailable || !updater.automaticallyChecksForUpdates)
+            }
+
+            Section("Production") {
+                Toggle("Emotion Studios Mode", isOn: Binding(
+                    get: { appState.emotionStudiosMode },
+                    set: { enabled in Task { await appState.setEmotionStudiosMode(enabled) } }
+                ))
+                .disabled(!appState.canChangeEmotionStudiosMode)
+            }
+
+            Section("Studio proxy settings") {
+                LabeledContent("Format", value: "QuickTime H.265")
+                LabeledContent("Frame size and audio channels", value: "Match source")
+                LabeledContent("File naming", value: "Source name with .mov extension")
+            }
+
+            Section("Target bitrate by source height") {
+                LabeledContent("Up to 1500 px", value: "4 Mbps")
+                LabeledContent("1501–2500 px", value: "8 Mbps")
+                LabeledContent("2501–3500 px", value: "10 Mbps")
+                LabeledContent("3501 px and above", value: "16 Mbps")
+            }
+        }
+        .formStyle(.grouped)
+        .frame(width: 450, height: 560)
     }
 }

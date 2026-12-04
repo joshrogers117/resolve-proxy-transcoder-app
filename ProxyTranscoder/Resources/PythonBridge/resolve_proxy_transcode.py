@@ -1105,6 +1105,8 @@ def _acceptable_proxy_stems(clip: MediaClip,
     and the card is needlessly re-rendered every run.
     """
     stems = {Path(clip.filename).stem}
+    if profile is not None and profile.is_emotion_studios:
+        return stems
     try:
         stems.add(Path(clip.path).stem)
     except Exception:
@@ -1123,7 +1125,8 @@ def _clip_mtime(clip: MediaClip) -> Optional[float]:
 
 
 def _proxy_problem(path: Path, clip: MediaClip, size: Optional[int] = None,
-                   mtime: Optional[float] = None, check_mtime: bool = True) -> Optional[str]:
+                   mtime: Optional[float] = None, check_mtime: bool = True,
+                   profile: Optional[OutputProfile] = None) -> Optional[str]:
     """Why this proxy file can't stand in for `clip`, or None if it can.
 
     In order: non-trivial size (#48 #77), not genuinely older than its source
@@ -1160,6 +1163,27 @@ def _proxy_problem(path: Path, clip: MediaClip, size: Optional[int] = None,
                 f"{clip.duration_sec:.1f} s")
     if not fps_matches(probe.fps, clip.fps):
         return f"is {probe.fps:g} fps but the source is {clip.fps:g} fps"
+    if profile is not None and profile.is_emotion_studios:
+        if path.suffix.lower() != ".mov" or probe.video_fourcc not in (b"hvc1", b"hev1"):
+            return "isn't a QuickTime H.265 proxy"
+        if not (clip.width and clip.height and probe.raster):
+            return "couldn't be verified against the source frame size"
+        if clip.audio_channels is None or probe.audio_channels is None:
+            return "couldn't be verified against the source audio channels"
+        if probe.audio_channels != clip.audio_channels:
+            return (f"has {probe.audio_channels} audio channels, but the source has "
+                    f"{clip.audio_channels}")
+        expected = (clip.width, clip.height)
+        if probe.raster != expected:
+            return (f"is {probe.raster[0]}×{probe.raster[1]}, but the source is "
+                    f"{expected[0]}×{expected[1]}")
+    if profile is not None and profile.resolution != "source" and probe.raster:
+        expected = output_dimensions(profile, clip.width, clip.height)
+        if all(expected) and probe.raster != expected:
+            actual_w, actual_h = probe.raster
+            expected_w, expected_h = expected
+            return (f"is {actual_w}×{actual_h}, but the profile calls for "
+                    f"{expected_w}×{expected_h}")
     return None
 
 
@@ -1276,7 +1300,7 @@ def _detect_existing_proxies(cards: List[CardInfo], scan_dir: Path,
                 continue
             problem = None
             for path, size, mtime in candidates:
-                problem = _proxy_problem(path, clip, size, mtime)
+                problem = _proxy_problem(path, clip, size, mtime, profile=profile)
                 if problem is None:
                     clip.proxy_state = "ok"
                     break
@@ -5025,7 +5049,8 @@ def _usable_proxy_count(files_by_stem, clips: List[MediaClip],
     n = 0
     for clip in clips:
         for stem in sorted(_acceptable_proxy_stems(clip, profile)):
-            if any(_proxy_problem(p, clip, size, mtime) is None
+            if any(_proxy_problem(p, clip, size, mtime,
+                                  profile=profile if profile and profile.is_emotion_studios else None) is None
                    for p, size, mtime in files_by_stem.get(stem, [])):
                 n += 1
                 break
@@ -5335,7 +5360,11 @@ def prepare_render(cards: List[CardInfo], scan_dir: str,
                              profile=profile, scan_root=scan_root)
     is_selected = selected_card_filter(selected_sources)
     chosen = [card for card in cards if is_selected(card)]
-    removed = sum(remove_unusable_proxies(card, profile) for card in chosen)
+    # Resized renders stage output. Keep the old file until its replacement
+    # passes verification, including when the old file has the wrong raster.
+    removed = 0
+    if profile is None or (profile.resolution == "source" and not profile.is_emotion_studios):
+        removed = sum(remove_unusable_proxies(card, profile) for card in chosen)
     chosen_clips = {id(c) for card in chosen for c in card.clips}
     specs = build_timeline_specs(
         cards, output_mode, output_base,

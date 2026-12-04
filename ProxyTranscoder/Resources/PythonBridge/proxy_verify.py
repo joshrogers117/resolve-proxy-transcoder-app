@@ -39,6 +39,8 @@ class ProxyProbe:
     # QuickTime/MP4 only: the video track's frame rate (stts + mdhd
     # timescale, snapped to a standard rate), None when it can't be read.
     fps: Optional[float] = None
+    raster: Optional[Tuple[int, int]] = None  # coded video width and height
+    video_fourcc: Optional[bytes] = None
 
 
 def _bad(problem: str) -> ProxyProbe:
@@ -246,6 +248,24 @@ def _snap_fps(fps: float) -> float:
     return round(fps, 3)
 
 
+def _video_sample_entry(f, mdia: Tuple[int, int]) -> Tuple[Optional[bytes], Optional[Tuple[int, int]]]:
+    minf = _child(f, *mdia, b"minf")
+    stbl = minf and _child(f, *minf, b"stbl")
+    stsd = stbl and _child(f, *stbl, b"stsd")
+    if not stsd or stsd[1] - stsd[0] < 44:
+        return None, None
+    f.seek(stsd[0])
+    header = f.read(44)
+    if len(header) != 44 or not _be32(header[4:8]):
+        return None, None
+    # VisualSampleEntry width and height, including the eight-byte entry header.
+    entry_size = _be32(header[8:12])
+    if not 36 <= entry_size <= stsd[1] - stsd[0] - 8:
+        return None, None
+    width, height = struct.unpack_from(">HH", header, 40)
+    return header[12:16], (width, height) if width and height else None
+
+
 def _video_fps(f, mdia: Tuple[int, int], timescale: Optional[int]) -> Optional[float]:
     """Frame rate from the video track's stts (time-to-sample) and the mdhd
     timescale: the modal frame delta over at most _MAX_STTS_ENTRIES
@@ -356,6 +376,8 @@ def _probe_quicktime(path: str) -> ProxyProbe:
         moov_body, moov_end = top[b"moov"]
         video_sec: Optional[float] = None
         video_fps: Optional[float] = None
+        video_raster: Optional[Tuple[int, int]] = None
+        video_fourcc: Optional[bytes] = None
         has_video = False
         audio_tracks = 0
         audio_channels = 0
@@ -383,6 +405,11 @@ def _probe_quicktime(path: str) -> ProxyProbe:
                 if hb[8:12] != b"vide":
                     continue
                 has_video = True
+                if video_fourcc is None:
+                    try:
+                        video_fourcc, video_raster = _video_sample_entry(f, mdia)
+                    except ValueError:
+                        pass
                 mdhd = _child(f, mdia[0], mdia[1], b"mdhd")
                 if mdhd:
                     timescale, duration = _mdhd(f, mdhd[0])
@@ -402,7 +429,7 @@ def _probe_quicktime(path: str) -> ProxyProbe:
             return _bad("has an empty video track")
         return ProxyProbe(True, video_sec, None,
                           audio_tracks=audio_tracks, audio_channels=audio_channels,
-                          fps=video_fps)
+                          fps=video_fps, raster=video_raster, video_fourcc=video_fourcc)
 
 
 # ---------------------------------------------------------------------------

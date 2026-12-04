@@ -426,7 +426,7 @@ private struct ProfileForm: View {
         } else {
             note = "Aspect ratio preserved, never upscaled"
         }
-        return "4K DCI (4096×2160) → \(out.width)×\(out.height) · \(note)"
+        return "Example · 4K DCI (4096×2160) → \(out.width)×\(out.height) · \(note)"
     }
 
     private var affixProblem: String? {

@@ -11,7 +11,7 @@ struct OutputProfile: Codable, Identifiable, Hashable {
     var format: String
     var codec: String
     var codecLabel: String
-    var bitrateMode: String       // auto | fixed
+    var bitrateMode: String       // auto | fixed | source_height
     var bitrateKbps: Int
     var encodingProfile: String   // "" = Resolve's default
     var resolution: String        // source | half | quarter | fit_1080p | fit_720p | custom
@@ -98,6 +98,7 @@ struct OutputProfile: Codable, Identifiable, Hashable {
     }
 
     static let defaultID = "builtin.h264-auto"
+    static let emotionStudiosID = "builtin.emotion-studios"
 
     /// H.264 / H.265: the only codecs that take a bitrate.
     var isLongGOP: Bool { family == "h264" || family == "h265" }

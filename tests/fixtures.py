@@ -1100,7 +1100,7 @@ def _qt_sound_trak(duration_sec, channels, timescale=48000):
 
 
 def _qt_proxy_header(duration_sec, audio_channels=0, fps=None, stts_entries=None,
-                     stts_timescale=None):
+                     stts_timescale=None, raster=None, video_fourcc=b"apco"):
     """ftyp + a moov with one video track whose mdhd says duration_sec, plus
     one sound track of ``audio_channels`` channels when that's > 0. ``fps``
     adds a minf/stbl/stts sample table at that frame rate (None, the
@@ -1119,17 +1119,21 @@ def _qt_proxy_header(duration_sec, audio_channels=0, fps=None, stts_entries=None
     mvhd = _qt_atom(b"mvhd", b"\x00\x00\x00\x00" + struct.pack(">IIII", 0, 0, timescale, dur) + b"\x00" * 80)
     mdhd = _qt_atom(b"mdhd", b"\x00\x00\x00\x00" + struct.pack(">IIII", 0, 0, timescale, dur) + b"\x00\x00\x00\x00")
     hdlr = _qt_atom(b"hdlr", b"\x00\x00\x00\x00" + b"mhlr" + b"vide" + b"\x00" * 12)
-    minf = b""
+    table = b""
     if stts_entries:
         # Explicit [(sample_count, delta), ...] against `timescale`.
         body = struct.pack(">I", len(stts_entries)) + b"".join(
             struct.pack(">II", n, d) for n, d in stts_entries)
         stts = _qt_atom(b"stts", b"\x00\x00\x00\x00" + body)
-        minf = _qt_atom(b"minf", _qt_atom(b"stbl", stts))
+        table = stts
     elif delta:
         frames = max(1, int(round(dur / delta)))
         stts = _qt_atom(b"stts", b"\x00\x00\x00\x00" + struct.pack(">III", 1, frames, delta))
-        minf = _qt_atom(b"minf", _qt_atom(b"stbl", stts))
+        table = stts
+    if raster:
+        entry = _qt_atom(video_fourcc, b"\x00" * 24 + struct.pack(">HH", *raster) + b"\x00" * 50)
+        table += _qt_atom(b"stsd", struct.pack(">II", 0, 1) + entry)
+    minf = _qt_atom(b"minf", _qt_atom(b"stbl", table)) if table else b""
     trak = _qt_atom(b"trak", _qt_atom(b"mdia", mdhd + hdlr + minf))
     if audio_channels and audio_channels > 0:
         trak += _qt_sound_trak(duration_sec, audio_channels)
@@ -1147,7 +1151,8 @@ def _mxf_partition(kind):
 
 def write_proxy_file(proxy_dir, stem, size_bytes=9 * 1024, ext=".mov",
                      duration_sec=10.0, broken=None, audio_channels=0, fps=None,
-                     stts_entries=None, stts_timescale=None):
+                     stts_entries=None, stts_timescale=None, raster=None,
+                     video_fourcc=b"apco"):
     """Write a fake proxy ``{proxy_dir}/{stem}{ext}`` of about ``size_bytes``.
 
     It is a minimal FINISHED container, so proxy verification accepts it:
@@ -1189,7 +1194,8 @@ def write_proxy_file(proxy_dir, stem, size_bytes=9 * 1024, ext=".mov",
     else:
         header = b"" if broken == "no_moov" else _qt_proxy_header(duration_sec, audio_channels, fps,
                                                                        stts_entries,
-                                                                       stts_timescale)
+                                                                       stts_timescale, raster,
+                                                                       video_fourcc)
         if broken == "no_moov":
             header = _qt_atom(b"ftyp", b"qt  \x00\x00\x02\x00qt  ")
         mdat_len = max(8, size_bytes - len(header))

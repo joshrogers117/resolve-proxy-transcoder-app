@@ -57,7 +57,7 @@ private struct IdleView: View {
             VStack(alignment: .leading, spacing: Spacing.lg) {
                 header
                 DropZone(isDragOver: isDragOver) { appState.chooseFolderAndScan() }
-                    .frame(height: 210)
+                    .frame(height: 170)
                 if !appState.recentFolders.isEmpty {
                     RecentFoldersSection()
                 }
@@ -85,7 +85,7 @@ private struct IdleView: View {
                 Text("Proxy Transcoder")
                     .font(.system(.title2, design: .rounded))
                     .fontWeight(.semibold)
-                Text("Drop a shoot folder or camera card to transcode proxies in Resolve.")
+                Text("Render proxies and dailies in DaVinci Resolve.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -113,26 +113,16 @@ private struct DropZone: View {
                     )
                 VStack(spacing: Spacing.sm) {
                     Image(systemName: isDragOver ? "arrow.down.circle.fill" : "arrow.down.to.line.circle")
-                        .font(.system(size: 38, weight: .light))
+                        .font(.system(size: 29, weight: .light))
                         .foregroundStyle(isDragOver ? Color.accentColor : Color.secondary)
                         .symbolRenderingMode(.hierarchical)
-                    Text(isDragOver ? "Release to scan" : "Drop a folder here")
+                    Text(isDragOver ? "Release to scan" : "Choose Folder…")
                         .font(.headline)
-                    Text("Shoot folder, DIT offload or a single camera card")
+                    Text("Or drop a shoot folder or camera card here")
                         .font(.callout)
                         .foregroundStyle(.secondary)
-                    Text("Choose Folder…")
-                        .font(.callout.weight(.medium))
-                        .padding(.horizontal, Spacing.md)
-                        .padding(.vertical, 5)
-                        .background(.background, in: Capsule())
-                        .overlay(Capsule().strokeBorder(Color.secondary.opacity(0.35), lineWidth: 0.5))
-                        .shadow(color: .black.opacity(0.06), radius: 1, y: 1)
-                        .padding(.top, Spacing.xs)
                 }
                 .padding(.horizontal, Spacing.lg)
-            .padding(.top, Spacing.md)
-            .padding(.bottom, Spacing.xl)
             }
             .contentShape(RoundedRectangle(cornerRadius: Radius.lg, style: .continuous))
         }
@@ -243,27 +233,46 @@ private struct ActiveProfileBar: View {
     @Environment(AppState.self) private var appState
 
     var body: some View {
-        HStack(spacing: Spacing.md) {
-            VStack(alignment: .leading, spacing: 3) {
-                ProfilePicker()
-                    .fixedSize()
-                if let profile = appState.selectedProfile {
-                    Text(profile.compactSummary)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .help(profile.summary ?? profile.compactSummary)
+        Group {
+            if appState.emotionStudiosMode {
+                EmotionStudiosPresetSummary()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                HStack(spacing: Spacing.md) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        ProfilePicker()
+                            .fixedSize()
+                        if let profile = appState.selectedProfile {
+                            Text(profile.compactSummary)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .help(profile.summary ?? profile.compactSummary)
+                        }
+                    }
+                    Spacer(minLength: Spacing.sm)
+                    Button("Customize…") { appState.showProfilesEditor = true }
+                        .disabled(!appState.canOpenProfilesEditor)
                 }
             }
-            Spacer(minLength: Spacing.sm)
-            Button("Customize…") { appState.showProfilesEditor = true }
-                .disabled(!appState.canOpenProfilesEditor)
         }
         .padding(.horizontal, Spacing.lg)
         .padding(.vertical, Spacing.md)
         .background(.bar)
         .overlay(Divider(), alignment: .top)
+    }
+}
+
+struct EmotionStudiosPresetSummary: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: Spacing.xs) {
+            Label("Emotion Studios Mode", systemImage: "lock.fill")
+                .font(.callout.weight(.semibold))
+            Text("QuickTime H.265 · Source size · Source audio channels")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
     }
 }
 
@@ -277,11 +286,8 @@ private struct ReadyView: View {
         GeometryReader { geo in
             ScrollView {
                 VStack(alignment: .leading, spacing: Spacing.md) {
-                    // The card list takes the extra height when the window
-                    // is made taller (the other sections need ~480 pt).
-                    SourceCardsSection(maxListHeight: geo.size.height - 480)
-                    OutputSection()
-                    DestinationSection()
+                    SourceCardsSection(maxListHeight: geo.size.height - 320)
+                    RenderSettingsSection()
                     IssuesSection()
                 }
                 .padding(.horizontal, Spacing.lg)
@@ -314,7 +320,12 @@ private struct StartBar: View {
     private var primaryText: String {
         if appState.selectedCardCount == 0 { return "Select at least one card" }
         guard let toRender else { return "\(Format.plural(appState.selectedClipCount, "clip")) selected" }
-        if toRender == 0 { return "All clips already proxied" }
+        if toRender == 0 {
+            if appState.selectedCards.contains(where: { ($0.proxyConflictCount ?? 0) > 0 }) {
+                return "Existing proxies conflict"
+            }
+            return "All clips already proxied"
+        }
         return "\(Format.plural(toRender, "clip")) to render"
     }
 
@@ -386,13 +397,6 @@ private struct StartBar: View {
                 .font(.caption)
                 .monospacedDigit()
                 .help(appState.startBlockedReason ?? "")
-                if appState.attentionCardCount > 0 {
-                    Label("\(Format.plural(appState.attentionCardCount, "card")) need\(appState.attentionCardCount == 1 ? "s" : "") a look",
-                          systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                        .help("Flagged cards (no confident camera label, or a collision) are listed first. They still render; label them before organizing.")
-                }
             }
             Spacer(minLength: Spacing.sm)
             Button {

@@ -62,10 +62,12 @@ struct SourceCardsSection: View {
                 .padding(.bottom, Spacing.sm + 2)
             Divider()
             cardList
-            Divider()
-            footer
-                .padding(.horizontal, Spacing.md)
-                .padding(.vertical, Spacing.sm)
+            if appState.cards.count > 1 || appState.isSyncingResolve || appState.skippedInCameraProxyCount > 0 {
+                Divider()
+                footer
+                    .padding(.horizontal, Spacing.md)
+                    .padding(.vertical, Spacing.sm)
+            }
         }
         .groupBox()
         .sheet(item: $inspectedCard) { card in
@@ -112,11 +114,6 @@ struct SourceCardsSection: View {
             .controlSize(.small)
             .disabled(!appState.canChangeFolder)
             .help("Rescan this folder (picks up cards added since the last scan)")
-
-            Button("Change…") { appState.chooseFolderAndScan() }
-                .controlSize(.small)
-                .disabled(!appState.canChangeFolder)
-                .help("Open another folder (⌘O)")
 
             organizeButton
         }
@@ -179,7 +176,7 @@ struct SourceCardsSection: View {
                                 .frame(height: Self.rowHeight)
                         }
                     } header: {
-                        groupHeader(group.camera, count: group.cards.count)
+                        groupHeader(group.camera)
                     }
                 }
             }
@@ -189,7 +186,7 @@ struct SourceCardsSection: View {
         .scrollBounceBehavior(.basedOnSize)
     }
 
-    private func groupHeader(_ camera: String, count: Int) -> some View {
+    private func groupHeader(_ camera: String) -> some View {
         HStack(spacing: 6) {
             Image(systemName: symbol(for: camera))
                 .font(.caption)
@@ -197,10 +194,6 @@ struct SourceCardsSection: View {
             Text(camera)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
-            Text("\(count)")
-                .font(.caption2.weight(.medium))
-                .monospacedDigit()
-                .foregroundStyle(.tertiary)
             Spacer()
         }
         .padding(.horizontal, Spacing.md)
@@ -226,15 +219,16 @@ struct SourceCardsSection: View {
                 .monospacedDigit()
                 .lineLimit(1)
 
-            HStack(spacing: 2) {
-                Button("All") { appState.selectAllCards() }
-                    .disabled(appState.allCardsSelected)
-                Text("/").foregroundStyle(.tertiary)
-                Button("None") { appState.deselectAllCards() }
-                    .disabled(appState.selectedCardCount == 0)
+            if appState.cards.count > 1 {
+                HStack(spacing: Spacing.sm) {
+                    Button("All") { appState.selectAllCards() }
+                        .disabled(appState.allCardsSelected)
+                    Button("None") { appState.deselectAllCards() }
+                        .disabled(appState.selectedCardCount == 0)
+                }
+                .buttonStyle(.link)
+                .font(.caption)
             }
-            .buttonStyle(.link)
-            .font(.caption)
 
             Spacer(minLength: Spacing.xs)
 
@@ -252,10 +246,6 @@ struct SourceCardsSection: View {
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
                     .help(inCameraProxyHelp)
-            } else if appState.resolveSynced {
-                Label("Resolve specs read", systemImage: "checkmark")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
             }
         }
     }
@@ -366,9 +356,11 @@ private struct CardRow: View {
                 .monospacedDigit()
                 .opacity(dimmed)
 
-            ProxyStatusPill(card: card)
-                .frame(minWidth: 70, alignment: .trailing)
-                .opacity(dimmed)
+            if card.alreadyProxied || card.proxyStatus == "complete"
+                || card.proxiedCount > 0 || (card.proxyBadCount ?? 0) > 0 || (card.proxyConflictCount ?? 0) > 0 {
+                ProxyStatusPill(card: card)
+                    .opacity(dimmed)
+            }
 
             Button(action: inspect) {
                 Image(systemName: "info.circle")
@@ -395,7 +387,7 @@ struct ProxyStatusPill: View {
         let proxied = card.proxiedCount > 0
             ? "\(card.proxiedCount) of \(card.clipCount) clips already have proxies. "
             : ""
-        return proxied + "\(Format.plural(n, "clip")) already \(n == 1 ? "has" : "have") a finished proxy with the same name in this destination that belongs to another clip (different length, frame rate or age). They're left alone and skipped; turn on “Re-render proxied clips” to replace them."
+        return proxied + "\(Format.plural(n, "clip")) \(n == 1 ? "has" : "have") a same-name proxy that doesn't match this source or profile. Open Card Info for details, or choose a different destination."
     }
 
     var body: some View {
@@ -473,7 +465,7 @@ struct CardInspectorSheet: View {
             }
             .padding(Spacing.md)
         }
-        .frame(minWidth: 520, idealWidth: 560, minHeight: 420, idealHeight: 480)
+        .frame(minWidth: 620, idealWidth: 670, minHeight: 420, idealHeight: 480)
         .onAppear { labelText = appState.cameraAssignments[cardSource] ?? "" }
     }
 
@@ -547,7 +539,7 @@ struct CardInspectorSheet: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             if let conflicts = card.proxyConflictCount, conflicts > 0 {
-                Label("\(Format.plural(conflicts, "clip")) already \(conflicts == 1 ? "has" : "have") a finished proxy of the same name in this destination that belongs to another clip. \(conflicts == 1 ? "It's" : "They're") left alone unless you turn on “Re-render proxied clips”.",
+                Label("\(Format.plural(conflicts, "clip")) \(conflicts == 1 ? "has" : "have") a same-name proxy that doesn't match this source or profile. Turn on “Re-render proxied clips” to replace \(conflicts == 1 ? "it" : "them").",
                       systemImage: "exclamationmark.octagon.fill")
                     .font(.caption)
                     .foregroundStyle(.red)
@@ -630,10 +622,10 @@ struct CardInspectorSheet: View {
             }
             .width(min: 40, ideal: 48)
             TableColumn("Codec") { clip in
-                if let c = clip.codec { Text(c).lineLimit(1) }
+                if let c = clip.codec { Text(c).lineLimit(1).help(c) }
                 else { Text(clip.extension.uppercased()).foregroundStyle(.secondary) }
             }
-            .width(min: 60, ideal: 90)
+            .width(min: 85, ideal: 110)
             TableColumn("Proxy") { clip in
                 switch clip.proxyState {
                 case "ok":

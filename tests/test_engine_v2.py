@@ -146,11 +146,12 @@ class SchemaTests(unittest.TestCase):
 
 class BuiltinTests(unittest.TestCase):
 
-    def test_original_four_unchanged_and_two_added(self):
+    def test_builtins_keep_existing_ids(self):
         ids = [p.id for p in op.BUILTIN_PROFILES]
         self.assertEqual(ids[:4], ["builtin.h264-auto", "builtin.h265-auto",
                                    "builtin.prores-proxy", "builtin.prores-lt"])
-        self.assertEqual(ids[4:], ["builtin.prores-proxy-1080p", "builtin.h264-1080p-proxy"])
+        self.assertEqual(ids[4:], ["builtin.prores-proxy-1080p", "builtin.h264-1080p-proxy",
+                                   op.EMOTION_STUDIOS_PROFILE_ID])
         for p in op.BUILTIN_PROFILES[:4]:
             self.assertEqual(p.resolution, "source")
             self.assertFalse(p.renames_output)
@@ -3536,7 +3537,7 @@ class FailedQueueStagingTests(EngineCase):
         proj = NoQueue(self.events)
         _, results = self.render(proj, SUFFIX)
         self.assertFalse(results[0].success)
-        self.assertEqual(results[0].error, "Failed to add render job")
+        self.assertIn("Resolve rejected the H.264 render job at 3840×2160", results[0].error)
         leftovers = [n for n in os.listdir(self.pdir) if n.startswith(".ptx_staging_")] \
             if os.path.isdir(self.pdir) else []
         self.assertEqual(leftovers, [])

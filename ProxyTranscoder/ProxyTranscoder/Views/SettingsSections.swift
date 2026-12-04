@@ -1,83 +1,6 @@
 import SwiftUI
 import AppKit
 
-/// Section title used inside the grouped boxes.
-private struct BoxTitle: View {
-    let title: String
-    let symbol: String
-
-    var body: some View {
-        Label {
-            Text(title).font(.headline)
-        } icon: {
-            Image(systemName: symbol).foregroundStyle(.secondary)
-        }
-    }
-}
-
-// MARK: - Output
-
-/// The output preset: pick a profile, see exactly what it writes, and
-/// whether this Resolve can render it.
-struct OutputSection: View {
-    @Environment(AppState.self) private var appState
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: Spacing.sm + 2) {
-            HStack(spacing: Spacing.sm) {
-                BoxTitle(title: "Output", symbol: "film")
-                Spacer(minLength: Spacing.sm)
-                ProfilePicker()
-                    .frame(maxWidth: 240)
-                Button("Customize…") { appState.showProfilesEditor = true }
-                    .help("Edit codec, size, audio and naming (⌘,)")
-                    .disabled(!appState.canOpenProfilesEditor)
-            }
-
-            if let profile = appState.selectedProfile {
-                SpecPills(profile: profile)
-            }
-
-            CodecStatusLine()
-        }
-        .padding(Spacing.md)
-        .groupBox()
-    }
-}
-
-/// The spec at a glance: container + codec, raster, audio, naming.
-struct SpecPills: View {
-    let profile: OutputProfile
-
-    private var codecText: String {
-        var parts = [profile.containerLabel, profile.displayCodec]
-        if let bitrate = profile.bitrateLabel { parts.append(bitrate) }
-        if !profile.encodingProfile.isEmpty { parts.append(profile.encodingProfile) }
-        return parts.joined(separator: " · ")
-    }
-
-    var body: some View {
-        FlowLayout(spacing: 6, lineSpacing: 6) {
-            Chip(text: codecText, symbol: "shippingbox")
-                .help("Container and codec")
-            Chip(text: profile.rasterLabel, symbol: "aspectratio")
-                .help(profile.padsToFrame
-                      ? "Frame size (scaled to fit, then letterboxed/pillarboxed to the exact frame)"
-                      : "Frame size (aspect ratio is always kept; never upscaled)")
-            Chip(text: profile.audioLabel, symbol: profile.exportsAudio ? "waveform" : "speaker.slash")
-                .help("Audio")
-            if let lut = profile.lutLabel {
-                Chip(text: lut, symbol: "camera.filters", tone: .accent)
-                    .help(profile.lutMode == "custom" ? profile.lutPath : "Each clip's matching camera .cube LUT is applied when present")
-            }
-            if profile.renamesOutput {
-                Chip(text: profile.namingExample(sampleStem: "<clip>"), symbol: "textformat", tone: .accent)
-                    .help("Proxy file names. Premiere relinks by name, so keep the prefix/suffix in mind when attaching.")
-            }
-        }
-    }
-}
-
 private struct CodecStatusLine: View {
     @Environment(AppState.self) private var appState
 
@@ -91,8 +14,7 @@ private struct CodecStatusLine: View {
             } else if let check = appState.preflightResult?.profileCheck {
                 switch check.status {
                 case "ok" where appState.resolveConnected:
-                    Label("Ready in Resolve", systemImage: "checkmark.circle.fill")
-                        .foregroundStyle(.green)
+                    EmptyView()
                 case "error":
                     Label(check.message ?? "Resolve can't render this profile.", systemImage: "xmark.octagon.fill")
                         .foregroundStyle(.red)
@@ -116,100 +38,129 @@ private struct CodecStatusLine: View {
             } else if !appState.resolveConnected {
                 Label("Open Resolve to verify the codec", systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.orange)
-            } else {
-                Label("Verified when a folder is loaded", systemImage: "circle.dashed")
-                    .foregroundStyle(.secondary)
             }
         }
         .font(.caption)
     }
 }
 
-// MARK: - Destination
-
-struct DestinationSection: View {
+/// The controls used on every run, with per-folder routing and project
+/// settings available on demand.
+struct RenderSettingsSection: View {
     @Environment(AppState.self) private var appState
-    @State private var showFolders = false
+    @State private var showOptions = false
 
     /// Selected cards grouped by the proxy folder they render into.
     private var destinations: [(folder: String, cards: [CardInfo])] {
-        let selected = appState.cards.filter { appState.isCardSelected($0) }
-        let grouped = Dictionary(grouping: selected) { $0.proxyFolder ?? "" }
+        guard !appState.isRefreshingPreflight, appState.refreshError == nil,
+              appState.outputMode != "custom_root" || appState.customOutputPath != nil else { return [] }
+        let grouped = Dictionary(grouping: appState.selectedCards) { $0.proxyFolder ?? "" }
         return grouped
             .map { (folder: $0.key, cards: $0.value.sorted { $0.cardId < $1.cardId }) }
             .sorted { $0.folder < $1.folder }
     }
 
-    private var showRerenderToggle: Bool {
-        (appState.preflightResult?.clipsProxied ?? 0) > 0
-            || !(appState.preflightResult?.skippedCards ?? []).isEmpty
-            || appState.forceRerender
+    private var showRerenderInMainView: Bool {
+        appState.selectedCards.contains { ($0.proxyConflictCount ?? 0) > 0 }
     }
 
     var body: some View {
         @Bindable var state = appState
         VStack(alignment: .leading, spacing: Spacing.sm + 2) {
+            if appState.emotionStudiosMode {
+                EmotionStudiosPresetSummary()
+            } else {
+                HStack(spacing: Spacing.sm) {
+                    rowLabel("Preset")
+                    ProfilePicker()
+                    Spacer(minLength: Spacing.sm)
+                    Button("Edit Presets…") { appState.showProfilesEditor = true }
+                        .help("Edit codec, size, audio and naming (⌥⌘,)")
+                        .disabled(!appState.canOpenProfilesEditor)
+                }
+
+                if let profile = appState.selectedProfile {
+                    Text(profile.compactSummary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .help(profile.summary ?? profile.compactSummary)
+                }
+            }
+            CodecStatusLine()
+
+            Divider()
+
             HStack(spacing: Spacing.sm) {
-                BoxTitle(title: "Destination", symbol: "externaldrive")
-                Spacer(minLength: Spacing.sm)
+                rowLabel("Save to")
                 Picker("Proxy destination", selection: $state.outputMode) {
                     Text("Beside Originals").tag("sibling")
                     Text("Custom Folder").tag("custom_root")
                 }
-                .pickerStyle(.segmented)
                 .labelsHidden()
-                .fixedSize()
+                Spacer(minLength: Spacing.sm)
             }
 
             if appState.outputMode == "custom_root" {
                 customFolderRow
-            } else {
-                Text("Each camera folder gets a “_Proxy” folder next to it.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
 
-            if !destinations.isEmpty, !(destinations.count == 1 && destinations[0].folder.isEmpty) {
-                DisclosureGroup(isExpanded: $showFolders) {
-                    VStack(alignment: .leading, spacing: 6) {
+            if showRerenderInMainView {
+                rerenderToggle
+            }
+
+            DisclosureGroup(optionsTitle, isExpanded: $showOptions) {
+                VStack(alignment: .leading, spacing: Spacing.sm) {
+                    Picker("Resolve project", selection: $state.resolveProjectMode) {
+                        Text("Reuse “Proxy Transcoder”").tag("reuse")
+                        Text("New project per run").tag("new")
+                    }
+                    .fixedSize()
+
+                    if !showRerenderInMainView && (appState.forceRerender
+                        || (appState.preflightResult?.clipsProxied ?? 0) > 0
+                        || !(appState.preflightResult?.skippedCards ?? []).isEmpty) {
+                        rerenderToggle
+                    }
+
+                    if destinations.contains(where: { !$0.folder.isEmpty }) {
+                        Text("Proxy folders")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
                         ForEach(destinations, id: \.folder) { dest in
                             destinationRow(dest)
                         }
                     }
-                    .padding(.top, Spacing.xs)
-                } label: {
-                    Text("Where proxies will go (\(Format.plural(destinations.count, "folder")))")
-                        .font(.callout)
-                        .contentShape(Rectangle())
-                        .onTapGesture { withAnimation(.easeOut(duration: 0.15)) { showFolders.toggle() } }
                 }
-            }
-
-            Divider().padding(.vertical, 2)
-
-            HStack(spacing: Spacing.md) {
-                if showRerenderToggle {
-                    Toggle("Re-render proxied clips", isOn: $state.forceRerender)
-                        .toggleStyle(.checkbox)
-                        .help(appState.forceRerender
-                              ? "Every selected clip renders again. Old proxies are replaced only after the new file verifies."
-                              : "Off: clips with a finished proxy are skipped.")
-                }
-                Spacer(minLength: Spacing.sm)
-                Text("Resolve project")
-                    .foregroundStyle(.secondary)
-                Picker("Resolve project", selection: $state.resolveProjectMode) {
-                    Text("Reuse “Proxy Transcoder”").tag("reuse")
-                    Text("New project per run").tag("new")
-                }
-                .labelsHidden()
-                .fixedSize()
+                .padding(.top, Spacing.sm)
             }
             .font(.callout)
-            .controlSize(.small)
         }
         .padding(Spacing.md)
         .groupBox()
+    }
+
+    private var optionsTitle: String {
+        if appState.forceRerender && !showRerenderInMainView && !showOptions {
+            return "Render Options · Re-render enabled"
+        }
+        return "Render Options"
+    }
+
+    private func rowLabel(_ title: String) -> some View {
+        Text(title)
+            .font(.callout.weight(.semibold))
+            .frame(width: 57, alignment: .leading)
+    }
+
+    private var rerenderToggle: some View {
+        @Bindable var state = appState
+        return Toggle("Re-render proxied clips", isOn: $state.forceRerender)
+            .toggleStyle(.checkbox)
+            .font(.callout)
+            .help(appState.forceRerender
+                  ? "Every selected clip renders again. Old proxies are replaced only after the new file verifies."
+                  : "Off: clips with a finished proxy are skipped.")
     }
 
     private var customFolderRow: some View {
@@ -237,10 +188,6 @@ struct DestinationSection: View {
                 Label(error, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(.red)
-            } else {
-                Text("Proxies go into “{Camera}_Proxy” folders here, e.g. on LucidLink.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
         }
     }
@@ -344,12 +291,9 @@ struct IssuesSection: View {
                         Label(Format.plural(warnings.count, "warning"), systemImage: "exclamationmark.triangle.fill")
                             .font(.callout.weight(.medium))
                             .foregroundStyle(.orange)
-                            .contentShape(Rectangle())
-                            .onTapGesture { withAnimation(.easeOut(duration: 0.15)) { showWarnings.toggle() } }
                     }
                     .padding(.horizontal, Spacing.md)
                     .padding(.vertical, Spacing.sm + 2)
-                    .groupBox()
                 }
             }
         }

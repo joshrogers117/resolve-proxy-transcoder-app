@@ -18,10 +18,13 @@
 		5A72D5FBAF21B2F458781123 /* SectionCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = A8C416CF2260EAEBC6368054 /* SectionCard.swift */; };
 		64A4E94B915E5900BB654251 /* RenderProgressView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11E6785300AAEFA87FC7AF6 /* RenderProgressView.swift */; };
 		651750679D782B70BCB4D90C /* ReviewAssignmentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 808FC8032049C3E653FEFC26 /* ReviewAssignmentView.swift */; };
+		7049FF05625BDE7656005070 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = C27E58519F73D39F31D8BEBE /* Assets.xcassets */; };
 		704B5BA461E6EDCCDFA87726 /* CardStyle.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7FB2DCD7BD21B9BF48A3B58C /* CardStyle.swift */; };
 		71734D52EA6D8E7B1EF5B4B7 /* Formatting.swift in Sources */ = {isa = PBXBuildFile; fileRef = 38F7BE2F080334F58C6B3DDF /* Formatting.swift */; };
 		7FF801B632977301DB38106B /* AppShell.swift in Sources */ = {isa = PBXBuildFile; fileRef = FAF8BCABDE4E553FBA7235D3 /* AppShell.swift */; };
 		82CD674E771F2123B1B933D1 /* OutputProfilesEditor.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8C4FF739A03BCE11F58682E /* OutputProfilesEditor.swift */; };
+		860C063EA4A0D42ED4B9AE36 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = DAAFC4D342445EB823607BA7 /* Sparkle */; };
+		A2829839293A471D099AA957 /* UpdaterController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5487EF27B4F6EF1F03767BFF /* UpdaterController.swift */; };
 		AA9F3A31F7F55F4169F7DB80 /* PythonBridge in Resources */ = {isa = PBXBuildFile; fileRef = 9C490C356E068E9A1A66B1A2 /* PythonBridge */; };
 		B1025C785E96B41624BCBF38 /* MainUtilityView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8824F830D1F6D9CCCAD4B067 /* MainUtilityView.swift */; };
 		B1D57AFD264A944DC25E16C7 /* ResultsSummaryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 42D2CA713C1742C90CEB7D1C /* ResultsSummaryView.swift */; };
@@ -43,6 +46,8 @@
 		38F7BE2F080334F58C6B3DDF /* Formatting.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Formatting.swift; sourceTree = "<group>"; };
 		42D2CA713C1742C90CEB7D1C /* ResultsSummaryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResultsSummaryView.swift; sourceTree = "<group>"; };
 		4BEAB924C0343A01E7CBCF5F /* StatusViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusViews.swift; sourceTree = "<group>"; };
+		5487EF27B4F6EF1F03767BFF /* UpdaterController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdaterController.swift; sourceTree = "<group>"; };
+		597C1C6EC05ECADC8EC3F9BF /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		7C1294A90325F471DD6869FC /* PythonBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PythonBridge.swift; sourceTree = "<group>"; };
 		7FB2DCD7BD21B9BF48A3B58C /* CardStyle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CardStyle.swift; sourceTree = "<group>"; };
 		808FC8032049C3E653FEFC26 /* ReviewAssignmentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReviewAssignmentView.swift; sourceTree = "<group>"; };
@@ -55,12 +60,24 @@
 		A8C416CF2260EAEBC6368054 /* SectionCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SectionCard.swift; sourceTree = "<group>"; };
 		ABF8BE38F9B679AA70679E0B /* ReorganizeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReorganizeView.swift; sourceTree = "<group>"; };
 		B26D666DCC43AB82A33DC730 /* Spacing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Spacing.swift; sourceTree = "<group>"; };
+		C27E58519F73D39F31D8BEBE /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		DAEAC6310F18C54203F68DF9 /* AppState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppState.swift; sourceTree = "<group>"; };
 		E8C4FF739A03BCE11F58682E /* OutputProfilesEditor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OutputProfilesEditor.swift; sourceTree = "<group>"; };
 		EF5A08ED0A534F7B86DBD555 /* CardsSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CardsSection.swift; sourceTree = "<group>"; };
 		F0CCCB5055B5F9858672914F /* OutputProfile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OutputProfile.swift; sourceTree = "<group>"; };
 		FAF8BCABDE4E553FBA7235D3 /* AppShell.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppShell.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		3A9899AA9475A31437C88899 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				860C063EA4A0D42ED4B9AE36 /* Sparkle in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
 		16219FDAF726C3813E709177 /* Products */ = {
@@ -74,7 +91,9 @@
 		3EFDBB5BF5D7E0488EEA7485 /* ProxyTranscoder */ = {
 			isa = PBXGroup;
 			children = (
+				C27E58519F73D39F31D8BEBE /* Assets.xcassets */,
 				9A17CC64F839CFCCDDF30229 /* ContentView.swift */,
+				597C1C6EC05ECADC8EC3F9BF /* Info.plist */,
 				97620E6F083F3578EDDE2AD0 /* ProxyTranscoder.entitlements */,
 				1A16250E6CE6FD1DA0D9A0EA /* ProxyTranscoderApp.swift */,
 				799F8464DC47E7878758ADCA /* Debug */,
@@ -122,6 +141,7 @@
 			isa = PBXGroup;
 			children = (
 				7C1294A90325F471DD6869FC /* PythonBridge.swift */,
+				5487EF27B4F6EF1F03767BFF /* UpdaterController.swift */,
 			);
 			path = Services;
 			sourceTree = "<group>";
@@ -168,6 +188,8 @@
 			buildPhases = (
 				98D168E774E5643F51882AB9 /* Sources */,
 				6DAC765D0E0D02D951567F16 /* Resources */,
+				3A9899AA9475A31437C88899 /* Frameworks */,
+				E1FDF724BE1679165EA96B0E /* Strip Python Cache from App Bundle */,
 			);
 			buildRules = (
 			);
@@ -175,6 +197,7 @@
 			);
 			name = ProxyTranscoder;
 			packageProductDependencies = (
+				DAAFC4D342445EB823607BA7 /* Sparkle */,
 			);
 			productName = ProxyTranscoder;
 			productReference = A3D9BABED2BC39A553FE0C5A /* ProxyTranscoder.app */;
@@ -189,6 +212,10 @@
 				BuildIndependentTargetsInParallel = YES;
 				LastUpgradeCheck = 1600;
 				TargetAttributes = {
+					04C85CB786F13EDADCFBE5A4 = {
+						DevelopmentTeam = QZ3D4MK87J;
+						ProvisioningStyle = Automatic;
+					};
 				};
 			};
 			buildConfigurationList = 2D146B631ECBCDB89FF0675D /* Build configuration list for PBXProject "ProxyTranscoder" */;
@@ -200,6 +227,9 @@
 			);
 			mainGroup = B3D81A609355AB26CD8D2565;
 			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				0A839B895C1B754B10B0F6EE /* XCRemoteSwiftPackageReference "Sparkle" */,
+			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 16219FDAF726C3813E709177 /* Products */;
 			projectDirPath = "";
@@ -215,11 +245,34 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				7049FF05625BDE7656005070 /* Assets.xcassets in Resources */,
 				AA9F3A31F7F55F4169F7DB80 /* PythonBridge in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		E1FDF724BE1679165EA96B0E /* Strip Python Cache from App Bundle */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Strip Python Cache from App Bundle";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "PY_RES=\"${BUILT_PRODUCTS_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/PythonBridge\"\nif [ -d \"${PY_RES}\" ]; then\n  find \"${PY_RES}\" -name \"__pycache__\" -type d -exec rm -rf {} +\n  find \"${PY_RES}\" \\( -name \"*.pyc\" -o -name \"*.pyo\" -o -name \".DS_Store\" \\) -delete\nfi\n";
+		};
+/* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		98D168E774E5643F51882AB9 /* Sources */ = {
@@ -249,6 +302,7 @@
 				54E64D750189064F861DABAE /* SnapshotRunner.swift in Sources */,
 				01411D220CEB7889CF6147D8 /* Spacing.swift in Sources */,
 				4DAA26E4A41F13E2680C28A0 /* StatusViews.swift in Sources */,
+				A2829839293A471D099AA957 /* UpdaterController.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -260,11 +314,13 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = ProxyTranscoder/ProxyTranscoder.entitlements;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
 				CURRENT_PROJECT_VERSION = 1;
-				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_CFBundleDisplayName = "Proxy Transcoder";
-				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.video";
+				DEVELOPMENT_TEAM = QZ3D4MK87J;
+				ENABLE_HARDENED_RUNTIME = YES;
+				INFOPLIST_FILE = ProxyTranscoder/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
@@ -401,17 +457,22 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = ProxyTranscoder/ProxyTranscoder.entitlements;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO;
+				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
 				CURRENT_PROJECT_VERSION = 1;
-				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_CFBundleDisplayName = "Proxy Transcoder";
-				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.video";
+				DEAD_CODE_STRIPPING = YES;
+				DEVELOPMENT_TEAM = QZ3D4MK87J;
+				ENABLE_HARDENED_RUNTIME = YES;
+				INFOPLIST_FILE = ProxyTranscoder/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
 				MARKETING_VERSION = 0.1.0;
+				OTHER_CODE_SIGN_FLAGS = "--timestamp";
 				PRODUCT_BUNDLE_IDENTIFIER = com.emotionstudios.ProxyTranscoder;
 				SDKROOT = macosx;
 				SWIFT_VERSION = 5.10;
@@ -440,6 +501,25 @@
 			defaultConfigurationName = Debug;
 		};
 /* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		0A839B895C1B754B10B0F6EE /* XCRemoteSwiftPackageReference "Sparkle" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/sparkle-project/Sparkle";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 2.10.0;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		DAAFC4D342445EB823607BA7 /* Sparkle */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 0A839B895C1B754B10B0F6EE /* XCRemoteSwiftPackageReference "Sparkle" */;
+			productName = Sparkle;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = 27625DF396D554AFCF0F6290 /* Project object */;
 }

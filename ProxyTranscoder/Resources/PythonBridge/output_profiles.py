@@ -37,6 +37,7 @@ log = logging.getLogger("output_profiles")
 
 PROFILES_FILE_VERSION = 1
 DEFAULT_PROFILE_ID = "builtin.h264-auto"
+EMOTION_STUDIOS_PROFILE_ID = "builtin.emotion-studios"
 BUILTIN_PREFIX = "builtin."
 
 
@@ -178,7 +179,7 @@ class OutputProfile:
     format: str                 # Resolve render format id, e.g. "mov"
     codec: str                  # Resolve render codec id, e.g. "H264"
     codec_label: str = ""       # Resolve's description ("H.264"); a fallback match
-    bitrate_mode: str = "auto"  # auto (resolution/fps ladder) | fixed
+    bitrate_mode: str = "auto"  # auto | fixed | source_height (studio mode)
     bitrate_kbps: int = 0       # fixed mode
     encoding_profile: str = ""  # H.264/H.265 only; "" = Resolve's default
     resolution: str = "source"  # see RESOLUTION_MODES (aspect always kept)
@@ -204,6 +205,10 @@ class OutputProfile:
     @property
     def applies_lut(self) -> bool:
         return self.lut_mode in ("sidecar", "custom")
+
+    @property
+    def is_emotion_studios(self) -> bool:
+        return self.id == EMOTION_STUDIOS_PROFILE_ID
 
     @property
     def pads_to_box(self) -> bool:
@@ -283,7 +288,8 @@ def normalize_profile(data: dict, *, builtin: bool = False) -> OutputProfile:
     family = codec_family(codec, codec_label)
 
     mode = str(data.get("bitrate_mode") or "auto")
-    if mode not in BITRATE_MODES:
+    if mode not in BITRATE_MODES and not (
+            builtin and pid == EMOTION_STUDIOS_PROFILE_ID and mode == "source_height"):
         raise ProfileError(f"{name}: bitrate mode {mode!r} isn't one of {', '.join(BITRATE_MODES)}.")
     kbps = 0
     if mode == "fixed":
@@ -514,6 +520,10 @@ _BUILTIN_SPECS = (
     dict(id="builtin.h264-1080p-proxy", name="H.264 1080p (_Proxy)",
          format="mov", codec="H264", codec_label="H.264",
          resolution="fit_1080p", filename_suffix="_Proxy"),
+    dict(id=EMOTION_STUDIOS_PROFILE_ID, name="Emotion Studios",
+         format="mov", codec="H265", codec_label="H.265",
+         bitrate_mode="source_height", resolution="source",
+         audio_channel_mode="same_as_source"),
 )
 
 BUILTIN_PROFILES: Tuple[OutputProfile, ...] = tuple(
@@ -647,6 +657,11 @@ def video_quality_value(profile: OutputProfile, family: str,
     takes_rate = family in LONG_GOP_FAMILIES or family == "other"
     if not takes_rate:
         return None
+    if profile.bitrate_mode == "source_height":
+        for max_height, kbps in ((1500, 4000), (2500, 8000), (3500, 10000)):
+            if out_h <= max_height:
+                return kbps
+        return 16000
     if profile.bitrate_mode == "fixed":
         return profile.bitrate_kbps
     if family in LONG_GOP_FAMILIES:
@@ -724,6 +739,8 @@ def describe(profile: OutputProfile, format_label: str = "", codec_label: str = 
     if fam in LONG_GOP_FAMILIES or fam == "other":
         if profile.bitrate_mode == "fixed":
             parts.append(f"{profile.bitrate_kbps / 1000:g} Mbps")
+        elif profile.bitrate_mode == "source_height":
+            parts.append("4–16 Mbps by source height")
         elif fam in LONG_GOP_FAMILIES:
             parts.append("auto bitrate")
     if profile.encoding_profile:
@@ -927,7 +944,8 @@ def list_render_options(formats: Dict[str, str],
 # ---------------------------------------------------------------------------
 
 def apply_to_project(project, resolved: ResolvedProfile, *, width: int, height: int,
-                     fps: float, target_dir: str) -> Tuple[Optional[str], List[str]]:
+                     fps: float, target_dir: str,
+                     source_has_audio: bool = True) -> Tuple[Optional[str], List[str]]:
     """Set format, codec and render settings for one job.
 
     Returns (error, warnings). An error means the job must NOT be queued:
@@ -956,7 +974,7 @@ def apply_to_project(project, resolved: ResolvedProfile, *, width: int, height: 
                 f"{got}. Nothing was queued for this timeline."), warnings
 
     out_w, out_h = output_dimensions(profile, width, height)
-    export_audio = profile.audio_channel_mode != "none"
+    export_audio = profile.audio_channel_mode != "none" and source_has_audio
     # TargetDir goes in its own call and a refusal is FATAL (M9): a job
     # queued with Resolve's previous TargetDir would render into some other
     # folder, where verification never finds it (or, worse, over files there).
@@ -1026,6 +1044,9 @@ def apply_to_project(project, resolved: ResolvedProfile, *, width: int, height: 
     # Bitrate last, so nothing above (or the preset) overrides it.
     vq = video_quality_value(profile, resolved.family, out_w, out_h, fps)
     if vq is not None and not project.SetRenderSettings({"VideoQuality": vq}):
+        if profile.is_emotion_studios:
+            return (f"Resolve refused the Emotion Studios target of {vq / 1000:g} Mbps "
+                    f"for {out_w}×{out_h}. Nothing was queued for this timeline."), warnings
         warnings.append(f"Resolve refused video quality {vq}; it used its default.")
 
     return None, warnings
@@ -1145,7 +1166,7 @@ def _load_user_profiles(path: Optional[Path] = None) -> Tuple[List[OutputProfile
         profiles.append(p)
 
     selected = str(data.get("selected_id") or DEFAULT_PROFILE_ID)
-    if selected not in seen:
+    if selected not in seen or selected == EMOTION_STUDIOS_PROFILE_ID:
         selected = DEFAULT_PROFILE_ID
     return profiles, selected, warnings
 
@@ -1204,7 +1225,8 @@ def save_profiles(user_profiles: Sequence[dict], selected_id: Optional[str] = No
         seen.add(p.id)
         profiles.append(p)
 
-    selected = selected_id if selected_id in seen else DEFAULT_PROFILE_ID
+    selected = (selected_id if selected_id in seen and selected_id != EMOTION_STUDIOS_PROFILE_ID
+                else DEFAULT_PROFILE_ID)
 
     if path.exists():
         try:

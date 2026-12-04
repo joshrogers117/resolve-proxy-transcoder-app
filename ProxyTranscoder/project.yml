@@ -6,6 +6,11 @@ options:
   xcodeVersion: "16.0"
   minimumXcodeGenVersion: "2.40"
 
+packages:
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle
+    from: 2.10.0
+
 targets:
   ProxyTranscoder:
     type: application
@@ -16,18 +21,76 @@ targets:
       - path: Resources/PythonBridge
         type: folder
         buildPhase: resources
+    dependencies:
+      - package: Sparkle
+    info:
+      path: ProxyTranscoder/Info.plist
+      properties:
+        CFBundleDisplayName: Proxy Transcoder
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        LSMinimumSystemVersion: "$(MACOSX_DEPLOYMENT_TARGET)"
+        LSApplicationCategoryType: public.app-category.video
+        NSHumanReadableCopyright: "Copyright © 2026 Emotion Studios. All rights reserved."
+        NSPrincipalClass: NSApplication
+        NSSupportsAutomaticTermination: false
+        NSSupportsSuddenTermination: false
+        NSRemovableVolumesUsageDescription: "Proxy Transcoder needs access to removable volumes to scan camera cards, reorganize footage, and write proxy media."
+        NSDesktopFolderUsageDescription: "Proxy Transcoder needs access to your Desktop folder when you select footage or proxy destinations stored there."
+        NSDocumentsFolderUsageDescription: "Proxy Transcoder needs access to your Documents folder when you select footage or proxy destinations stored there."
+        NSDownloadsFolderUsageDescription: "Proxy Transcoder needs access to your Downloads folder when you select footage or proxy destinations stored there."
+        SUFeedURL: "https://raw.githubusercontent.com/joshrogers117/resolve-proxy-transcoder-app/main/appcast.xml"
+        SUPublicEDKey: "gC03rX+UG1lLDGCgge/V44Ug4fE+v9060pGl5/DouqU="
+        SUEnableAutomaticChecks: true
+        SUScheduledCheckInterval: 86400
+    postBuildScripts:
+      - name: Strip Python Cache from App Bundle
+        basedOnDependencyAnalysis: false
+        script: |
+          PY_RES="${BUILT_PRODUCTS_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/PythonBridge"
+          if [ -d "${PY_RES}" ]; then
+            find "${PY_RES}" -name "__pycache__" -type d -exec rm -rf {} +
+            find "${PY_RES}" \( -name "*.pyc" -o -name "*.pyo" -o -name ".DS_Store" \) -delete
+          fi
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.emotionstudios.ProxyTranscoder
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: 1
-        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.video
         SWIFT_VERSION: "5.10"
         MACOSX_DEPLOYMENT_TARGET: "14.0"
-        GENERATE_INFOPLIST_FILE: YES
-        INFOPLIST_KEY_CFBundleDisplayName: Proxy Transcoder
+        DEVELOPMENT_TEAM: QZ3D4MK87J
+        ENABLE_HARDENED_RUNTIME: YES
         CODE_SIGN_ENTITLEMENTS: ProxyTranscoder/ProxyTranscoder.entitlements
+        CODE_SIGN_STYLE: Automatic
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/../Frameworks"
+      configs:
+        Debug:
+          CODE_SIGN_IDENTITY: "Apple Development"
+        Release:
+          CODE_SIGN_STYLE: Automatic
+          CODE_SIGN_IDENTITY: "Apple Development"
+          CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
+          OTHER_CODE_SIGN_FLAGS: "--timestamp"
+          DEAD_CODE_STRIPPING: YES
     entitlements:
       path: ProxyTranscoder/ProxyTranscoder.entitlements
       properties:
         com.apple.security.app-sandbox: false
+
+schemes:
+  ProxyTranscoder:
+    build:
+      targets:
+        ProxyTranscoder: all
+    run:
+      config: Debug
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release

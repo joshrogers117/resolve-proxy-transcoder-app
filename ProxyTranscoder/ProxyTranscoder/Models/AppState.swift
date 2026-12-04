@@ -585,6 +585,7 @@ final class AppState {
     @ObservationIgnored private var appObservers: [NSObjectProtocol] = []
     private static let recentFoldersKey = "recentFolders"
     private static let projectModeKey = "resolveProjectMode"
+    private static let emotionStudiosModeKey = "emotionStudiosMode"
     private static let lastCustomOutputDirKey = "lastCustomOutputDir"
     private static let maxRecentFolders = 5
 
@@ -681,13 +682,9 @@ final class AppState {
     // Output routing
     var outputMode: String = "sibling" {  // "sibling" or "custom_root"
         didSet {
-            if outputMode != "custom_root" {
-                customOutputValidationGeneration += 1
-                customOutputError = nil
-                isValidatingCustomOutput = false
-                customOutputValidationDirty = false
-            }
-            if outputMode != oldValue { scheduleDestinationPreflightRefresh() }
+            guard outputMode != oldValue else { return }
+            validateCustomOutput()
+            scheduleDestinationPreflightRefresh()
         }
     }
     var customOutputPath: String? {
@@ -713,6 +710,7 @@ final class AppState {
     )
     @ObservationIgnored private var customOutputValidationInFlight = false
     @ObservationIgnored private var customOutputValidationDirty = false
+    @ObservationIgnored private var customOutputValidationWaiters: [CheckedContinuation<Void, Never>] = []
     /// Paths whose write test passed recently (path → when), so profile
     /// switches and card toggles don't create/delete a probe file on an
     /// external drive every time.
@@ -728,6 +726,7 @@ final class AppState {
     // user's saved profiles; the selection is saved with them by the bridge.
     var outputProfiles: [OutputProfile] = []
     var selectedProfileID: String = OutputProfile.defaultID
+    private(set) var emotionStudiosMode = false
     var profilesFilePath: String?
     var profileLoadWarnings: [String] = []
     var isCheckingProfile: Bool = false
@@ -737,10 +736,13 @@ final class AppState {
     var renderOptionsError: String?
     var isLoadingRenderOptions: Bool = false
 
-    var selectedProfile: OutputProfile? {
-        outputProfiles.first { $0.id == selectedProfileID }
+    private var activeProfileID: String {
+        emotionStudiosMode ? OutputProfile.emotionStudiosID : selectedProfileID
     }
-    var builtinProfiles: [OutputProfile] { outputProfiles.filter(\.builtin) }
+    var selectedProfile: OutputProfile? { outputProfiles.first { $0.id == activeProfileID } }
+    var builtinProfiles: [OutputProfile] {
+        outputProfiles.filter { $0.builtin && $0.id != OutputProfile.emotionStudiosID }
+    }
     var userProfiles: [OutputProfile] { outputProfiles.filter { !$0.builtin } }
 
     // Resolve connection
@@ -780,6 +782,7 @@ final class AppState {
         guard !previewMode else { return }
         let defaults = UserDefaults.standard
         recentFolders = defaults.stringArray(forKey: Self.recentFoldersKey) ?? []
+        emotionStudiosMode = defaults.bool(forKey: Self.emotionStudiosModeKey)
         if let mode = defaults.string(forKey: Self.projectModeKey), mode == "new" || mode == "reuse" {
             resolveProjectMode = mode
         }
@@ -1058,8 +1061,8 @@ final class AppState {
             }
 
             // A new scan is a new job: fresh per-job state, every card
-            // selected. (The bridge resets its own destination / selection /
-            // reorganize state on scan too.)
+            // selected. Send the session's destination to the bridge again
+            // when preflight runs for this folder.
             resetJobState()
             selectedFolder = folder
             skippedInCameraProxies = result.inCameraProxies ?? []
@@ -1263,7 +1266,12 @@ final class AppState {
     /// Render again: only clips without a verified proxy are rendered, so
     /// this retries exactly the failed ones.
     func retryFailed() async {
-        guard step == .renderComplete || step == .ready else { return }
+        guard step == .renderComplete else { return }
+        let generation = scanGeneration
+        let destination = customOutputPath
+        let mode = outputMode
+        let profileID = activeProfileID
+        let selection = selectedCardSources
         step = .ready
         // Retry / Resume renders only unfinished clips, as the button says.
         forceRerender = false
@@ -1271,6 +1279,12 @@ final class AppState {
         // (it must not fire once the render has started).
         preflightRefreshTask?.cancel()
         await refreshPreflightForDestination()
+        if isValidatingCustomOutput {
+            await withCheckedContinuation { customOutputValidationWaiters.append($0) }
+        }
+        guard generation == scanGeneration, mode == outputMode,
+              destination == customOutputPath, profileID == activeProfileID,
+              selection == selectedCardSources else { return }
         await startRender()
     }
 
@@ -1519,8 +1533,26 @@ final class AppState {
 
     // MARK: - Output Profiles
 
+    var canChangeEmotionStudiosMode: Bool {
+        (step == .idle || step == .ready) && !showProfilesEditor && !showReorganize
+            && !isCheckingProfile && !isRefreshingPreflight
+    }
+
+    func setEmotionStudiosMode(_ enabled: Bool) async {
+        guard enabled != emotionStudiosMode, canChangeEmotionStudiosMode else { return }
+        emotionStudiosMode = enabled
+        guard !previewMode else { return }
+        UserDefaults.standard.set(enabled, forKey: Self.emotionStudiosModeKey)
+        if step == .ready {
+            preflightRefreshTask?.cancel()
+            await refreshPreflightForDestination()
+        }
+    }
+
     private func addProfileParam(to params: inout [String: Any]) {
-        if let profile = selectedProfile {
+        if emotionStudiosMode {
+            params["output_profile"] = OutputProfile.emotionStudiosID
+        } else if let profile = selectedProfile {
             params["output_profile"] = profile.bridgeObject()
         }
     }
@@ -1545,7 +1577,8 @@ final class AppState {
     /// Choose the profile renders use. Saved right away; with a folder
     /// loaded the codec, size estimate and disk-space check refresh in place.
     func selectProfile(_ id: String) async {
-        guard id != selectedProfileID, outputProfiles.contains(where: { $0.id == id }) else { return }
+        guard !emotionStudiosMode, id != OutputProfile.emotionStudiosID, id != selectedProfileID,
+              outputProfiles.contains(where: { $0.id == id }) else { return }
         selectedProfileID = id
         guard !previewMode else { return }
         do {
@@ -1632,7 +1665,7 @@ final class AppState {
             preflightResult?.profileCheck = ProfileCheck(
                 status: "error",
                 message: "Couldn't check the output profile: \(error.localizedDescription)",
-                profileId: selectedProfileID, profileName: selectedProfile?.name,
+                profileId: activeProfileID, profileName: selectedProfile?.name,
                 formatLabel: nil, codecLabel: nil, fileExtension: nil, summary: nil
             )
         }
@@ -1668,10 +1701,10 @@ final class AppState {
     /// the check (isValidatingCustomOutput).
     func validateCustomOutput() {
         customOutputValidationGeneration += 1
-        guard let path = customOutputPath else {
+        guard outputMode == "custom_root", let path = customOutputPath else {
             customOutputError = nil
-            isValidatingCustomOutput = false
             customOutputValidationDirty = false
+            finishCustomOutputValidation()
             return
         }
         guard !previewMode else { return }
@@ -1709,9 +1742,16 @@ final class AppState {
                     self.customOutputWritableAt[path] = nil
                 }
                 self.customOutputError = outcome.error
-                self.isValidatingCustomOutput = false
+                self.finishCustomOutputValidation()
             }
         }
+    }
+
+    private func finishCustomOutputValidation() {
+        isValidatingCustomOutput = false
+        let waiters = customOutputValidationWaiters
+        customOutputValidationWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
     }
 
     private struct CustomOutputCheck: Sendable {
@@ -1961,15 +2001,13 @@ final class AppState {
         userRequestedCancel = false
         isUndoingReorg = false
         reorgCancelRequested = false
-        // The bridge forgets the destination on scan; so do we.
-        outputMode = "sibling"
-        customOutputPath = nil
-        customOutputError = nil
     }
 
     func reset() {
         step = .idle
         resetJobState()
+        outputMode = "sibling"
+        customOutputPath = nil
         selectedFolder = nil
         cards = []
         skippedInCameraProxies = []
@@ -1981,16 +2019,8 @@ final class AppState {
     /// The profile editor can open: profiles are loaded (an empty list would
     /// save over the user's file), no render, no Organize sheet on top.
     var canOpenProfilesEditor: Bool {
-        !outputProfiles.isEmpty && step != .rendering && step != .reorganizing && !showReorganize
+        !emotionStudiosMode && !outputProfiles.isEmpty
+            && step != .rendering && step != .reorganizing && !showReorganize
     }
 
-    /// Cards needing attention first (unlabeled review, collisions,
-    /// conflicting detection), for the "N need label" badge.
-    var attentionCardCount: Int {
-        cards.filter { card in
-            (card.needsReviewFlag && !hasLabel(source: card.assignmentKey))
-                || card.collisionWarning != nil
-                || (card.detection?.confidence == "conflicting" && !hasLabel(source: card.assignmentKey))
-        }.count
-    }
 }

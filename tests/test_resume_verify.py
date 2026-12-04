@@ -62,6 +62,43 @@ class ProbeTests(unittest.TestCase):
         self.assertTrue(mxf.complete)
         self.assertIsNone(mxf.duration_sec)
 
+    def test_resized_profile_rejects_source_raster(self):
+        from dataclasses import replace
+
+        clip = engine.MediaClip("/missing/source.mxf", "source.mxf", ".mxf",
+                                "A001", "Sony", self.dir, width=8640, height=5760)
+        profile = replace(engine.default_profile(), resolution="fit_1080p")
+        path = Path(fx.write_proxy_file(self.dir, "source", raster=(8640, 5760)))
+        self.assertEqual(probe_proxy(path).raster, (8640, 5760))
+        self.assertEqual(engine._proxy_problem(path, clip, profile=profile),
+                         "is 8640×5760, but the profile calls for 1620×1080")
+        path = Path(fx.write_proxy_file(self.dir, "scaled", raster=(1620, 1080)))
+        self.assertIsNone(engine._proxy_problem(path, clip, profile=profile))
+
+    def test_emotion_studios_checks_codec_raster_and_exact_channel_count(self):
+        from output_profiles import EMOTION_STUDIOS_PROFILE_ID, profile_from_param
+
+        clip = engine.MediaClip("/missing/source_001.R3D", "source.R3D", ".r3d",
+                                "A001", "RED", self.dir, width=4096, height=2160,
+                                audio_channels=4)
+        profile = profile_from_param(EMOTION_STUDIOS_PROFILE_ID)
+        self.assertEqual(engine._acceptable_proxy_stems(clip, profile), {"source"})
+        cases = [
+            (b"hvc1", (4096, 2160), 4, None),
+            (b"avc1", (4096, 2160), 4, "QuickTime H.265"),
+            (b"hvc1", (1920, 1080), 4, "source is 4096×2160"),
+            (b"hvc1", (4096, 2160), 2, "source has 4"),
+        ]
+        for codec, raster, channels, expected in cases:
+            with self.subTest(codec=codec, raster=raster, channels=channels):
+                path = Path(fx.write_proxy_file(self.dir, "source", raster=raster,
+                                                audio_channels=channels, video_fourcc=codec))
+                problem = engine._proxy_problem(path, clip, profile=profile)
+                if expected is None:
+                    self.assertIsNone(problem)
+                else:
+                    self.assertIn(expected, problem)
+
     def test_unfinished_files(self):
         cases = {
             "no_moov": ("movie index", {}),

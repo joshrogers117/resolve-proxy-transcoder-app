@@ -39,6 +39,7 @@ from output_profiles import (
     output_dimensions,
     resolve_for_project as _resolve_profile_for_project,
     static_resolution as _static_profile_resolution,
+    video_quality_value,
     with_fixed_bitrate,
 )
 from proxy_verify import probe_proxy
@@ -1071,15 +1072,30 @@ def _render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
             _expected_clips=list(spec.clips),
             _output_extensions=frozenset({resolved.extension}),
             _profile=profile,
-            _export_audio=profile.audio_channel_mode != "none",
+            _export_audio=profile.audio_channel_mode != "none"
+                          and (not profile.is_emotion_studios or spec.audio_channels > 0),
             _force_rerender=force_rerender,
         )
 
+        if profile.is_emotion_studios:
+            if not (spec.width and spec.height) or any(c.audio_channels is None for c in spec.clips):
+                result.error = ("Emotion Studios Mode needs the source frame size and audio "
+                                "channel count. Resolve couldn't read both for this timeline.")
+                results.append(result)
+                continue
+            target_kbps = video_quality_value(profile, resolved.family, spec.width, spec.height, spec.fps)
+            log.info("  Emotion Studios: %sx%s, target %s kbps, %s source audio channels",
+                     spec.width, spec.height, target_kbps, spec.audio_channels)
+
         # Create bin
-        bin_folder = pool.AddSubFolder(root, spec.timeline_name)
+        # Keep source mapping separate from clips remapped by another preset
+        # in the reused project.
+        bin_name = (f"{spec.timeline_name} (Emotion Studios)"
+                    if profile.is_emotion_studios else spec.timeline_name)
+        bin_folder = pool.AddSubFolder(root, bin_name)
         if not bin_folder:
             for sf in root.GetSubFolderList():
-                if sf.GetName() == spec.timeline_name:
+                if sf.GetName() == bin_name:
                     bin_folder = sf
                     break
         if not bin_folder:
@@ -1111,9 +1127,10 @@ def _render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
             if not project_fps_ok:
                 log.info(f"  Project frame rate not changed to {fps_str} "
                          "(locked by an existing timeline); using timeline settings")
-        if spec.width and spec.height:
-            _set_setting(project, "timelineResolutionWidth", str(spec.width))
-            _set_setting(project, "timelineResolutionHeight", str(spec.height))
+        out_w, out_h = output_dimensions(profile, spec.width, spec.height)
+        if out_w and out_h:
+            _set_setting(project, "timelineResolutionWidth", str(out_w))
+            _set_setting(project, "timelineResolutionHeight", str(out_h))
 
         # Audio layout for the profile's channel mode, also before the
         # timeline is made (its audio tracks follow each clip's mapping).
@@ -1123,12 +1140,12 @@ def _render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
         for w in mapping_warnings:
             log.warning(f"  {spec.timeline_name}: {w}")
 
-        # The timeline: created empty, given the source size and frame rate
-        # while it holds nothing (a multi-rate run gets each timeline at its
-        # own rate even after the project's rate is locked), then filled.
+        # Resolve can take the individual-clip raster from the timeline even
+        # when delivery settings specify a different size. Set both to the
+        # target raster before clips are appended, while frame rate is mutable.
         timeline, tl_name, timeline_fps_ok, tl_error = _create_source_timeline(
             pool, project, spec.timeline_name, imported,
-            spec.width, spec.height, fps_str)
+            out_w, out_h, fps_str)
         if tl_error:
             result.error = tl_error
             results.append(result)
@@ -1169,7 +1186,6 @@ def _render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
         # result warnings, the proxy still renders.
         pad_warnings: List[str] = []
         if profile.pads_to_box:
-            out_w, out_h = output_dimensions(profile, spec.width, spec.height)
             pad_warnings = _apply_pad_scaling(timeline, out_w, out_h,
                                               spec.width, spec.height)
         for w in (_apply_luts(project, timeline, profile, lut_stager) + pad_warnings):
@@ -1195,7 +1211,8 @@ def _render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
         # force_rerender stages too, so the clips' existing proxies are only
         # replaced by verified new files (never truncated by a failed render).
         target_dir = proxy_dir
-        if profile.renames_output or force_rerender:
+        if (profile.renames_output or force_rerender or profile.resolution != "source"
+                or profile.is_emotion_studios):
             # Unique per job (H4): two same-named timelines (two cards with
             # the same reel) sharing a proxy dir never share a staging folder.
             staging = Path(proxy_dir) / _staging_dir_name(
@@ -1233,7 +1250,7 @@ def _render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
         # always sets it False, whatever the profile.
         error, setting_warnings = _apply_output_profile(
             project, resolved, width=spec.width, height=spec.height,
-            fps=spec.fps, target_dir=target_dir,
+            fps=spec.fps, target_dir=target_dir, source_has_audio=result._export_audio,
         )
         result.warnings.extend(setting_warnings)
         for w in setting_warnings:
@@ -1255,7 +1272,10 @@ def _render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
             )
             result.success = True
         else:
-            result.error = "Failed to add render job"
+            raster = f" at {out_w}×{out_h}" if out_w and out_h else ""
+            result.error = (
+                f"Resolve rejected the {resolved.codec_label} render job{raster}. "
+                "Check Resolve for a message or choose a different codec or frame size.")
             _drop_empty_staging(result)
 
         results.append(result)
@@ -1632,13 +1652,16 @@ def _post_render_cleanup(result: RenderResult) -> RenderResult:
                             continue
                     except OSError:
                         continue
-                p = _proxy_problem(f, clip, check_mtime=False)
+                p = _proxy_problem(f, clip, check_mtime=False, profile=profile)
                 if p is None:
                     problem, good = None, f
                     break
                 problem = f"{f.name} {p}"
             if good is not None and staging is not None:
-                final = output_dir / f"{expected_proxy_stem(profile, good.stem)}{good.suffix}"
+                if profile is not None and profile.is_emotion_studios:
+                    final = output_dir / f"{Path(clip.filename).stem}.mov"
+                else:
+                    final = output_dir / f"{expected_proxy_stem(profile, good.stem)}{good.suffix}"
                 try:
                     os.replace(good, final)
                     good = final

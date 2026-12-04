@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+  <channel>
+    <title>Proxy Transcoder</title>
+    <link>https://github.com/joshrogers117/resolve-proxy-transcoder-app</link>
+    <description>Updates for Proxy Transcoder</description>
+    <language>en</language>
+    <item>
+      <title>Version 0.1.0</title>
+      <pubDate>Fri, 04 Dec 2026 07:23:02 GMT</pubDate>
+      <sparkle:version>1</sparkle:version>
+      <sparkle:shortVersionString>0.1.0</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+      <sparkle:releaseNotesLink>https://github.com/joshrogers117/resolve-proxy-transcoder-app/releases/tag/v0.1.0</sparkle:releaseNotesLink>
+      <enclosure url="https://github.com/joshrogers117/resolve-proxy-transcoder-app/releases/download/v0.1.0/ProxyTranscoder-0.1.0.zip" length="3931448" type="application/octet-stream" sparkle:edSignature="+ob+VeMcOASK854mVIpKa8H1kVfKfxWfUVNPfDynExG3Uorll+tIDpH7+y/2ktVlJpOov9ZXqh0VNkl/3j1NAA==" />
+    </item>
+  </channel>
+</rss>

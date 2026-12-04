@@ -174,7 +174,8 @@ private struct StatusBanner: View {
     }
 
     private var title: String {
-        hasFailures ? "Render Completed with Errors" : "Render Complete"
+        guard hasFailures else { return "Render Complete" }
+        return totalRendered > 0 ? "Render Completed with Errors" : "Render Failed"
     }
 
     private var subtitle: String {
@@ -271,8 +272,8 @@ private struct RenderedCard: View {
 
     var body: some View {
         SectionCard(
-            title: "Rendered",
-            symbol: "checkmark.circle",
+            title: "Timeline Results",
+            symbol: "list.bullet.rectangle",
             trailing: "\(results.count)"
         ) {
             VStack(spacing: 0) {

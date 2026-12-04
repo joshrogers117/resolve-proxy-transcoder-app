@@ -51,6 +51,7 @@ final class PythonBridge: @unchecked Sendable {
         let candidates = [
             "/opt/homebrew/bin/python3",
             "/usr/local/bin/python3",
+            "/Library/Frameworks/Python.framework/Versions/Current/bin/python3",
             "/usr/bin/python3",
         ]
         for path in candidates {
@@ -98,9 +99,12 @@ final class PythonBridge: @unchecked Sendable {
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: pythonPath)
-        proc.arguments = ["-u", scriptPath]
+        // -B + PYTHONDONTWRITEBYTECODE prevent Python from writing __pycache__
+        // inside the signed .app bundle, which would invalidate its code signature.
+        proc.arguments = ["-B", "-u", scriptPath]
 
         var env = ProcessInfo.processInfo.environment
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
         let apiPath = env["RESOLVE_SCRIPT_API"]
             ?? "/Library/Application Support/Blackmagic Design/DaVinci Resolve/Developer/Scripting"
         let modulesPath = "\(apiPath)/Modules"

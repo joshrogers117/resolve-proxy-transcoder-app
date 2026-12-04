@@ -22,7 +22,7 @@ struct ReviewAssignmentCard: View {
             trailing: gateSummary
         ) {
             VStack(alignment: .leading, spacing: Spacing.md) {
-                Text("These cards couldn't be identified with confidence, or their destination collides with another card. Resolve each one before reorganizing — moving original media is hard to undo by hand.")
+                Text("Review the issue shown for each card before moving original media.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -363,7 +363,7 @@ func humanBlockedReason(_ reason: String) -> String {
         return "An already-organized folder\(name) sits at this destination. Rename or move one of them first."
     }
     if lower.hasPrefix("self-nested") {
-        return "Its destination is inside this folder itself, so it can't be moved there. Move it out of the way first."
+        return "The destination is inside this card. Close this preview and open the parent shoot folder to organize the card."
     }
     if lower.hasPrefix("contains-other-card") {
         let name = quoted().map { " (\($0))" } ?? ""

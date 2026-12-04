@@ -413,6 +413,46 @@ class EstimateTests(unittest.TestCase):
                                                self.clips(duration_sec=None)), 0)
 
 
+class EmotionStudiosProfileTests(unittest.TestCase):
+    def setUp(self):
+        self.profile = op.profile_from_param(op.EMOTION_STUDIOS_PROFILE_ID)
+
+    def test_locked_profile_and_bitrate_boundaries(self):
+        self.assertIs(op.profile_from_param({"id": self.profile.id, "codec": "H264"}),
+                      self.profile)
+        self.assertEqual((self.profile.format, self.profile.codec, self.profile.resolution),
+                         ("mov", "H265", "source"))
+        self.assertEqual(self.profile.audio_channel_mode, "same_as_source")
+        self.assertFalse(self.profile.renames_output)
+        cases = {1080: 4000, 1499: 4000, 1500: 4000, 1501: 8000,
+                 2500: 8000, 2501: 10000, 3500: 10000, 3501: 16000,
+                 4500: 16000, 4501: 16000, 5760: 16000}
+        for height, bitrate in cases.items():
+            with self.subTest(height=height):
+                self.assertEqual(op.video_quality_value(self.profile, "h265", 3840, height, 60),
+                                 bitrate)
+
+    def test_applies_locked_settings_to_resolve_and_fails_if_rate_is_refused(self):
+        proj = FakeProject()
+        resolved = op.resolve_for_project(proj, self.profile)
+        error, warnings = op.apply_to_project(proj, resolved, width=4096, height=2160,
+                                             fps=23.976, target_dir="/tmp/proxy",
+                                             source_has_audio=False)
+        self.assertIsNone(error)
+        self.assertEqual(warnings, [])
+        self.assertEqual(proj.current, {"format": "mov", "codec": "H265"})
+        self.assertEqual((proj.settings["FormatWidth"], proj.settings["FormatHeight"]),
+                         (4096, 2160))
+        self.assertEqual(proj.settings["VideoQuality"], 8000)
+        self.assertFalse(proj.settings["ExportAudio"])
+        self.assertFalse(proj.settings["UseUniqueFilenames"])
+
+        rejecting = FakeProject(refuse_keys={"VideoQuality"})
+        error, _ = op.apply_to_project(rejecting, resolved, width=4096, height=2160,
+                                       fps=23.976, target_dir="/tmp/proxy")
+        self.assertIn("refused the Emotion Studios target of 8 Mbps", error)
+
+
 class StorageTests(unittest.TestCase):
 
     def setUp(self):
@@ -464,6 +504,11 @@ class StorageTests(unittest.TestCase):
     def test_unknown_selection_falls_back_to_default(self):
         saved = op.save_profiles([], "user.gone", self.path)
         self.assertEqual(saved["selected_id"], op.DEFAULT_PROFILE_ID)
+
+    def test_studio_mode_is_separate_from_the_saved_profile_selection(self):
+        saved = op.save_profiles([], op.EMOTION_STUDIOS_PROFILE_ID, self.path)
+        self.assertEqual(saved["selected_id"], op.DEFAULT_PROFILE_ID)
+        self.assertNotIn(op.EMOTION_STUDIOS_PROFILE_ID, self.path.read_text())
 
     def test_bad_entries_skipped_on_load(self):
         self.path.parent.mkdir(parents=True)

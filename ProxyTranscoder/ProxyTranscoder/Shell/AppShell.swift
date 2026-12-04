@@ -25,13 +25,19 @@ struct AppShell<Content: View>: View {
                         }
                         .help("Open another shoot folder or card (⌘O)")
                     }
-                    Button {
-                        appState.showProfilesEditor = true
-                    } label: {
-                        Label("Profiles…", systemImage: "slider.horizontal.3")
+                    if appState.emotionStudiosMode {
+                        SettingsLink {
+                            Label("Settings…", systemImage: "gearshape")
+                        }
+                    } else {
+                        Button {
+                            appState.showProfilesEditor = true
+                        } label: {
+                            Label("Profiles…", systemImage: "slider.horizontal.3")
+                        }
+                        .help(appState.outputProfiles.isEmpty ? "Loading output profiles…" : "Output profiles (⌥⌘,)")
+                        .disabled(!appState.canOpenProfilesEditor)
                     }
-                    .help(appState.outputProfiles.isEmpty ? "Loading output profiles…" : "Output profiles (⌘,)")
-                    .disabled(!appState.canOpenProfilesEditor)
                 }
             }
     }

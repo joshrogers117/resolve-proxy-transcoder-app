@@ -306,9 +306,16 @@ python3 -m unittest discover -s tests   # currently 668 tests
 
 Suites: `test_detection`, `test_misidentification`, `test_assignments`, `test_dates`, `test_proxy_scan`, `test_reorg_safety`, `test_safety`, `test_longtail`, `test_iphone`, `test_canon_cinema`, `test_in_camera_proxies`, `test_output_profiles`, `test_resume_verify`, `test_engine_v2`, `test_detectors_and_reorg_v2`. The audit findings, implementation plan, and coverage map live in `docs/audit/` (`AUDIT-FINDINGS.md`, `IMPLEMENTATION-PLAN.md`).
 
-## Distribution (Phase 3 — not yet implemented)
+## Distribution & Sparkle Auto-Updates
 
-- Signed + notarized DMG with drag-to-install
-- Sparkle 2 for auto-updates
-- GitHub Releases for hosting
-- Apple Developer ID: available (josh has an Apple Developer account)
+- **Sparkle 2** (`2.10+` via SPM in `ProxyTranscoder/project.yml`) wrapped by `Services/UpdaterController.swift`:
+  - `Proxy Transcoder ▸ Check for Updates…` menu item + `Updates` section in Settings (auto-check, auto-download, last checked, version/build)
+  - Pauses background update checks during active renders/reorganizations (`SPUUpdaterDelegate`), stops the Python bridge before relaunch, and stays disabled in `--snapshot-dir` mode
+  - `SUFeedURL`: `https://raw.githubusercontent.com/joshrogers117/resolve-proxy-transcoder-app/main/appcast.xml`
+  - `SUPublicEDKey` in `Info.plist`; EdDSA private key lives in the macOS login Keychain under account `com.emotionstudios.ProxyTranscoder` (never committed)
+- **Signing & Hardened Runtime**:
+  - Debug uses `Apple Development` (Automatic); Release uses `Developer ID Application` (Manual, `ENABLE_HARDENED_RUNTIME=YES`, `CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO`, `--timestamp`)
+  - `PythonBridge` runs Python with `-B` and `PYTHONDONTWRITEBYTECODE=1`, and a build phase strips `__pycache__`/`.pyc` so the signed `.app` bundle is never mutated at runtime
+- **Release script** (`scripts/release.sh` + `scripts/update_appcast.py`):
+  - `./scripts/release.sh --local [--install]` — Release archive signed with `Apple Development` (no notarization) for local testing
+  - `./scripts/release.sh [--version X.Y.Z --build N] [--publish]` — Developer ID sign (including Sparkle nested XPC/Autoupdate/Updater.app inside-out) → Apple notarization & stapling → notarized `.dmg` + EdDSA-signed `.zip` → updates `appcast.xml` → optionally publishes GitHub Release via `gh`
