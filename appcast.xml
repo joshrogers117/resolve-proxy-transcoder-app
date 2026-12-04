@@ -6,6 +6,15 @@
     <description>Updates for Proxy Transcoder</description>
     <language>en</language>
     <item>
+      <title>Version 0.1.1</title>
+      <pubDate>Fri, 04 Dec 2026 07:52:12 GMT</pubDate>
+      <sparkle:version>2</sparkle:version>
+      <sparkle:shortVersionString>0.1.1</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+      <sparkle:releaseNotesLink>https://github.com/joshrogers117/resolve-proxy-transcoder-app/releases/tag/v0.1.1</sparkle:releaseNotesLink>
+      <enclosure url="https://github.com/joshrogers117/resolve-proxy-transcoder-app/releases/download/v0.1.1/ProxyTranscoder-0.1.1.zip" length="3931478" type="application/octet-stream" sparkle:edSignature="13IUeDa0tc3jqgWZv2SUVLt+i6YbV/v9v1h9DtSIVND7lXNkN5mZHGrU3YLbcVrGrDRVqHTbmm2P2ObrigBtBQ==" />
+    </item>
+    <item>
       <title>Version 0.1.0</title>
       <pubDate>Fri, 04 Dec 2026 07:23:02 GMT</pubDate>
       <sparkle:version>1</sparkle:version>

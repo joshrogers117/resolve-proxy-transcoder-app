@@ -74,10 +74,10 @@ path = Path(sys.argv[1])
 new_ver, new_build = sys.argv[2], sys.argv[3]
 text = path.read_text(encoding="utf-8")
 if new_ver:
-    text, n = re.subn(r'(MARKETING_VERSION:\s*)"[^"]+"', rf'\1"{new_ver}"', text, count=1)
+    text, n = re.subn(r'(MARKETING_VERSION:\s*)"[^"]+"', rf'\g<1>"{new_ver}"', text, count=1)
     assert n == 1, "MARKETING_VERSION not found in project.yml"
 if new_build:
-    text, n = re.subn(r'(CURRENT_PROJECT_VERSION:\s*)\d+', rf'\1{new_build}', text, count=1)
+    text, n = re.subn(r'(CURRENT_PROJECT_VERSION:\s*)\d+', rf'\g<1>{new_build}', text, count=1)
     assert n == 1, "CURRENT_PROJECT_VERSION not found in project.yml"
 path.write_text(text, encoding="utf-8")
 PY
