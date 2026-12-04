@@ -957,18 +957,29 @@ def apply_to_project(project, resolved: ResolvedProfile, *, width: int, height: 
 
     out_w, out_h = output_dimensions(profile, width, height)
     export_audio = profile.audio_channel_mode != "none"
+    # TargetDir goes in its own call and a refusal is FATAL (M9): a job
+    # queued with Resolve's previous TargetDir would render into some other
+    # folder, where verification never finds it (or, worse, over files there).
+    if not project.SetRenderSettings({"TargetDir": target_dir}):
+        return (f"Resolve refused the output folder {target_dir}. Nothing was "
+                "queued for this timeline."), warnings
     settings = {
         "SelectAllFrames": True,
-        "TargetDir": target_dir,
         "ExportVideo": True,
         "ExportAudio": export_audio,
         "FormatWidth": out_w,
         "FormatHeight": out_h,
-        "FrameRate": fps,
         # MUST stay False: per-card proxy dirs prevent cross-card overwrite, and
         # a uniquified name would break the exact-stem post-render check.
         "UseUniqueFilenames": False,
     }
+    # Only a known rate is sent: FrameRate 0 / None is refused by Resolve and
+    # would fail the whole settings call (M9).
+    try:
+        if fps and float(fps) > 0:
+            settings["FrameRate"] = fps
+    except (TypeError, ValueError):
+        pass
     if profile.container.network_optimization:
         settings["NetworkOptimization"] = True
     if not project.SetRenderSettings(settings):
@@ -1116,7 +1127,12 @@ def _load_user_profiles(path: Optional[Path] = None) -> Tuple[List[OutputProfile
 
     profiles: List[OutputProfile] = []
     seen = set(_BUILTIN_BY_ID)
-    for raw in data.get("profiles") or []:
+    raw_profiles = data.get("profiles") or []
+    if not isinstance(raw_profiles, list):
+        # L6: {"profiles": {...}} or a string would crash iteration.
+        warnings.append(f"{path.name} has no profile list; saved profiles were skipped.")
+        raw_profiles = []
+    for raw in raw_profiles:
         try:
             p = normalize_profile(raw)
         except ProfileError as e:

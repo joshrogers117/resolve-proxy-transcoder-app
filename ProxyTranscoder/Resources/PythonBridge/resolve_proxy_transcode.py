@@ -27,6 +27,7 @@ Author: Clawd (OpenClaw) for Josh Rogers / Emotion Studios
 import os
 import sys
 import re
+import csv
 import json
 import itertools
 import shutil
@@ -182,6 +183,31 @@ def extract_card_id_from_filename(filename: str) -> Optional[str]:
     if match:
         return match.group(1).upper().replace('_', '')
     return None
+
+
+# Generic camera-structure folder names that are identical on every card, so
+# they can never identify one (M4). A card_id is never derived from these.
+STRUCTURAL_FOLDER_NAMES = frozenset({
+    "CLIP", "CLIPS", "VIDEO", "M4ROOT", "XDROOT", "CONTENTS", "DCIM",
+    "PRIVATE", "SUB", "STREAM", "AVCHD", "BDMV",
+})
+
+
+def _card_id_from_folder(card_folder: Path, fallback: Path) -> Optional[str]:
+    """Card id from the card folder's name, walking up past generic structure
+    names (M4ROOT, CLIP, ...). Uses `fallback`'s name only when every nearby
+    ancestor is structural."""
+    named = card_folder
+    for _ in range(4):
+        if named.name and named.name.upper() not in STRUCTURAL_FOLDER_NAMES:
+            break
+        if named.parent == named:
+            break
+        named = named.parent
+    if not named.name or named.name.upper() in STRUCTURAL_FOLDER_NAMES:
+        named = fallback
+    cleaned = re.sub(r'[^A-Za-z0-9]+', '', named.name).upper()
+    return (cleaned or named.name.upper())[:32] or None
 
 
 def _p2_card_root(file_path: Path) -> Optional[Path]:
@@ -691,6 +717,13 @@ def scan_input_folder(input_path: str) -> List[CardInfo]:
                 named = named.parent
             cleaned = re.sub(r'[^A-Za-z0-9]+', '', named.name).upper()
             card_id = (cleaned or named.name.upper())[:32] or None
+        if card_id is None and fp.parent.name.upper() in STRUCTURAL_FOLDER_NAMES:
+            # The clip sits in a generic camera structure folder (Sony
+            # M4ROOT/CLIP, XDROOT/Clip, DCIM, ...): that name is the same on
+            # EVERY card, so Card1/M4ROOT/CLIP and Card2/M4ROOT/CLIP must not
+            # both become "CLIP" (M4). Name the card after its card folder
+            # (walking up past structural names), like Nikon and P2 do.
+            card_id = _card_id_from_folder(Path(card_folder), fp.parent)
         if card_id is None:
             # Last resort: derive the card_id from the immediate parent folder
             # name. Do NOT truncate to 4 chars (finding #76) — distinct parents
@@ -1130,6 +1163,34 @@ def _proxy_problem(path: Path, clip: MediaClip, size: Optional[int] = None,
     return None
 
 
+PROXY_CONFLICT_MESSAGE = (
+    "Existing finished proxy belongs to a different clip — won't overwrite "
+    "automatically; enable Re-render or pick a fresh folder")
+
+
+def _is_finished_proxy_file(path: Path, size: Optional[int] = None) -> bool:
+    """True when `path` is a big-enough, FINISHED proxy container, whatever
+    clip it belongs to (probe results are cached)."""
+    try:
+        if size is None:
+            size = path.stat().st_size
+        if size < _MIN_PROXY_BYTES:
+            return False
+        return bool(probe_proxy(path).complete)
+    except OSError:
+        return False
+
+
+def clip_will_render(clip: MediaClip, force_rerender: bool = False) -> bool:
+    """Whether a render of this clip's card renders this clip: everything
+    with force_rerender (staged, verified, then swapped in), otherwise clips
+    without a usable proxy, except custom-root conflicts (H3), which Resolve
+    would render straight over another clip's finished proxy."""
+    if force_rerender:
+        return True
+    return clip.proxy_state != "ok" and not getattr(clip, "proxy_conflict", False)
+
+
 def _proxy_files_by_stem(proxy_folder: Path) -> Dict[str, List[Tuple[Path, int, float]]]:
     """stem -> [(path, size, mtime)] for every proxy-type file in a folder.
     A stem can have several files (e.g. .mov from one profile, .mxf from
@@ -1189,9 +1250,11 @@ def _detect_existing_proxies(cards: List[CardInfo], scan_dir: Path,
         card.proxy_bad_count = 0
         card.already_proxied = False
         card.proxy_folder = None
+        card.proxy_conflict_count = 0
         for clip in card.clips:
             clip.proxy_state = "missing"
             clip.proxy_problem = None
+            clip.proxy_conflict = False
 
         # Canonical, card-scoped proxy folder for the chosen mode. This is the
         # exact location render writes to and the only folder cleanup is ever
@@ -1220,11 +1283,25 @@ def _detect_existing_proxies(cards: List[CardInfo], scan_dir: Path,
             if clip.proxy_state != "ok":
                 clip.proxy_state = "bad"
                 clip.proxy_problem = f"{candidates[0][0].name} {problem}"
+                # A shared custom root can hold an EARLIER shoot's finished
+                # proxies with the same clip names (C0001.mov). A finished
+                # container that fails only length / fps / age is most likely
+                # that other clip's proxy: never delete or overwrite it (H3).
+                # ANY finished candidate counts: a broken leftover beside it
+                # must not unlock deleting the other shoot's proxy.
+                if output_mode == "custom_root" and any(
+                        _is_finished_proxy_file(path, size)
+                        for path, size, _mtime in candidates):
+                    clip.proxy_conflict = True
+                    clip.proxy_problem = (
+                        f"{candidates[0][0].name} {problem}. "
+                        f"{PROXY_CONFLICT_MESSAGE}")
 
         usable = sum(1 for c in card.clips if c.proxy_state == "ok")
         bad = sum(1 for c in card.clips if c.proxy_state == "bad")
         card.proxied_count = usable
         card.proxy_bad_count = bad
+        card.proxy_conflict_count = sum(1 for c in card.clips if c.proxy_conflict)
         card.proxy_folder = str(proxy_folder)
 
         if usable >= card.clip_count and card.clip_count > 0:
@@ -1275,7 +1352,9 @@ def remove_unusable_proxies(card: CardInfo,
     the `profile`'s prefixed/suffixed names, when it has them)."""
     if not card.proxy_folder:
         return 0
-    bad = [c for c in card.clips if c.proxy_state == "bad"]
+    # Custom-root conflicts (H3) are another clip's finished proxy: kept.
+    bad = [c for c in card.clips
+           if c.proxy_state == "bad" and not getattr(c, "proxy_conflict", False)]
     if not bad:
         return 0
     deleted = _cleanup_proxy_dir(Path(card.proxy_folder), bad, profile)
@@ -1519,6 +1598,26 @@ def _extract_job_name_from_string(s: str) -> Optional[str]:
     return result if result else None
 
 
+_JOB_NAME_MAX_LEN = 120
+
+
+def sanitize_job_name(name) -> str:
+    """A job name as ONE safe folder name (M6): no path separators, NUL /
+    control characters, '..' traversal or leading dots; whitespace collapsed;
+    capped at 120 characters. Raises ValueError when nothing usable is left."""
+    s = "" if name is None else str(name)
+    s = re.sub(r'[\x00-\x1f\x7f]', '', s)
+    s = s.replace('/', '').replace('\\', '').replace(':', '')
+    while '..' in s:
+        s = s.replace('..', '')
+    s = re.sub(r'\s+', ' ', s).strip()
+    s = s.lstrip('. ').rstrip(' ')
+    s = s[:_JOB_NAME_MAX_LEN].rstrip(' ')
+    if not s or s in ('.', '..'):
+        raise ValueError(f"Job name {name!r} has no usable characters")
+    return s
+
+
 def detect_job_name(input_path: str) -> str:
     """
     Try to infer a job name from the volume name, folder names, or file metadata.
@@ -1591,14 +1690,20 @@ def detect_job_name(input_path: str) -> str:
     try:
         for csv_path in p.rglob('*.CSV'):
             try:
-                with open(csv_path, 'r', errors='ignore') as f:
-                    for line in f:
-                        if line.startswith('Job,'):
-                            job_val = line.split(',', 1)[1].strip()
+                with open(csv_path, 'r', errors='ignore', newline='') as f:
+                    # csv.reader, not split(','): "Job,Acme Spring,,," must
+                    # not carry the trailing commas into the name (M6).
+                    for row in csv.reader(f):
+                        first = row[0].strip() if row else ""
+                        if first == 'Job':
+                            job_val = next((c.strip() for c in row[1:] if c.strip()), "")
                             if job_val:
-                                return job_val
+                                try:
+                                    return sanitize_job_name(job_val)
+                                except ValueError:
+                                    pass
                         # Stop reading after the header section
-                        if line.strip() == '' or line.startswith('Track'):
+                        if not first or first.startswith('Track'):
                             break
             except (OSError, UnicodeDecodeError):
                 continue
@@ -2400,7 +2505,9 @@ def _extract_mhl_card_label(card_path: Path) -> Optional[str]:
             if f.suffix.lower() == '.mhl' and 'OffShoot' in f.name:
                 parts = f.stem.split(' - ')
                 if len(parts) >= 4:
-                    return parts[-2].strip()
+                    # Untrusted filename text becomes a folder name (L7).
+                    label = sanitize_label(parts[-2].strip(), fallback="")
+                    return label or None
     except OSError:
         pass
     return None
@@ -2998,6 +3105,11 @@ def build_reorganize_plan(
 
     if not job_name:
         job_name = detect_job_name(input_path)
+    # One safe path component, never a traversal or nested path (M6).
+    job_name = sanitize_job_name(job_name)
+    if folder_template != "date_only" and \
+            (input_dir / job_name).resolve().parent != input_dir:
+        raise ValueError(f"Job name {job_name!r} isn't a single folder name")
 
     # If the input folder IS the job folder (name matches the detected job
     # name), don't nest — use input_dir as the root.  This handles template-
@@ -3722,7 +3834,65 @@ def build_reorganize_plan(
             })
         plan.moves = [m for j, m in enumerate(plan.moves) if j not in blocked_indices]
 
+    _warn_stranded_proxy_folders(plan, cards, input_dir)
     return plan
+
+
+def _warn_stranded_proxy_folders(plan: ReorgPlan, cards: List[CardInfo],
+                                 scan_root: Path) -> None:
+    """M2: a video card moved after its proxies were rendered leaves its
+    sibling `_Proxy` folder behind (moving proxy folders across a changed
+    layout is not done automatically). Say so, once per folder, never
+    silently."""
+    moved = {_resolved_key(m.source) for m in plan.moves if m.media_type == "video"}
+    if not moved:
+        return
+    seen = set()
+    for card in cards:
+        if _resolved_key(card.card_folder) not in moved:
+            continue
+        # Compute the SIBLING base directly: card.proxy_subfolder may be a
+        # stale custom_root assignment, so it can't name the sibling subfolder.
+        try:
+            base = _proxy_base_dir(
+                _find_camera_type_folder(card, str(scan_root)), "sibling", "",
+                _proxy_base_name_for(card.camera_label, card.clips))
+        except Exception:
+            continue
+        if base is None:
+            continue
+        candidates = [base]
+        # Per-card collision subfolders beside the flat folder: only ones
+        # holding proxies named after THIS card's clips are its own.
+        own_stems = _card_proxy_stems(card.clips)
+        try:
+            subdirs = sorted(p for p in base.iterdir()
+                             if p.is_dir() and not p.name.startswith("."))
+        except OSError:
+            subdirs = []
+        for sub in subdirs:
+            stems = {k.casefold() for k in _proxy_files_by_stem(sub)}
+            if stems & own_stems:
+                candidates.append(sub)
+        for proxy_dir in candidates:
+            key = _resolved_key(proxy_dir)
+            if key in seen or not proxy_dir.is_dir():
+                continue
+            try:
+                inside_moved = any(Path(key).is_relative_to(Path(m)) for m in moved)
+            except ValueError:
+                inside_moved = False
+            if inside_moved:
+                continue    # travels with its card
+            if not _proxy_files_by_stem(proxy_dir):
+                continue
+            seen.add(key)
+            plan.warnings.append(
+                f"Existing proxy folder '{proxy_dir.name}' ({proxy_dir}) stays "
+                f"where it is: card '{card.card_id}' ({card.camera_label}) moves "
+                "without it. Move that folder beside the organized card, or "
+                "re-render proxies after organizing.")
+            break
 
 
 def _apply_folder_override(info: dict, override: dict, model_key: str,
@@ -3816,6 +3986,68 @@ def _write_log_durable(log_path: str, log_data: dict) -> None:
         pass
 
 
+def _remove_emptied_source_parents(sources: List[str], scan_root: Path,
+                                   reorg_root: Path) -> List[str]:
+    """Remove directories left empty by moving `sources` away: each source's
+    ancestors strictly inside `scan_root` (never scan_root / reorg_root, nor
+    anything inside reorg_root when it differs from scan_root), deepest
+    first, only when nothing but .DS_Store remains. Returns removed paths."""
+    # Resolved, so /var vs /private/var (or a symlinked volume path) can't
+    # make a moved card's parent look outside the scan root.
+    scan_root = Path(os.path.realpath(scan_root))
+    reorg_root = Path(os.path.realpath(reorg_root))
+    protect_reorg_tree = scan_root != reorg_root
+    candidates = set()
+    for src in sources:
+        parent = Path(os.path.realpath(Path(src).parent))
+        while True:
+            try:
+                inside = parent.is_relative_to(scan_root) and parent != scan_root
+            except ValueError:
+                inside = False
+            if not inside or parent == reorg_root:
+                break
+            if protect_reorg_tree and parent.is_relative_to(reorg_root):
+                break
+            candidates.add(parent)
+            parent = parent.parent
+    removed: List[str] = []
+    for d in sorted(candidates, key=lambda p: len(p.parts), reverse=True):
+        try:
+            entries = os.listdir(d)
+        except OSError:
+            continue
+        if any(name != '.DS_Store' for name in entries):
+            continue
+        try:
+            for name in entries:
+                os.remove(os.path.join(str(d), name))
+            os.rmdir(str(d))
+            removed.append(str(d))
+        except OSError:
+            pass
+    return removed
+
+
+def _prior_reorg_log(log_path: str) -> Tuple[List[dict], List[str]]:
+    """(done moves, removed dirs) of an earlier reorganize recorded in
+    `log_path` that hasn't been undone (M1): a second reorganize of the same
+    folder keeps them in its log, so undo reverses BOTH runs (newest first).
+    Unreadable / undone / v1 logs contribute nothing."""
+    try:
+        with open(log_path, "r") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return [], []
+    if not isinstance(data, dict) or data.get("undone") \
+            or data.get("version", 1) < 2:
+        return [], []
+    moves = [dict(m) for m in data.get("moves", []) or []
+             if isinstance(m, dict) and m.get("status") in ("done", "moving")]
+    dirs = [d for d in data.get("created_dirs", []) or [] if isinstance(d, str)]
+    return moves, dirs
+
+
 def execute_reorganize(
     plan: ReorgPlan,
     progress_callback: Optional[callable] = None,
@@ -3886,6 +4118,11 @@ def execute_reorganize(
     # --- Build the durable log skeleton (all moves pending) ---
     log_path = os.path.join(plan.root_path, "_reorganize_log.json")
     os.makedirs(os.path.dirname(log_path), exist_ok=True)
+    # An earlier, not-undone reorganize of this folder stays in the log (M1).
+    prior_moves, prior_created = _prior_reorg_log(log_path)
+    if prior_moves:
+        log.info(f"Keeping {len(prior_moves)} earlier move(s) from {log_path} "
+                 "so undo can reverse both runs")
 
     move_records = [
         {
@@ -3910,8 +4147,10 @@ def execute_reorganize(
         "job_name": plan.job_name,
         "root_path": plan.root_path,
         "scan_path": plan.scan_path,
-        "moves": move_records,
-        "created_dirs": [],
+        # Earlier runs' moves first, so undo (which reverses in reverse log
+        # order) undoes this run before the earlier one.
+        "moves": prior_moves + move_records,
+        "created_dirs": list(prior_created),
     }
 
     # Persist the full plan BEFORE the first move so an interrupted run is
@@ -3991,40 +4230,22 @@ def execute_reorganize(
                 "media_type": move.media_type,
             })
 
-    # --- Clean up empty directories (only when not cancelled) ---
-    # Walk the input tree bottom-up and remove directories that are now empty
-    # (only .DS_Store files, no real content). Track removals for undo.
+    # --- Clean up emptied directories (only when not cancelled) ---
+    # Only the parent chains of sources that were ACTUALLY moved (H5): walk up
+    # from each moved folder's old parent while strictly inside the scan root,
+    # removing directories the move left empty (only .DS_Store). Folders that
+    # were already empty (user template dirs like 04_Exports), and anything
+    # inside untouched or blocked cards, are never swept. Track removals for
+    # undo (it recreates them).
     cleaned_dirs = []
     if not cancelled:
         scan_root = Path(plan.scan_path) if plan.scan_path else Path(plan.root_path).parent
-        reorg_root = Path(plan.root_path)
-        protect_reorg_tree = scan_root != reorg_root
-        for dirpath, dirnames, filenames in os.walk(str(scan_root), topdown=False):
-            dp = Path(dirpath)
-            if dp == scan_root or dp == reorg_root:
-                continue
-            if protect_reorg_tree and dp.is_relative_to(reorg_root):
-                continue
-            significant = [f for f in filenames if f != '.DS_Store']
-            try:
-                actual_children = [
-                    d for d in os.listdir(dirpath)
-                    if d != '.DS_Store' and os.path.isdir(os.path.join(dirpath, d))
-                ]
-            except OSError:
-                continue
-            if significant or actual_children:
-                continue
-            try:
-                for f in filenames:
-                    os.remove(os.path.join(dirpath, f))
-                os.rmdir(dirpath)
-                cleaned_dirs.append(dirpath)
-            except OSError:
-                pass
+        cleaned_dirs = _remove_emptied_source_parents(
+            [rec["src"] for rec in move_records if rec["status"] == "done"],
+            scan_root, Path(plan.root_path))
 
     # --- Finalize the log ---
-    log_data["created_dirs"] = cleaned_dirs
+    log_data["created_dirs"] = prior_created + cleaned_dirs
     if cancelled:
         log_data["status"] = "cancelled"
     elif errors:
@@ -4050,6 +4271,7 @@ def execute_reorganize(
 def undo_reorganize(
     log_path: str,
     progress_callback: Optional[callable] = None,
+    cancel_event=None,
 ) -> dict:
     """
     Undo a reorganization by reading its log and reversing completed moves.
@@ -4065,16 +4287,22 @@ def undo_reorganize(
     Backward-compatible with the legacy v1 log shape
     (moves with action=="move", cleaned_dirs).
 
-    Returns dict with 'success', 'moves_completed', 'total_moves', 'errors',
-    'skipped'.
+    `cancel_event` (a threading.Event) is checked BEFORE each reverse move,
+    never mid-rename. A cancelled undo leaves the scaffolding in place and the
+    log not marked undone, so it can be retried.
+
+    Returns dict with 'success', 'cancelled', 'moves_completed', 'total_moves',
+    'errors', 'skipped', 'log_path'.
     """
     if not os.path.isfile(log_path):
         return {
             "success": False,
+            "cancelled": False,
             "moves_completed": 0,
             "total_moves": 0,
             "errors": [f"Log file not found: {log_path}"],
             "skipped": [],
+            "log_path": None,
         }
 
     with open(log_path, 'r') as f:
@@ -4099,6 +4327,7 @@ def undo_reorganize(
                     "dest": m.get("dest"),
                     "kind": m.get("kind", ""),
                     "needs_inspection": False,
+                    "record": m,
                 })
             elif status == "moving":
                 # Crash/interrupt mid-rename: don't trust the recorded status.
@@ -4108,6 +4337,7 @@ def undo_reorganize(
                     "dest": m.get("dest"),
                     "kind": m.get("kind", ""),
                     "needs_inspection": True,
+                    "record": m,
                 })
     else:
         # Legacy v1: action=="move" entries are the successful ones.
@@ -4135,7 +4365,11 @@ def undo_reorganize(
     # --- Reverse the completed moves (dest → src), in REVERSE order ---
     total = len(reversible)
     completed = 0
+    cancelled = False
     for i, move in enumerate(reversible[::-1]):
+        if cancel_event is not None and cancel_event.is_set():
+            cancelled = True
+            break
         current = move["dest"]    # where the media currently is
         original = move["src"]    # where it should go back to
         if not current or not original:
@@ -4153,6 +4387,7 @@ def undo_reorganize(
                 pass
             elif at_src:
                 # Rename never happened → already in the original place, no-op.
+                move["restored"] = True
                 if progress_callback:
                     progress_callback({
                         "step": i + 1,
@@ -4206,6 +4441,7 @@ def undo_reorganize(
             os.makedirs(os.path.dirname(original), exist_ok=True)
             os.rename(current, original)
             completed += 1
+            move["restored"] = True
         except OSError as e:
             errors.append(f"Failed to restore {current} → {original}: {e}")
 
@@ -4224,16 +4460,49 @@ def undo_reorganize(
     # (reorg_root == input_dir) that would delete pre-existing EMPTY user folders
     # under the scan target. Instead remove only the destination parent dirs we
     # created for the moves, deepest-first, and only if genuinely empty (H3).
-    _cleanup_undo_scaffolding(reversible, reorg_root)
+    # A cancelled undo keeps the scaffolding so a retry can finish the job.
+    if not cancelled:
+        _cleanup_undo_scaffolding(reversible, reorg_root)
+
+    # Record what was undone (L3), so a re-undo never retries restored moves
+    # and a fully undone reorganize is no longer offered for undo.
+    _mark_log_undone(log_path, log_data, reversible,
+                     fully=not cancelled and not errors and not skipped
+                     and all(m.get("restored") for m in reversible))
 
     return {
-        "success": len(errors) == 0,
+        "success": (not cancelled) and len(errors) == 0,
+        "cancelled": cancelled,
         "moves_completed": completed,
         "total_moves": total,
         "errors": errors,
         "skipped": skipped,
-        "log_path": None,
+        "log_path": log_path if os.path.isfile(log_path) else None,
     }
+
+
+def _mark_log_undone(log_path: str, log_data: dict, reversible: List[dict],
+                     fully: bool) -> None:
+    """Flip restored v2 move records to "undone" and, when everything was
+    restored cleanly, mark the whole log undone. Never raises."""
+    changed = False
+    for move in reversible:
+        rec = move.get("record")
+        if move.get("restored") and isinstance(rec, dict):
+            rec["status"] = "undone"
+            changed = True
+    if fully:
+        log_data["undone"] = True
+        log_data["status"] = "undone"
+        changed = True
+    if not changed:
+        return
+    log_data["undone_at"] = datetime.now().isoformat()
+    try:
+        if os.path.isfile(log_path):
+            _write_log_durable(log_path, log_data)
+    except OSError as e:
+        log.warning(f"Could not record the undo in {log_path}: {e}")
 
 
 def _cleanup_undo_scaffolding(reversible: List[dict], reorg_root: str) -> None:
@@ -4368,7 +4637,7 @@ def run_preflight_checks(cards: List[CardInfo], output_path: str,
         card.proxied_count = 0
         card.already_proxied = False
         card.proxy_folder = None
-    _assign_proxy_dirs(cards, output_mode, output_base, scan_root)
+    _assign_proxy_dirs(cards, output_mode, output_base, scan_root, profile)
     _detect_existing_proxies(
         cards, Path(source_path),
         output_mode=output_mode, output_base=output_base,
@@ -4466,7 +4735,7 @@ def run_preflight_checks(cards: List[CardInfo], output_path: str,
                 f"{card.camera_label} {card.card_id}: Skipping — all {card.clip_count} clips already proxied"
             )
             continue
-        pending = [c for c in card.clips if c.proxy_state != "ok"]
+        pending = [c for c in card.clips if clip_will_render(c)]
         pending_clips.extend(pending)
         if card.proxied_count:
             result.add_warning(
@@ -4474,7 +4743,15 @@ def run_preflight_checks(cards: List[CardInfo], output_path: str,
                 f"{card.clip_count} clips already have proxies — only the other "
                 f"{len(pending)} will render"
             )
-        bad = [c for c in card.clips if c.proxy_state == "bad"]
+        conflicts = [c for c in card.clips if getattr(c, "proxy_conflict", False)]
+        if conflicts:
+            more = f" (and {len(conflicts) - 1} more)" if len(conflicts) > 1 else ""
+            result.add_warning(
+                f"{card.camera_label} {card.card_id}: {len(conflicts)} clip"
+                f"{'' if len(conflicts) == 1 else 's'} won't render — "
+                f"{conflicts[0].proxy_problem or conflicts[0].filename}{more}")
+        bad = [c for c in card.clips
+               if c.proxy_state == "bad" and not getattr(c, "proxy_conflict", False)]
         if bad:
             example = bad[0].proxy_problem or bad[0].filename
             more = f" (and {len(bad) - 1} more)" if len(bad) > 1 else ""
@@ -4741,9 +5018,64 @@ def _resolve_proxy_subfolders(
     return subfolders
 
 
+def _usable_proxy_count(files_by_stem, clips: List[MediaClip],
+                        profile: Optional[OutputProfile] = None) -> int:
+    """How many of `clips` have a usable proxy among `files_by_stem`
+    (renamed `{prefix}{stem}{suffix}` stems count when `profile` renames)."""
+    n = 0
+    for clip in clips:
+        for stem in sorted(_acceptable_proxy_stems(clip, profile)):
+            if any(_proxy_problem(p, clip, size, mtime) is None
+                   for p, size, mtime in files_by_stem.get(stem, [])):
+                n += 1
+                break
+    return n
+
+
+def _keep_flat_proxy_owner(bases: List[Optional[Path]],
+                           clips_per_card: List[List[MediaClip]],
+                           subfolders: List[Optional[str]],
+                           profile: Optional[OutputProfile] = None) -> None:
+    """M3: a card rendered alone writes flat into `{Camera}_Proxy/`. When a
+    second card with the same clip names arrives, both would move to
+    per-card subfolders and the first card's finished proxies would vanish
+    from view (and be rendered again). If EXACTLY ONE of the colliding cards
+    has usable proxies in the flat folder (and none in its own subfolder), it
+    keeps the flat folder; only the newcomer(s) get subfolders. Ambiguous
+    (several claimants) keeps everyone in subfolders (fail-safe). In place."""
+    groups: Dict[str, List[int]] = defaultdict(list)
+    for i, (base, sub) in enumerate(zip(bases, subfolders)):
+        if base is not None and sub is not None:
+            groups[_casefold_key(str(base))].append(i)
+    for idxs in groups.values():
+        base = bases[idxs[0]]
+        try:
+            if not base.is_dir():
+                continue
+        except OSError:
+            continue
+        flat = _proxy_files_by_stem(base)
+        if not flat:
+            continue
+        claimants = []
+        for i in idxs:
+            if not _usable_proxy_count(flat, clips_per_card[i], profile):
+                continue
+            own = base / subfolders[i]
+            if own.is_dir() and _usable_proxy_count(_proxy_files_by_stem(own),
+                                                    clips_per_card[i], profile):
+                continue
+            claimants.append(i)
+        if len(claimants) == 1:
+            log.info(f"Proxy folder {base}: keeping the card with finished "
+                     "proxies there flat; colliding cards use subfolders")
+            subfolders[claimants[0]] = None
+
+
 def _assign_proxy_dirs(cards: List[CardInfo], output_mode: str = "sibling",
                        output_base: str = "",
-                       scan_root: Optional[str] = None) -> None:
+                       scan_root: Optional[str] = None,
+                       profile: Optional[OutputProfile] = None) -> None:
     """Assign each card a disambiguation subfolder iff it shares a camera-type
     `_Proxy` folder with another distinct card whose proxy FILENAMES overlap
     (findings #24 #46 #49), for the ACTUAL chosen output_mode/output_base
@@ -4763,6 +5095,7 @@ def _assign_proxy_dirs(cards: List[CardInfo], output_mode: str = "sibling",
     per-card subfolders (see `_resolve_proxy_subfolders`).
     """
     entries: List[Tuple[Optional[str], str, Optional[int], set]] = []
+    bases: List[Optional[Path]] = []
     for card in cards:
         card.proxy_subfolder = None
         base = _proxy_base_dir(_find_camera_type_folder(card, scan_root), output_mode,
@@ -4772,7 +5105,10 @@ def _assign_proxy_dirs(cards: List[CardInfo], output_mode: str = "sibling",
         base_key = _casefold_key(str(base)) if base is not None else None
         entries.append((base_key, Path(card.card_folder).name,
                         card.offload_index, _card_proxy_stems(card.clips)))
-    for card, sub in zip(cards, _resolve_proxy_subfolders(entries)):
+        bases.append(base)
+    subs = _resolve_proxy_subfolders(entries)
+    _keep_flat_proxy_owner(bases, [card.clips for card in cards], subs, profile)
+    for card, sub in zip(cards, subs):
         card.proxy_subfolder = sub
 
 
@@ -4791,7 +5127,8 @@ def _spec_proxy_dir(spec: "TimelineSpec", output_mode: str,
 
 
 def _finalize_spec_proxy_dirs(specs: List["TimelineSpec"], output_mode: str,
-                              output_base: str) -> None:
+                              output_base: str,
+                              profile: Optional[OutputProfile] = None) -> None:
     """Authoritatively (re)assign each spec's `proxy_subfolder` for the ACTUAL
     output_mode/output_base, then store the resolved directory on the spec.
 
@@ -4820,6 +5157,8 @@ def _finalize_spec_proxy_dirs(specs: List["TimelineSpec"], output_mode: str,
     # One entry per distinct card: its real base _Proxy dir under the chosen
     # mode plus the union of proxy stems across all its specs.
     entries: List[Tuple[Optional[str], str, Optional[int], set]] = []
+    bases: List[Optional[Path]] = []
+    card_clips: List[List[MediaClip]] = []
     for key in order:
         card_folder, camera_folder, offload_index = key
         card_specs = by_card[key]
@@ -4831,8 +5170,12 @@ def _finalize_spec_proxy_dirs(specs: List["TimelineSpec"], output_mode: str,
         for s in card_specs:
             stems |= _card_proxy_stems(s.clips)
         entries.append((base_key, Path(card_folder).name, offload_index, stems))
+        bases.append(base)
+        card_clips.append(all_clips)
 
-    for key, sub in zip(order, _resolve_proxy_subfolders(entries)):
+    subs = _resolve_proxy_subfolders(entries)
+    _keep_flat_proxy_owner(bases, card_clips, subs, profile)
+    for key, sub in zip(order, subs):
         for s in by_card[key]:
             s.proxy_subfolder = sub
 
@@ -4882,7 +5225,8 @@ def derive_proxy_dir(card: CardInfo, output_mode: str = "sibling",
 def build_timeline_specs(cards: List[CardInfo], output_mode: str = "sibling",
                          output_base: str = "", clip_filter=None,
                          final_dirs: bool = False,
-                         scan_root: Optional[str] = None) -> List[TimelineSpec]:
+                         scan_root: Optional[str] = None,
+                         profile: Optional[OutputProfile] = None) -> List[TimelineSpec]:
     """
     Group clips into timeline specs.
     Each card becomes one timeline, unless a card has mixed specs.
@@ -4903,7 +5247,7 @@ def build_timeline_specs(cards: List[CardInfo], output_mode: str = "sibling",
     # Ensure every card has its card/offload-scoped proxy subfolder assigned, so
     # render derives the SAME directory detection/cleanup used (#24 #46 #49).
     # Idempotent — recomputes from the full card set regardless of entry path.
-    _assign_proxy_dirs(cards, output_mode, output_base, scan_root)
+    _assign_proxy_dirs(cards, output_mode, output_base, scan_root, profile)
 
     for card in cards:
         active_clips = [c for c in card.clips if clip_filter is None or clip_filter(c)]
@@ -4986,7 +5330,7 @@ def prepare_render(cards: List[CardInfo], scan_dir: str,
     (or, for renamed profiles, the verified staging file replaces them), so a
     failed re-render never leaves a clip with no proxy at all.
     """
-    _assign_proxy_dirs(cards, output_mode, output_base, scan_root)
+    _assign_proxy_dirs(cards, output_mode, output_base, scan_root, profile)
     _detect_existing_proxies(cards, Path(scan_dir), output_mode, output_base,
                              profile=profile, scan_root=scan_root)
     is_selected = selected_card_filter(selected_sources)
@@ -4995,10 +5339,10 @@ def prepare_render(cards: List[CardInfo], scan_dir: str,
     chosen_clips = {id(c) for card in chosen for c in card.clips}
     specs = build_timeline_specs(
         cards, output_mode, output_base,
-        clip_filter=lambda c: id(c) in chosen_clips and (
-            force_rerender or c.proxy_state != "ok"),
+        clip_filter=lambda c: id(c) in chosen_clips and clip_will_render(c, force_rerender),
         final_dirs=True,
         scan_root=scan_root,
+        profile=profile,
     )
     to_render = sum(len(s.clips) for s in specs)
     if force_rerender:

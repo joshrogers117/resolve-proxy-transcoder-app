@@ -332,7 +332,8 @@ struct OutputProfilesResponse: Codable {
 /// `ok` (confirmed), `unverified` (Resolve couldn't be asked; checked again
 /// when the render starts) or `error` (it can't; render is blocked).
 struct ProfileCheck: Codable, Equatable {
-    let status: String
+    /// var: dropped to "unverified" when Resolve quits after an "ok" check.
+    var status: String
     let message: String?
     let profileId: String?
     let profileName: String?

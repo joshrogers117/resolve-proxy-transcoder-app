@@ -195,6 +195,11 @@ class MediaClip:
     # start) or "missing". Only clips that aren't "ok" are rendered.
     proxy_state: str = "missing"
     proxy_problem: Optional[str] = None
+    # custom_root only (H3): the same-name file is a FINISHED proxy that fails
+    # only length / frame rate / age, i.e. most likely another shoot's clip
+    # with the same name in a shared output root. It is never deleted or
+    # rendered over automatically (Re-render or a fresh folder is required).
+    proxy_conflict: bool = False
     # True once preflight's Resolve import matched and read this clip (the
     # bridge caches those reads per (path, mtime, size)).
     resolve_props_read: bool = False
@@ -211,6 +216,7 @@ class CardInfo:
     already_proxied: bool = False   # True if all clips have existing proxies
     proxied_count: int = 0          # Number of clips with a usable proxy
     proxy_bad_count: int = 0        # Clips whose same-name proxy is unusable
+    proxy_conflict_count: int = 0   # Of those, finished proxies of another clip (H3)
     # Detection evidence aggregated from clips
     detection: Optional[CameraDetectionResult] = None
     # Card identity collision tracking (Phase 2)

@@ -16,7 +16,11 @@ struct ReorganizeView: View {
             if let plan = appState.reorgPlan {
                 ScrollView {
                     VStack(alignment: .leading, spacing: Spacing.md) {
-                        JobNameCard()
+                        if appState.reorgNeedsReplan {
+                            ReplanBanner { appState.reorgNeedsReplan = false }
+                        }
+
+                        JobNameCard(rootPath: plan.rootPath)
 
                         // Needs-review / blocked cards must be resolved before
                         // reorganizing (Phase 5). Surfaced above the preview.
@@ -29,7 +33,8 @@ struct ReorganizeView: View {
                         }
 
                         let clockResets = clockResetWarnings(plan)
-                        let otherWarnings = warningsExcludingClockResets(plan, shown: clockResets)
+                        let otherWarnings = warningsExcludingReviewLines(
+                            plan, lines: warningsExcludingClockResets(plan, shown: clockResets))
                         if !otherWarnings.isEmpty {
                             IssuesListCard(
                                 title: "Warnings",
@@ -93,6 +98,9 @@ struct ReorganizeView: View {
             }
             .buttonStyle(.borderless)
             .help("Close without reorganizing")
+            // While the plan is still building there's no footer: Escape
+            // closes from here.
+            .keyboardShortcut(appState.reorgPlan == nil ? .cancelAction : nil)
         }
         .padding(Spacing.md)
     }
@@ -106,11 +114,15 @@ struct ReorganizeView: View {
         return HStack(spacing: Spacing.sm) {
             if pending > 0 {
                 Label(
-                    "\(pending) card\(pending == 1 ? " needs" : "s need") review before reorganizing",
+                    "\(Format.plural(pending, "card")) need\(pending == 1 ? "s" : "") review before reorganizing",
                     systemImage: "exclamationmark.triangle.fill"
                 )
                 .font(.subheadline)
                 .foregroundStyle(.orange)
+            } else if appState.reorgJobNameIsStale && !nothingToMove {
+                Label("Job name changed: update the preview first", systemImage: "arrow.clockwise.circle")
+                    .font(.subheadline)
+                    .foregroundStyle(.orange)
             } else if nothingToMove {
                 Label(cleanInPlace
                       ? "Already organized — nothing to move"
@@ -119,7 +131,7 @@ struct ReorganizeView: View {
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             } else {
-                Text("\(moveCount) folder\(moveCount == 1 ? "" : "s") to move"
+                Text("\(Format.plural(moveCount, "folder")) to move"
                      + (plan.alreadyOrganizedCount > 0 ? " · \(plan.alreadyOrganizedCount) in place" : ""))
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
@@ -133,6 +145,7 @@ struct ReorganizeView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.large)
+            .keyboardShortcut(.cancelAction)
 
             if !nothingToMove {
                 Button {
@@ -148,7 +161,9 @@ struct ReorganizeView: View {
                 .disabled(!appState.canExecuteReorganize)
                 .help(pending > 0
                       ? "Assign a camera to every card flagged for review first"
-                      : "Move folders into the standard structure")
+                      : appState.reorgJobNameIsStale
+                        ? "The job name changed: press Update Preview (or Return in the field) to see the new destination first"
+                        : "Move folders into the standard structure")
             }
         }
         .padding(.horizontal, Spacing.lg)
@@ -186,6 +201,15 @@ struct ReorganizeView: View {
         }
     }
 
+    /// The raw "needs review" / "BLOCKED" lines are already shown, one row
+    /// per card, in the Needs Review card; don't repeat them as warnings.
+    private func warningsExcludingReviewLines(_ plan: ReorgPlanResult, lines: [String]) -> [String] {
+        guard hasReviewItems(plan) else { return lines }
+        return lines.filter { line in
+            !line.hasPrefix("BLOCKED") && !line.contains("needs review before it can be reorganized")
+        }
+    }
+
     private func normalizedPath(_ path: String) -> String {
         URL(fileURLWithPath: path).standardizedFileURL.path
     }
@@ -204,10 +228,44 @@ struct ReorganizeView: View {
     }
 }
 
+// MARK: - Plan changed
+
+/// Shown when execute rebuilt the plan (assignments changed) and it differs
+/// from the preview the user saw.
+private struct ReplanBanner: View {
+    let dismiss: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: Spacing.sm) {
+            Image(systemName: "info.circle.fill")
+                .foregroundStyle(.orange)
+            Text("The plan changed since your preview — review the updated moves before organizing.")
+                .font(.callout)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: Spacing.sm)
+            Button {
+                dismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.borderless)
+            .help("Dismiss")
+        }
+        .padding(Spacing.md)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: Radius.md, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Radius.md, style: .continuous)
+            .strokeBorder(Color.orange.opacity(0.35), lineWidth: 0.5))
+    }
+}
+
 // MARK: - Job Name
 
 private struct JobNameCard: View {
     @Environment(AppState.self) private var appState
+    let rootPath: String
 
     private var template: ReorgFolderTemplate {
         ReorgFolderTemplate(rawValue: appState.reorgFolderTemplate) ?? .standard
@@ -222,6 +280,13 @@ private struct JobNameCard: View {
                 Task { await appState.buildReorgPlan(jobName: appState.reorgJobName) }
             }
         )
+    }
+
+    private var updatePreviewButton: some View {
+        Button("Update Preview") {
+            Task { await appState.buildReorgPlan(jobName: appState.reorgJobName) }
+        }
+        .disabled(appState.reorgJobNameProblem != nil || appState.isBuildingReorgPlan)
     }
 
     var body: some View {
@@ -244,23 +309,45 @@ private struct JobNameCard: View {
                             .textFieldStyle(.roundedBorder)
                             .labelsHidden()
                             .onSubmit {
+                                guard appState.reorgJobNameProblem == nil else { return }
                                 Task { await appState.buildReorgPlan(jobName: appState.reorgJobName) }
                             }
 
-                        Button("Update Preview") {
-                            Task { await appState.buildReorgPlan(jobName: appState.reorgJobName) }
+                        if appState.reorgJobNameIsStale {
+                            updatePreviewButton.buttonStyle(.borderedProminent)
+                        } else {
+                            updatePreviewButton.buttonStyle(.bordered)
                         }
-                        .buttonStyle(.bordered)
                     }
                 }
                 .disabled(!template.usesJobName)
                 .opacity(template.usesJobName ? 1 : 0.45)
 
-                Text(template.usesJobName
-                     ? "Folders are created as \(template.pathHint)."
-                     : "Date folders are created directly in the scanned folder, with no job folder.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                if template.usesJobName, let problem = appState.reorgJobNameProblem {
+                    Label(problem, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                } else if template.usesJobName && appState.reorgJobNameIsStale {
+                    Label("Press Update Preview (or Return) to see where the new job name puts the folders.",
+                          systemImage: "arrow.clockwise.circle")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                } else {
+                    Text(template.usesJobName
+                         ? "Folders are created as \(template.pathHint)."
+                         : "Date folders are created directly in the scanned folder, with no job folder.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                LabeledContent("Into") {
+                    Text(Format.path(rootPath))
+                        .font(.callout)
+                        .lineLimit(1)
+                        .truncationMode(.head)
+                        .textSelection(.enabled)
+                        .help(rootPath)
+                }
             }
         }
     }
@@ -330,7 +417,7 @@ private struct ConflictsCard: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Text("\(conflict.moveIndices.count) folders")
+                    Text(Format.plural(conflict.moveIndices.count, "folder"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
@@ -429,12 +516,12 @@ private struct ClockResetCard: View {
             .monospacedDigit()
             .lineLimit(1)
             .fixedSize()
-            Button("Use \(dashedDate(warning.suggestedDate))") {
+            Button("Apply") {
                 apply([warning])
             }
             .controlSize(.small)
-            .monospacedDigit()
             .fixedSize()
+            .help("Use \(dashedDate(warning.suggestedDate)) as this card's shoot date")
             .disabled(warning.suggestedDate.isEmpty || appState.isBuildingReorgPlan)
         }
         .help(warning.reason.isEmpty ? warning.source : "\(warning.reason)\n\(warning.source)")
@@ -579,7 +666,7 @@ private struct DateSection: View {
             DisclosureHeader(
                 title: date.date,
                 symbol: "calendar",
-                trailing: "\(totalFiles) file\(totalFiles == 1 ? "" : "s")",
+                trailing: Format.plural(totalFiles, "file"),
                 expanded: expandedIds.contains(id),
                 toggle: { toggle() }
             )
@@ -614,7 +701,7 @@ private struct CategorySection: View {
             DisclosureHeader(
                 title: category.name,
                 symbol: category.icon,
-                trailing: "\(category.models.count) model\(category.models.count == 1 ? "" : "s")",
+                trailing: Format.plural(category.models.count, "model"),
                 expanded: expandedIds.contains(category.id),
                 toggle: { toggle() }
             )
@@ -644,7 +731,7 @@ private struct ModelSection: View {
             DisclosureHeader(
                 title: model.name,
                 symbol: model.icon,
-                trailing: "\(model.reels.count) reel\(model.reels.count == 1 ? "" : "s")",
+                trailing: Format.plural(model.reels.count, "reel"),
                 expanded: expandedIds.contains(model.id),
                 toggle: { toggle() }
             )
@@ -699,7 +786,7 @@ private struct ReelRow: View {
                 Chip(text: "Edited", symbol: "pencil", tone: .accent)
             }
             Spacer()
-            Text("\(reel.fileCount) file\(reel.fileCount == 1 ? "" : "s")")
+            Text(Format.plural(reel.fileCount, "file"))
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
@@ -724,6 +811,9 @@ private struct ReelRow: View {
         }
         .padding(.vertical, 3)
         .padding(.leading, Spacing.lg)
+        .help(reel.sources.count == 1
+              ? "From \(reel.sources[0])"
+              : "From:\n" + reel.sources.joined(separator: "\n"))
     }
 }
 
@@ -982,7 +1072,8 @@ private func formatDate(_ date: String) -> String {
           let year = Int(date.prefix(4)),
           let month = Int(date.dropFirst(4).prefix(2)),
           let day = Int(date.suffix(2)) else {
-        return date
+        // "Unknown_Date" → "Unknown Date"
+        return date.replacingOccurrences(of: "_", with: " ")
     }
     let monthNames = ["", "Jan", "Feb", "Mar", "Apr", "May", "Jun",
                       "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
@@ -1006,7 +1097,7 @@ struct ReorganizeProgressView: View {
                         .symbolRenderingMode(.hierarchical)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Reorganizing Footage")
+                        Text(appState.isUndoingReorg ? "Undoing Reorganization" : "Reorganizing Footage")
                             .font(.title3)
                             .fontWeight(.semibold)
                         Text(appState.reorgMessage.isEmpty ? "Preparing…" : appState.reorgMessage)
@@ -1027,6 +1118,24 @@ struct ReorganizeProgressView: View {
 
                 ProgressView(value: Double(appState.reorgProgress), total: 100)
                     .progressViewStyle(.linear)
+
+                HStack {
+                    Text("Folders are moved one at a time; a stop takes effect after the current one.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: Spacing.sm)
+                    Button(role: .destructive) {
+                        Task { await appState.cancelReorganize() }
+                    } label: {
+                        Text(appState.reorgCancelRequested ? "Stopping…" : "Cancel")
+                            .frame(minWidth: 70)
+                    }
+                    .disabled(appState.reorgCancelRequested)
+                    .help(appState.isUndoingReorg
+                          ? "Stop undoing after the current folder. The log keeps track, so you can undo the rest later."
+                          : "Stop after the current folder. Everything moved so far can still be undone.")
+                }
             }
             .cardStyle()
 
@@ -1040,6 +1149,11 @@ struct ReorganizeProgressView: View {
 
 struct ReorganizeCompleteView: View {
     @Environment(AppState.self) private var appState
+    @State private var showUndoConfirm = false
+
+    /// The finished operation was an undo (that ended with errors; a clean
+    /// undo rescans the folder instead of landing here).
+    private var wasUndo: Bool { appState.isUndoingReorg }
 
     var body: some View {
         Group {
@@ -1074,9 +1188,19 @@ struct ReorganizeCompleteView: View {
     }
 
     private func banner(result: ReorgExecuteResult) -> some View {
-        let symbol = result.success ? "checkmark.seal.fill" : "exclamationmark.triangle.fill"
-        let color: Color = result.success ? .green : .orange
-        let title = result.success ? "Reorganization Complete" : "Reorganization Completed with Errors"
+        let stopped = appState.reorgCancelRequested || result.cancelled == true
+        let symbol = stopped ? "stop.circle.fill"
+            : (result.success ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+        let color: Color = result.success && !stopped ? .green : .orange
+        let title: String
+        if wasUndo {
+            title = stopped ? "Undo Stopped" : (result.success ? "Undo Complete" : "Undo Completed with Errors")
+        } else {
+            title = stopped ? "Reorganization Stopped"
+                : (result.success ? "Reorganization Complete" : "Reorganization Completed with Errors")
+        }
+        let counts = "\(result.movesCompleted) of \(Format.plural(result.totalMoves, "folder")) "
+            + (wasUndo ? "moved back" : "moved")
 
         return HStack(spacing: Spacing.md) {
             Image(systemName: symbol)
@@ -1088,9 +1212,15 @@ struct ReorganizeCompleteView: View {
                 Text(title)
                     .font(.title2)
                     .fontWeight(.semibold)
-                Text("\(result.movesCompleted) of \(result.totalMoves) folders moved")
+                Text(counts)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                if wasUndo, !appState.reorgMessage.isEmpty {
+                    Text(appState.reorgMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             Spacer()
@@ -1110,33 +1240,60 @@ struct ReorganizeCompleteView: View {
                 .controlSize(.large)
 
                 Button {
-                    Task { await appState.undoReorganize() }
+                    showUndoConfirm = true
                 } label: {
-                    Label("Undo", systemImage: "arrow.uturn.backward")
+                    Label(wasUndo ? "Retry Undo" : "Undo", systemImage: "arrow.uturn.backward")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.large)
                 .tint(.orange)
+                .confirmationDialog(
+                    wasUndo ? "Try the undo again?" : "Undo this reorganization?",
+                    isPresented: $showUndoConfirm,
+                    titleVisibility: .visible
+                ) {
+                    Button(wasUndo ? "Retry Undo" : "Undo Reorganization", role: .destructive) {
+                        Task { await appState.undoReorganize(logPath: logPath) }
+                    }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text(wasUndo
+                         ? "Folders that are still moved will go back where they were. Nothing is overwritten."
+                         : "\(Format.plural(result.movesCompleted, "folder")) will move back to where they were.")
+                }
             }
 
             Spacer()
 
-            Button("New Folder") {
-                appState.reset()
+            Button("Open Another Folder…") {
+                appState.chooseFolderAndScan()
             }
             .buttonStyle(.bordered)
             .controlSize(.large)
 
-            Button {
-                Task { await appState.continueAfterReorganize() }
-            } label: {
-                Label("Continue to Proxy Transcode", systemImage: "arrow.right.circle.fill")
-                    .frame(minWidth: 100)
+            if wasUndo {
+                Button {
+                    Task { await appState.rescan() }
+                } label: {
+                    Label("Rescan Folder", systemImage: "arrow.clockwise")
+                        .frame(minWidth: 100)
+                }
+                .help("Scan \(appState.selectedFolder?.lastPathComponent ?? "the folder") again to see where everything is now")
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .keyboardShortcut(.defaultAction)
+            } else {
+                Button {
+                    Task { await appState.continueAfterReorganize() }
+                } label: {
+                    Label("Continue to Proxy Transcode", systemImage: "arrow.right.circle.fill")
+                        .frame(minWidth: 100)
+                }
+                .help("Rescan the organized folder and continue to proxy transcoding")
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .keyboardShortcut(.defaultAction)
             }
-            .help("Rescan the organized folder and continue to proxy transcoding")
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-            .keyboardShortcut(.defaultAction)
         }
         .padding(.horizontal, Spacing.lg)
         .padding(.vertical, Spacing.md)

@@ -18,7 +18,7 @@ struct ReviewAssignmentCard: View {
         SectionCard(
             title: "Needs Review",
             symbol: "person.crop.circle.badge.questionmark",
-            tone: appState.pendingReviewCount > 0 ? .orange : .green,
+            tone: allResolved ? .green : .orange,
             trailing: gateSummary
         ) {
             VStack(alignment: .leading, spacing: Spacing.md) {
@@ -44,10 +44,21 @@ struct ReviewAssignmentCard: View {
         }
     }
 
+    /// Blocked items the user hasn't (or can't) resolve here; they stay in
+    /// place when organizing.
+    private var unresolvedBlocked: Int {
+        blocked.filter { !($0.isConfirmable && appState.confirmedSources.contains($0.source)) }.count
+    }
+
+    private var allResolved: Bool { appState.pendingReviewCount == 0 && unresolvedBlocked == 0 }
+
     private var gateSummary: String {
         let pending = appState.pendingReviewCount
-        if pending == 0 { return "All assigned" }
-        return "\(pending) of \(needsReview.count) pending"
+        if allResolved { return needsReview.isEmpty ? "All resolved" : "All assigned" }
+        var parts: [String] = []
+        if pending > 0 { parts.append("\(pending) of \(needsReview.count) to label") }
+        if unresolvedBlocked > 0 { parts.append("\(unresolvedBlocked) blocked") }
+        return parts.joined(separator: " · ")
     }
 }
 
@@ -84,7 +95,7 @@ private struct NeedsReviewRow: View {
                         .help(item.source)
                 }
                 Spacer()
-                Chip(text: "\(item.clipCount) clips", tone: .neutral, monospacedDigits: true)
+                Chip(text: Format.plural(item.clipCount, "clip"), tone: .neutral, monospacedDigits: true)
             }
 
             HStack(spacing: Spacing.xs) {
@@ -154,7 +165,11 @@ private struct BlockedRow: View {
     @Environment(AppState.self) private var appState
     let item: ReorgBlockedInfo
 
-    private var isConfirmed: Bool { appState.confirmedSources.contains(item.source) }
+    /// Only a confirmable block (two offloads of one card) is resolved by
+    /// the checkbox; everything else needs the folders moved / relabeled.
+    private var isConfirmed: Bool {
+        item.isConfirmable && appState.confirmedSources.contains(item.source)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Spacing.sm) {
@@ -173,7 +188,12 @@ private struct BlockedRow: View {
                         .help(item.source)
                 }
                 Spacer()
-                Chip(text: "Blocked", symbol: "hand.raised", tone: .danger)
+                if isConfirmed {
+                    Chip(text: "Kept separate", symbol: "checkmark", tone: .success)
+                } else {
+                    Chip(text: "Stays in place", symbol: "hand.raised", tone: .danger)
+                        .help("Blocked folders are left where they are when you organize.")
+                }
             }
 
             HStack(alignment: .top) {
@@ -193,17 +213,20 @@ private struct BlockedRow: View {
                 }
             }
 
-            Toggle(isOn: Binding(
-                get: { isConfirmed },
-                set: { _ in
-                    appState.toggleConfirm(source: item.source)
-                    Task { await appState.buildReorgPlan(jobName: appState.reorgJobName) }
+            if item.isConfirmable {
+                Toggle(isOn: Binding(
+                    get: { isConfirmed },
+                    set: { _ in
+                        appState.toggleConfirm(source: item.source)
+                        Task { await appState.buildReorgPlan(jobName: appState.reorgJobName) }
+                    }
+                )) {
+                    Text("Keep separate (route both offloads)")
+                        .font(.caption)
                 }
-            )) {
-                Text("Keep separate (route both offloads)")
-                    .font(.caption)
+                .toggleStyle(.checkbox)
+                .help("These are different offloads of the same card: organize both, each into its own folder.")
             }
-            .toggleStyle(.checkbox)
         }
         .padding(.vertical, Spacing.xs)
     }
@@ -302,13 +325,71 @@ private struct CandidateChip: View {
 
 // MARK: - Helpers
 
-/// Readable text for a blocked item's engine reason code.
-func humanBlockedReason(_ reason: String) -> String {
-    if reason.hasPrefix("invalid-date-override") {
-        let detail = reason.split(separator: ":", maxSplits: 1).dropFirst().first.map(String.init) ?? ""
-        return "The shoot date you entered isn't valid\(detail.isEmpty ? "" : " (\(detail.trimmingCharacters(in: .whitespaces)))"). Reset or fix the override."
+extension ReorgBlockedInfo {
+    /// `confirm: true` resolves this block: two offloads of the same card
+    /// identity. (A true duplicate destination, a self-nested move, a folder
+    /// holding another card, unidentified video or a bad date can't be
+    /// confirmed away; the engine would still block them.)
+    var isConfirmable: Bool {
+        let code = reason.lowercased()
+        return code.hasPrefix("offload-collision") || code.hasPrefix("collision")
     }
-    return reason
+}
+
+/// Readable text for a blocked item's engine reason code (never a raw code).
+func humanBlockedReason(_ reason: String) -> String {
+    let lower = reason.lowercased()
+    let detail = reason.split(separator: ":", maxSplits: 1).dropFirst().first
+        .map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
+    /// The first 'quoted' name in the engine's detail text, if any.
+    func quoted() -> String? {
+        guard let start = reason.firstIndex(of: "'") else { return nil }
+        let rest = reason[reason.index(after: start)...]
+        guard let end = rest.firstIndex(of: "'") else { return nil }
+        let name = String(rest[..<end])
+        return name.isEmpty ? nil : name
+    }
+    if lower.hasPrefix("invalid-date-override") {
+        return "The shoot date you entered isn't valid\(detail.isEmpty ? "" : " (\(detail))"). Reset or fix the override."
+    }
+    if lower.hasPrefix("offload-collision") || lower.hasPrefix("collision") {
+        return "Another folder holds an offload of the same card (same reel name). Neither moves until you confirm they're separate offloads."
+    }
+    if lower.hasPrefix("duplicate-destination") {
+        return "Another card would land in the same destination folder. Give one of them a different camera label or shoot date to organize both."
+    }
+    if lower.hasPrefix("destination-occupied") {
+        let name = quoted().map { " (\($0))" } ?? ""
+        return "An already-organized folder\(name) sits at this destination. Rename or move one of them first."
+    }
+    if lower.hasPrefix("self-nested") {
+        return "Its destination is inside this folder itself, so it can't be moved there. Move it out of the way first."
+    }
+    if lower.hasPrefix("contains-other-card") {
+        let name = quoted().map { " (\($0))" } ?? ""
+        return "This folder also holds another camera card\(name). Moving it would carry that card along, so move them apart first."
+    }
+    if lower.hasPrefix("unidentified-video") {
+        return "Unidentified clips share this folder with other camera cards. Move them apart first."
+    }
+    if lower.hasPrefix("unclassified-media") {
+        if lower.contains("dng") {
+            return "Holds a DNG sequence that isn't on a recognized camera card, so it's left where it is."
+        }
+        return "Holds media that isn't recognized as camera, audio or photo files, so it's left where it is."
+    }
+    if lower.contains("audio folder contains video") {
+        return "This sound folder also contains video, so it isn't filed under Audio. Separate the video first."
+    }
+    if lower.contains("photo folder contains video") {
+        return "This photo folder also contains video, so it isn't filed under Photos. Separate the video first."
+    }
+    // Unknown code: drop a "code:" prefix's dashes rather than show it raw.
+    let parts = reason.split(separator: ":", maxSplits: 1).map(String.init)
+    guard let head = parts.first, !head.isEmpty else { return "Held back for review." }
+    let readable = head.replacingOccurrences(of: "-", with: " ")
+    let sentence = readable.prefix(1).uppercased() + readable.dropFirst()
+    return parts.count > 1 ? "\(sentence): \(parts[1].trimmingCharacters(in: .whitespaces))" : sentence
 }
 
 /// Show a readable, shortened relative path (last 3 components).

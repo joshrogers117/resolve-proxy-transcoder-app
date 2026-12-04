@@ -52,6 +52,8 @@ enum SnapshotRunner {
                       CGSize(width: 640, height: 720), .darkAqua, false))
         shots.append(("05_rendering_dark", window(rendering), CGSize(width: 580, height: 680), .darkAqua, true))
         shots.append(("06_results_dark", window(results), CGSize(width: 580, height: 680), .darkAqua, true))
+        shots.append(("06b_results_cancelled_dark", window(SampleData.resultsCancelledState()),
+                      CGSize(width: 580, height: 680), .darkAqua, true))
         let inspected = SampleData.inspectorState()
         shots.append(("07_card_clips_popover_dark",
                       AnyView(CardInspectorSheet(cardSource: SampleData.inspectedCardSource)
@@ -300,12 +302,14 @@ private enum SampleData {
             ],
             "errors": [], "space_error": NSNull(),
             "profile_check": ["status": "ok", "message": "Resolve can render QuickTime Apple ProRes 422 Proxy."],
-            "total_clips": 56, "clips_to_render": 33, "clips_proxied": 23, "total_cards": cards.count,
+            // Selected cards (B001 is unticked): 7 + 12 + 9 + 6 + 4 = 38 clips,
+            // 5 of A998's already proxied → 33 to render.
+            "total_clips": 38, "clips_to_render": 33, "clips_proxied": 5, "total_cards": cards.count,
             "estimated_size_gb": 18.4, "available_size_gb": 1340.0,
             "camera_summary": ["Venice2": 19, "FX6": 27, "Z7II": 6, "Unidentified": 4],
             "cards": cards, "output_path": "\(root)/20261118/Videos",
-            "skipped_cards": [["card_id": "B001", "camera_label": "FX6", "clip_count": 18,
-                               "reason": "Every clip already has a finished proxy"]],
+            // B001 (fully proxied) is unticked, so nothing selected is skipped.
+            "skipped_cards": [] as [Any],
         ]
     }
 
@@ -397,8 +401,33 @@ private enum SampleData {
             "total_rendered": 33, "total_failed": 0,
             "profile_name": "ProRes 422 Proxy (1080p)",
             "profile_summary": "QuickTime · Apple ProRes 422 Proxy · fit 1080p · PCM 24-bit 48 kHz · <clip>_Proxy",
-            "clips_already_done": 23, "unusable_removed": 0,
+            "clips_already_done": 5, "unusable_removed": 0, "cancelled": false,
         ] as [String: Any])
+        state.step = .renderComplete
+        return state
+    }
+
+    /// Cancelled partway through A998: A999 finished, A998 got 3 of 7,
+    /// the rest never started (33 planned → 10 finished, 23 not rendered).
+    static func resultsCancelledState() -> AppState {
+        let state = readyState()
+        let day = "\(root)/20261118/Videos"
+        state.renderResult = decode(RenderResult.self, [
+            "results": [
+                ["timeline_name": "Venice2_A999", "card_id": "A999", "camera_label": "Venice2",
+                 "output_dir": "\(day)/Venice2_Proxy", "source_clip_count": 7, "output_clip_count": 7, "success": true],
+                ["timeline_name": "Venice2_A998", "card_id": "A998", "camera_label": "Venice2",
+                 "output_dir": "\(day)/Venice2_Proxy", "source_clip_count": 7, "output_clip_count": 3, "success": false,
+                 "error": "Render stopped",
+                 "failed_clips": ["A998C009.mxf: not rendered", "A998C010.mxf: not rendered",
+                                  "A998C011.mxf: not rendered", "A998C012.mxf: not rendered"]],
+            ],
+            "total_rendered": 10, "total_failed": 4,
+            "profile_name": "ProRes 422 Proxy (1080p)",
+            "profile_summary": "QuickTime · Apple ProRes 422 Proxy · fit 1080p · PCM 24-bit 48 kHz · <clip>_Proxy",
+            "clips_already_done": 5, "unusable_removed": 0, "cancelled": true,
+        ] as [String: Any])
+        state.userRequestedCancel = true
         state.step = .renderComplete
         return state
     }

@@ -135,21 +135,50 @@ def read_clip_properties(resolve, clips: List[MediaClip]) -> List[MediaClip]:
         log.error("Could not create temp project to scan clips")
         return clips
 
-    pool = project.GetMediaPool()
-    root = pool.GetRootFolder()
-    pool.SetCurrentFolder(root)
+    # Whatever happens while importing / reading (M11), the temp project is
+    # closed and deleted and the user's project reopened.
+    imported = None
+    pool = None
+    try:
+        pool = project.GetMediaPool()
+        root = pool.GetRootFolder()
+        pool.SetCurrentFolder(root)
 
-    # Import all clips
-    paths = [c.path for c in clips]
-    imported = pool.ImportMedia(paths)
+        # Import all clips
+        paths = [c.path for c in clips]
+        imported = pool.ImportMedia(paths)
 
-    if not imported:
-        log.warning("No clips could be imported into Resolve")
+        if not imported:
+            log.warning("No clips could be imported into Resolve")
+            return clips
+        _read_imported_props(imported, clips)
+    finally:
+        _close_temp_project(pm, project, pool, imported, temp_name, prev_name)
+    return clips
+
+
+def _close_temp_project(pm, project, pool, imported, temp_name: str,
+                        prev_name: Optional[str]) -> None:
+    """Delete the temp scan project and reopen the user's. Each step is
+    independent and never raises."""
+    if imported and pool is not None:
+        try:
+            pool.DeleteClips(imported)
+        except Exception as e:
+            log.debug(f"Could not delete temp clips: {e}")
+    try:
         pm.CloseProject(project)
+    except Exception as e:
+        log.warning(f"Could not close temp project {temp_name}: {e}")
+    try:
         pm.DeleteProject(temp_name)
-        _reopen_project(pm, prev_name, temp_name)
-        return clips
+    except Exception as e:
+        log.warning(f"Could not delete temp project {temp_name}: {e}")
+    _reopen_project(pm, prev_name, temp_name)
 
+
+def _read_imported_props(imported, clips: List[MediaClip]) -> None:
+    """Fill `clips` from the imported MediaPoolItems' clip properties."""
     # Read properties from each imported clip
     # Build a path → clip mapping for reliable matching (handles duplicate basenames)
     path_map = {c.path: c for c in clips}
@@ -243,14 +272,6 @@ def read_clip_properties(resolve, clips: List[MediaClip]) -> List[MediaClip]:
             elif clip.camera_type in CAMERA_STRUCTURES:
                 # Legacy fallback for clips without detection result
                 clip.camera_type = camera_str
-
-    # Cleanup temp project
-    pool.DeleteClips(imported)
-    pm.CloseProject(project)
-    pm.DeleteProject(temp_name)
-    _reopen_project(pm, prev_name, temp_name)
-
-    return clips
 
 
 def _current_project_name(pm) -> Optional[str]:
@@ -422,9 +443,31 @@ def _select_premiere_preset(presets) -> Optional[str]:
     return None
 
 
-def _staging_dir_name(timeline_name: str) -> str:
+def _drop_empty_staging(result) -> None:
+    """A job that never got queued leaves its staging folder empty: remove
+    it now (only if empty) so no `.ptx_staging_*` folder is left behind."""
+    staging = getattr(result, "_staging_dir", None)
+    if not staging:
+        return
+    try:
+        os.rmdir(staging)
+    except OSError:
+        pass
+
+
+def _staging_dir_name(timeline_name: str, spec_index: Optional[int] = None,
+                      card_folder: str = "") -> str:
+    """Staging folder name for one render job. With `spec_index` it is unique
+    per job (H4): two specs with the same timeline name (two cards with the
+    same reel id) sharing a proxy dir never share, or clean, one staging
+    folder. The hash covers the card folder and timeline name."""
     safe = re.sub(r"[^A-Za-z0-9._-]", "_", timeline_name or "job").strip("._") or "job"
-    return f"{STAGING_PREFIX}{safe[:80]}"
+    if spec_index is None:
+        return f"{STAGING_PREFIX}{safe[:80]}"
+    digest = hashlib.sha1(
+        f"{card_folder}\0{timeline_name}".encode("utf-8", "surrogatepass")
+    ).hexdigest()[:8]
+    return f"{STAGING_PREFIX}{safe[:64]}_{spec_index}_{digest}"
 
 
 def _clear_staging(staging: Path) -> None:
@@ -960,8 +1003,12 @@ def _render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
     if lut_stager is not None:
         lut_stager.project = project
     if not project:
+        # Raised, not an empty result (M8): "0 rendered, 0 failed" would look
+        # like a successful no-op.
         log.error(f"Could not open or create project '{project_name}'")
-        return []
+        raise RuntimeError(
+            f"Could not create or open Resolve project '{project_name}'. "
+            "Check that Resolve has a project library open and isn't showing a dialog.")
 
     if resolved is None:
         try:
@@ -1005,9 +1052,9 @@ def _render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
     # Specs from prepare_render already carry each card's final dir (decided
     # over the full card set); re-deciding from this subset could differ.
     if not (specs and all(s.proxy_dir_final for s in specs)):
-        _finalize_spec_proxy_dirs(specs, output_mode, output_base)
+        _finalize_spec_proxy_dirs(specs, output_mode, output_base, profile)
 
-    for spec in specs:
+    for spec_index, spec in enumerate(specs):
         log.info(
             f"Processing {spec.timeline_name} ({spec.camera_label}): "
             f"{len(spec.clips)} clips, {spec.width}x{spec.height} @ {spec.fps}fps, "
@@ -1040,9 +1087,13 @@ def _render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
 
         pool.SetCurrentFolder(bin_folder)
 
-        # Import clips
+        # Import clips. A clip already in this bin (reuse mode: a retry of an
+        # earlier run) may not import again, so the bin's existing items for
+        # these paths fill the gap instead of failing the job.
         clip_paths = [c.path for c in spec.clips]
-        imported = pool.ImportMedia(clip_paths)
+        imported = list(pool.ImportMedia(clip_paths) or [])
+        if len(imported) < len(clip_paths):
+            imported = _merge_existing_bin_items(bin_folder, clip_paths, imported)
         if not imported:
             result.error = "Failed to import media"
             results.append(result)
@@ -1145,7 +1196,10 @@ def _render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
         # replaced by verified new files (never truncated by a failed render).
         target_dir = proxy_dir
         if profile.renames_output or force_rerender:
-            staging = Path(proxy_dir) / _staging_dir_name(spec.timeline_name)
+            # Unique per job (H4): two same-named timelines (two cards with
+            # the same reel) sharing a proxy dir never share a staging folder.
+            staging = Path(proxy_dir) / _staging_dir_name(
+                spec.timeline_name, spec_index, spec.card_folder)
             staging.mkdir(parents=True, exist_ok=True)
             _clear_staging(staging)
             target_dir = str(staging)
@@ -1189,6 +1243,7 @@ def _render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
             # don't queue it (fail-safe; the user picks another profile).
             log.error(f"  {spec.timeline_name}: {error}")
             result.error = error
+            _drop_empty_staging(result)
             results.append(result)
             continue
 
@@ -1201,6 +1256,7 @@ def _render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
             result.success = True
         else:
             result.error = "Failed to add render job"
+            _drop_empty_staging(result)
 
         results.append(result)
 
@@ -1257,138 +1313,165 @@ def _render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
         job_start_times: Dict[str, float] = {}
         completed_job_details: Dict[str, dict] = {}
 
-        while project.IsRenderingInProgress():
-            # Get overall progress across all jobs — single pass, cache status
-            jobs = project.GetRenderJobList()
-            current_pct = 0
-            completed_jobs = 0
-            active_timeline = ""
-            saw_rendering = False
-            job_details = []
-            all_done = True
+        cancel_requested = False
+        try:
+            while project.IsRenderingInProgress():
+                # A cancel is honored on the next 0.5 s tick (M10), even when the
+                # bridge's own StopRendering call missed this project.
+                if cancel_check is not None and not cancel_requested and cancel_check():
+                    cancel_requested = True
+                    log.info("Render cancelled; stopping Resolve")
+                    try:
+                        project.StopRendering()
+                    except Exception as e:
+                        log.warning(f"StopRendering failed: {e}")
+                # Get overall progress across all jobs — single pass, cache status
+                jobs = project.GetRenderJobList()
+                current_pct = 0
+                completed_jobs = 0
+                active_timeline = ""
+                saw_rendering = False
+                job_details = []
+                all_done = True
 
-            for job in (jobs or []):
-                job_id = job.get("JobId", "")
-                tl_name = job.get("TimelineName", "")
-                if job_id and job_id in completed_job_details:
-                    completed_jobs += 1
-                    job_details.append(completed_job_details[job_id])
-                    continue
+                for job in (jobs or []):
+                    job_id = job.get("JobId", "")
+                    tl_name = job.get("TimelineName", "")
+                    if job_id and job_id in completed_job_details:
+                        completed_jobs += 1
+                        job_details.append(completed_job_details[job_id])
+                        continue
 
-                status = project.GetRenderJobStatus(job_id)
-                if not status:
-                    all_done = False
-                    continue
+                    status = project.GetRenderJobStatus(job_id)
+                    if not status:
+                        all_done = False
+                        continue
 
-                pct = status.get("CompletionPercentage", 0)
-                state = status.get("JobStatus", "")
-                eta_job_ms = status.get("EstimatedTimeRemainingInMs", 0)
+                    pct = status.get("CompletionPercentage", 0)
+                    state = status.get("JobStatus", "")
+                    eta_job_ms = status.get("EstimatedTimeRemainingInMs", 0)
 
-                if state == "Complete":
-                    completed_jobs += 1
-                    # Calculate time taken from tracked start time
-                    started = job_start_times.get(tl_name, render_start_time)
-                    time_taken = time.time() - started
-                    detail = {
-                        "name": tl_name, "status": "complete",
-                        "pct": 100, "time_taken_s": round(time_taken, 1),
-                    }
-                    if job_id:
-                        completed_job_details[job_id] = detail
-                    job_details.append(detail)
-                elif state == "Rendering":
-                    all_done = False
-                    saw_rendering = True
-                    active_timeline = tl_name
+                    if state == "Complete":
+                        completed_jobs += 1
+                        # Calculate time taken from tracked start time
+                        started = job_start_times.get(tl_name, render_start_time)
+                        time_taken = time.time() - started
+                        detail = {
+                            "name": tl_name, "status": "complete",
+                            "pct": 100, "time_taken_s": round(time_taken, 1),
+                        }
+                        if job_id:
+                            completed_job_details[job_id] = detail
+                        job_details.append(detail)
+                    elif state == "Rendering":
+                        all_done = False
+                        saw_rendering = True
+                        active_timeline = tl_name
 
-                    # Track when this job started rendering
-                    if tl_name not in job_start_times:
-                        job_start_times[tl_name] = time.time()
+                        # Track when this job started rendering
+                        if tl_name not in job_start_times:
+                            job_start_times[tl_name] = time.time()
 
-                    # Weighted progress: completed jobs + current job progress
-                    if total_jobs > 0:
-                        current_pct = int(((completed_jobs + pct / 100.0) / total_jobs) * 100)
+                        # Weighted progress: completed jobs + current job progress
+                        if total_jobs > 0:
+                            current_pct = int(((completed_jobs + pct / 100.0) / total_jobs) * 100)
+                        else:
+                            current_pct = pct
+
+                        # Calculate render FPS using Resolve's own ETA estimate
+                        # fps = frames_remaining / eta_seconds — matches Resolve's display
+                        render_fps = 0
+                        total_frames = timeline_frames.get(tl_name, 0)
+                        now = time.time()
+
+                        if total_frames > 0 and pct > 0 and eta_job_ms > 0:
+                            frames_remaining = total_frames * ((100 - pct) / 100.0)
+                            eta_seconds = eta_job_ms / 1000.0
+                            if eta_seconds > 0:
+                                render_fps = frames_remaining / eta_seconds
+                        job_elapsed = now - job_start_times[tl_name]
+
+                        job_details.append({
+                            "name": tl_name, "status": "rendering",
+                            "pct": pct, "time_taken_s": round(job_elapsed, 1),
+                            "render_fps": round(render_fps, 1) if render_fps > 0 else None,
+                        })
+                    elif state in ("Failed", "Cancelled"):
+                        job_details.append({
+                            "name": tl_name, "status": "failed", "pct": 0,
+                        })
                     else:
-                        current_pct = pct
+                        all_done = False
+                        job_details.append({
+                            "name": tl_name, "status": "queued", "pct": 0,
+                        })
 
-                    # Calculate render FPS using Resolve's own ETA estimate
-                    # fps = frames_remaining / eta_seconds — matches Resolve's display
-                    render_fps = 0
-                    total_frames = timeline_frames.get(tl_name, 0)
-                    now = time.time()
+                if not saw_rendering and total_jobs > 0 and completed_jobs > 0:
+                    current_pct = int((completed_jobs / total_jobs) * 100)
 
-                    if total_frames > 0 and pct > 0 and eta_job_ms > 0:
-                        frames_remaining = total_frames * ((100 - pct) / 100.0)
-                        eta_seconds = eta_job_ms / 1000.0
-                        if eta_seconds > 0:
-                            render_fps = frames_remaining / eta_seconds
-                    job_elapsed = now - job_start_times[tl_name]
+                # Estimate time remaining (suppress until 5% to avoid wild swings)
+                elapsed_render = time.time() - render_start_time
+                eta_seconds = None
+                if current_pct >= 5 and current_pct < 100:
+                    total_estimated = elapsed_render / (current_pct / 100.0)
+                    eta_seconds = max(0, total_estimated - elapsed_render)
 
-                    job_details.append({
-                        "name": tl_name, "status": "rendering",
-                        "pct": pct, "time_taken_s": round(job_elapsed, 1),
-                        "render_fps": round(render_fps, 1) if render_fps > 0 else None,
-                    })
-                elif state in ("Failed", "Cancelled"):
-                    job_details.append({
-                        "name": tl_name, "status": "failed", "pct": 0,
-                    })
+                # Call progress callback with rich data
+                if progress_callback:
+                    clip_info = f"Job {completed_jobs + 1}/{total_jobs}"
+                    if active_timeline:
+                        clip_info = f"{active_timeline} ({completed_jobs + 1}/{total_jobs})"
+                    progress_callback(current_pct, f"Rendering: {current_pct}% — {clip_info}",
+                                      job_details=job_details, eta_seconds=eta_seconds)
+
+                # Check if all jobs are done (determined in single pass above)
+                if all_done and jobs:
+                    log.info("All render jobs complete")
+                    if progress_callback:
+                        progress_callback(100, "All render jobs complete",
+                                          job_details=job_details, eta_seconds=0)
+                    break
+
+                # Detect stall (same percentage for >5 minutes)
+                now_mono = time.monotonic()
+                if current_pct == last_pct:
+                    stall_time = now_mono - stall_started
                 else:
-                    all_done = False
-                    job_details.append({
-                        "name": tl_name, "status": "queued", "pct": 0,
-                    })
+                    stall_started = now_mono
+                    stall_time = 0.0
+                    last_pct = current_pct
 
-            if not saw_rendering and total_jobs > 0 and completed_jobs > 0:
-                current_pct = int((completed_jobs / total_jobs) * 100)
+                if stall_time > 300 and current_pct >= 95:
+                    log.info(f"Render appears complete (stalled at {current_pct}%)")
+                    if progress_callback:
+                        progress_callback(100, "Render complete",
+                                          job_details=job_details, eta_seconds=0)
+                    break
 
-            # Estimate time remaining (suppress until 5% to avoid wild swings)
-            elapsed_render = time.time() - render_start_time
-            eta_seconds = None
-            if current_pct >= 5 and current_pct < 100:
-                total_estimated = elapsed_render / (current_pct / 100.0)
-                eta_seconds = max(0, total_estimated - elapsed_render)
+                elapsed = now_mono - wait_started
+                if elapsed > max_wait:
+                    log.warning("Render timeout — check Resolve")
+                    break
 
-            # Call progress callback with rich data
-            if progress_callback:
-                clip_info = f"Job {completed_jobs + 1}/{total_jobs}"
-                if active_timeline:
-                    clip_info = f"{active_timeline} ({completed_jobs + 1}/{total_jobs})"
-                progress_callback(current_pct, f"Rendering: {current_pct}% — {clip_info}",
-                                  job_details=job_details, eta_seconds=eta_seconds)
-
-            # Check if all jobs are done (determined in single pass above)
-            if all_done and jobs:
-                log.info("All render jobs complete")
-                if progress_callback:
-                    progress_callback(100, "All render jobs complete",
-                                      job_details=job_details, eta_seconds=0)
-                break
-
-            # Detect stall (same percentage for >5 minutes)
-            now_mono = time.monotonic()
-            if current_pct == last_pct:
-                stall_time = now_mono - stall_started
-            else:
-                stall_started = now_mono
-                stall_time = 0.0
-                last_pct = current_pct
-
-            if stall_time > 300 and current_pct >= 95:
-                log.info(f"Render appears complete (stalled at {current_pct}%)")
-                if progress_callback:
-                    progress_callback(100, "Render complete",
-                                      job_details=job_details, eta_seconds=0)
-                break
-
-            elapsed = now_mono - wait_started
-            if elapsed > max_wait:
-                log.warning("Render timeout — check Resolve")
-                break
-
-            time.sleep(poll_interval)
+                time.sleep(poll_interval)
+        except Exception as e:
+            # A Resolve API failure mid-poll must not skip the checks below.
+            log.warning(f"Render progress polling failed: {e}")
 
         log.info("Rendering complete!")
+
+        # Verify only once Resolve has really stopped writing (M10): checking
+        # (and moving staged files) under a live render would judge, or move,
+        # half-written files.
+        if not _wait_render_stopped(project):
+            msg = ("Resolve was still rendering when the app stopped waiting; "
+                   "these proxies were not verified. Re-check after Resolve finishes.")
+            log.warning(msg)
+            for r in results:
+                if r.success:
+                    r.success = False
+                    r.error = msg
+            return results
 
         # Post-render: clean up XML artifacts and verify
         for i, result in enumerate(results):
@@ -1396,6 +1479,76 @@ def _render_proxies(resolve, specs: List[TimelineSpec], output_base: str,
                 results[i] = _post_render_cleanup(result)
 
     return results
+
+
+def _wait_render_stopped(project, timeout: float = 30.0,
+                         interval: float = 0.5) -> bool:
+    """True once project.IsRenderingInProgress() is False (or unknown), within
+    `timeout` seconds; False if Resolve is still rendering."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            if not project.IsRenderingInProgress():
+                return True
+        except Exception:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(interval)
+
+
+def _merge_existing_bin_items(bin_folder, paths: List[str], imported) -> list:
+    """`imported` plus the bin's existing MediaPoolItems for the `paths`
+    ImportMedia didn't return (Resolve skips media already in the bin, e.g. a
+    retry in reuse mode). Matched by File Path, else by an unambiguous file
+    name. Order follows `paths`."""
+    def item_path(item):
+        try:
+            return str(item.GetClipProperty("File Path") or "")
+        except Exception:
+            try:
+                props = item.GetClipProperty() or {}
+                return str(props.get("File Path", "") or "")
+            except Exception:
+                return ""
+
+    have = {}
+    for item in imported:
+        p = item_path(item)
+        if p:
+            have[os.path.normpath(p)] = item
+    try:
+        existing = list(bin_folder.GetClipList() or []) if bin_folder is not None else []
+    except Exception as e:
+        log.debug(f"Could not list bin clips: {e}")
+        existing = []
+    by_path, by_name = {}, defaultdict(list)
+    for item in existing:
+        p = item_path(item)
+        if p:
+            by_path[os.path.normpath(p)] = item
+        by_name[_item_name(item)].append(item)
+    names = defaultdict(int)
+    for p in paths:
+        names[os.path.basename(p)] += 1
+
+    out = list(imported)
+    used = {id(i) for i in out}
+    for p in paths:
+        key = os.path.normpath(p)
+        if key in have:
+            continue
+        item = by_path.get(key)
+        if item is None and names[os.path.basename(p)] == 1:
+            cands = by_name.get(os.path.basename(p), [])
+            if len(cands) == 1:
+                item = cands[0]
+        if item is not None and id(item) not in used:
+            out.append(item)
+            used.add(id(item))
+    if len(out) > len(imported):
+        log.info(f"  Reused {len(out) - len(imported)} clip(s) already in the bin")
+    return out
 
 
 def _media_by_stem(folder: Path, extensions) -> Dict[str, List[Path]]:

@@ -1,10 +1,22 @@
 import SwiftUI
 
-/// Compact Resolve connection indicator for the toolbar.
+/// Compact Resolve connection indicator for the toolbar. While Resolve isn't
+/// running it's a button that launches it.
 struct ResolveStatusPill: View {
     @Environment(AppState.self) private var appState
 
     var body: some View {
+        if appState.resolveConnected {
+            pill
+                .help("Connected to DaVinci Resolve Studio")
+        } else {
+            Button { appState.launchResolve() } label: { pill }
+                .buttonStyle(.plain)
+                .help("DaVinci Resolve Studio isn't running. Click to launch DaVinci Resolve.")
+        }
+    }
+
+    private var pill: some View {
         HStack(spacing: 6) {
             Circle()
                 .fill(appState.resolveConnected ? Color.green : Color.orange)
@@ -18,10 +30,8 @@ struct ResolveStatusPill: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 4)
         .background(.quaternary.opacity(0.6), in: Capsule())
+        .contentShape(Capsule())
         .fixedSize()
-        .help(appState.resolveConnected
-              ? "Connected to DaVinci Resolve Studio"
-              : "DaVinci Resolve Studio isn't running. Open it to read clips and render.")
     }
 
     private var label: String {
@@ -48,7 +58,7 @@ struct ScanningView: View {
         VStack(spacing: Spacing.md) {
             ProgressView()
                 .controlSize(.large)
-            Text("Scanning \(appState.selectedFolder?.lastPathComponent ?? "folder")…")
+            Text("Scanning \(appState.scanningFolderName ?? appState.selectedFolder?.lastPathComponent ?? "folder")…")
                 .font(.headline)
             Text("Looking for camera cards, clips and existing proxies.")
                 .font(.callout)
@@ -61,15 +71,19 @@ struct ScanningView: View {
 
 struct ErrorView: View {
     @Environment(AppState.self) private var appState
+    @State private var isDragOver = false
+
+    /// The previous folder is still loaded (a rescan / new scan failed).
+    private var canGoBack: Bool { !appState.cards.isEmpty && appState.selectedFolder != nil }
 
     var body: some View {
         VStack(spacing: Spacing.lg) {
-            Image(systemName: "exclamationmark.triangle.fill")
+            Image(systemName: appState.errorIsEmptyFolder ? "folder.badge.questionmark" : "exclamationmark.triangle.fill")
                 .font(.system(size: 40))
-                .foregroundStyle(.orange)
+                .foregroundStyle(appState.errorIsEmptyFolder ? Color.secondary : Color.orange)
                 .symbolRenderingMode(.hierarchical)
 
-            Text("Something went wrong")
+            Text(appState.errorIsEmptyFolder ? "No Camera Cards Found" : "Something went wrong")
                 .font(.title3)
                 .fontWeight(.semibold)
 
@@ -82,26 +96,63 @@ struct ErrorView: View {
             }
 
             HStack(spacing: Spacing.sm) {
-                if !appState.cards.isEmpty {
-                    Button("Back to Folder") {
+                if canGoBack {
+                    Button("Back to \(appState.selectedFolder?.lastPathComponent ?? "Folder")") {
                         Task { await appState.returnToReady() }
                     }
+                    .buttonStyle(.borderedProminent)
                     .controlSize(.large)
+                    .keyboardShortcut(.defaultAction)
                 }
                 Button("Choose Another Folder…") {
-                    appState.reset()
+                    // The open panel comes first; nothing is reset unless a
+                    // folder is actually picked (scan replaces the state then).
                     appState.chooseFolderAndScan()
                 }
                 .controlSize(.large)
-                Button("Start Over") {
-                    appState.reset()
+                if canGoBack {
+                    Button("Start Over") { appState.reset() }
+                        .controlSize(.large)
+                } else {
+                    Button("Start Over") { appState.reset() }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                        .keyboardShortcut(.defaultAction)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-                .keyboardShortcut(.defaultAction)
+            }
+
+            if !appState.errorIsEmptyFolder {
+                Button("Open Bridge Log") {
+                    Task { await appState.openBridgeLog() }
+                }
+                .buttonStyle(.link)
+                .font(.callout)
+                .help("Reveal the Python bridge's log in Finder")
             }
         }
         .padding(Spacing.xl)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .acceptsFolderDrop(isTargeted: $isDragOver)
+        .overlay {
+            if isDragOver { FolderDropHighlight() }
+        }
+    }
+}
+
+/// Dashed accent outline shown while a folder is dragged over a view that
+/// scans what's dropped on it.
+struct FolderDropHighlight: View {
+    var title: String = "Drop to scan this folder"
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: Radius.lg, style: .continuous)
+            .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [7, 5]))
+            .background(Color.accentColor.opacity(0.06))
+            .overlay(Label(title, systemImage: "arrow.down.circle.fill")
+                .font(.headline)
+                .padding(Spacing.md)
+                .background(.regularMaterial, in: Capsule()))
+            .padding(Spacing.sm)
+            .allowsHitTesting(false)
     }
 }

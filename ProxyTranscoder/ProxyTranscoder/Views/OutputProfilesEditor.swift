@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 /// Create, edit and choose output profiles (render format, codec, bitrate,
 /// size). Built-ins are read-only; duplicate one to make your own. Codec
 /// choices come from DaVinci Resolve itself, so whatever this Resolve can
-/// render is offered. Nothing is saved until "Use Profile".
+/// render is offered. Nothing is saved until "Save" / "Use Profile".
 struct OutputProfilesEditor: View {
     @Environment(AppState.self) private var appState
     @Environment(\.dismiss) private var dismiss
@@ -15,6 +15,8 @@ struct OutputProfilesEditor: View {
     @State private var saveError: String?
     @State private var isSaving = false
     @State private var didLoad = false
+    @State private var confirmDiscard = false
+    @State private var savedNote: String?
 
     init() {}
 
@@ -28,6 +30,11 @@ struct OutputProfilesEditor: View {
     private var formats: [RenderFormatOption] {
         appState.renderOptions ?? RenderFormatOption.offline
     }
+
+    /// The user's profiles differ from what's saved.
+    private var hasChanges: Bool { didLoad && drafts != appState.userProfiles }
+
+    private var highlightsActive: Bool { highlighted == appState.selectedProfileID }
 
     private var highlightedProfile: OutputProfile? {
         guard let highlighted else { return nil }
@@ -48,9 +55,20 @@ struct OutputProfilesEditor: View {
             bottomBar
         }
         .frame(minWidth: 740, idealWidth: 760, minHeight: 520, idealHeight: 560)
-        .onChange(of: drafts) { _, _ in
-            // An edit makes the last save error stale.
-            if !isSaving { saveError = nil }
+        .onChange(of: drafts) { _, newDrafts in
+            // An edit makes the last save error stale. Adopting the saved
+            // (normalized) profiles is not an edit: keep the "Saved" badge.
+            if !isSaving && newDrafts != appState.userProfiles {
+                saveError = nil
+                savedNote = nil
+            }
+        }
+        .confirmationDialog("Discard unsaved profile changes?", isPresented: $confirmDiscard,
+                            titleVisibility: .visible) {
+            Button("Discard Changes", role: .destructive) { dismiss() }
+            Button("Keep Editing", role: .cancel) {}
+        } message: {
+            Text("Your edits to output profiles haven't been saved.")
         }
         .task {
             guard !didLoad else { return }
@@ -179,21 +197,40 @@ struct OutputProfilesEditor: View {
                     .lineLimit(3)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            if let savedNote, saveError == nil {
+                Label(savedNote, systemImage: "checkmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.green)
+            }
             Spacer()
-            Button("Cancel") { dismiss() }
-                .keyboardShortcut(.cancelAction)
+            Button("Cancel") {
+                if hasChanges { confirmDiscard = true } else { dismiss() }
+            }
+            .keyboardShortcut(.cancelAction)
+            if hasChanges && !highlightsActive {
+                // Save edits without switching what renders use.
+                Button("Save") { save(selecting: nil, close: false) }
+                    .disabled(isSaving)
+                    .help("Save your profiles; renders keep using \(appState.selectedProfile?.name ?? "the current profile")")
+            }
             Button {
-                save()
+                if highlightsActive && !hasChanges {
+                    dismiss()
+                } else {
+                    save(selecting: highlighted, close: true)
+                }
             } label: {
                 if isSaving {
                     ProgressView().controlSize(.small)
                 } else {
-                    Text("Use Profile")
+                    Text(primaryTitle)
                 }
             }
             .keyboardShortcut(.defaultAction)
             .disabled(highlightedProfile == nil || isSaving)
-            .help("Save your profiles and render with the highlighted one")
+            .help(highlightsActive
+                  ? (hasChanges ? "Save your profiles" : "Close")
+                  : "Save your profiles and render with the highlighted one")
         }
         .padding(.horizontal, Spacing.lg)
         .padding(.vertical, Spacing.md)
@@ -227,15 +264,31 @@ struct OutputProfilesEditor: View {
         }
     }
 
-    private func save() {
-        guard let selecting = highlighted else { return }
+    private var primaryTitle: String {
+        if highlightsActive { return hasChanges ? "Save" : "Done" }
+        return "Use Profile"
+    }
+
+    /// Save the user's profiles. `selecting` nil keeps the active profile
+    /// (or the default one if the active profile was just deleted).
+    private func save(selecting: String?, close: Bool) {
+        let keep = appState.selectedProfileID
+        let keepExists = appState.builtinProfiles.contains { $0.id == keep } || drafts.contains { $0.id == keep }
+        let target = selecting ?? (keepExists ? keep : OutputProfile.defaultID)
         saveError = nil
+        savedNote = nil
         isSaving = true
         Task {
             defer { isSaving = false }
             do {
-                try await appState.saveUserProfiles(drafts, selecting: selecting)
-                dismiss()
+                try await appState.saveUserProfiles(drafts, selecting: target)
+                if close {
+                    dismiss()
+                } else {
+                    // Adopt the saved (normalized) versions as the new baseline.
+                    drafts = appState.userProfiles
+                    savedNote = "Saved"
+                }
             } catch {
                 saveError = error.localizedDescription
             }
@@ -441,8 +494,8 @@ private struct ProfileForm: View {
                     Text("Half (1/2)").tag("half")
                     Text("Quarter (1/4)").tag("quarter")
                     Divider()
-                    Text("Fit 1080p (1920×1080)").tag("fit_1080p")
-                    Text("Fit 720p (1280×720)").tag("fit_720p")
+                    Text("1080p (1920×1080)").tag("fit_1080p")
+                    Text("720p (1280×720)").tag("fit_720p")
                     Divider()
                     Text("Custom max size").tag("custom")
                 }
@@ -527,7 +580,7 @@ private struct ProfileForm: View {
                         }
                     }
                 } else {
-                    Text("\(codecLabel) is a fixed-rate codec: its flavour and the frame size set the data rate, so there's no bitrate to choose.")
+                    Text("\(codecLabel) is a fixed-rate codec: its flavor and the frame size set the data rate, so there's no bitrate to choose.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -580,9 +633,14 @@ private struct ProfileForm: View {
 
             Section {
                 LabeledContent("Prefix") {
-                    TextField("Prefix", text: $profile.filenamePrefix, prompt: Text("none"))
-                        .labelsHidden()
-                        .multilineTextAlignment(.trailing)
+                    // Same HStack layout as Suffix so both placeholders line up
+                    // on the trailing edge.
+                    HStack(spacing: Spacing.xs) {
+                        TextField("Prefix", text: $profile.filenamePrefix, prompt: Text("none").foregroundStyle(.tertiary))
+                            .labelsHidden()
+                            .multilineTextAlignment(.trailing)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .trailing)
                 }
                 LabeledContent("Suffix") {
                     HStack(spacing: Spacing.xs) {
@@ -591,7 +649,7 @@ private struct ProfileForm: View {
                                 .controlSize(.small)
                                 .buttonStyle(.bordered)
                         }
-                        TextField("Suffix", text: $profile.filenameSuffix, prompt: Text("none"))
+                        TextField("Suffix", text: $profile.filenameSuffix, prompt: Text("none").foregroundStyle(.tertiary))
                             .labelsHidden()
                             .multilineTextAlignment(.trailing)
                     }
@@ -609,13 +667,15 @@ private struct ProfileForm: View {
                     .foregroundStyle(.secondary)
             }
 
+            // Rows sit directly in the section (not inside a DisclosureGroup)
+            // so they get the same dividers and alignment as the rest.
             Section {
-                DisclosureGroup("Advanced / Dailies", isExpanded: $showAdvanced) {
+                if showAdvanced {
                     LUTPicker(profile: $profile)
                     Picker("Data burn-in", selection: $profile.dataBurnIn) {
-                        Text("Default (off)").tag("")
-                        Text("None").tag("None")
-                        Text("Same as project").tag("Same as project")
+                        Text("Default (leave unchanged)").tag("")
+                        Text("Off").tag("None")
+                        Text("Use project burn-in").tag("Same as project")
                     }
                     TagField(title: "Color space tag", value: $profile.colorSpaceTag,
                              presets: ["Same as Project", "Rec.709", "Rec.709-A"])
@@ -626,6 +686,20 @@ private struct ProfileForm: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+            } header: {
+                Button {
+                    withAnimation(.easeOut(duration: 0.15)) { showAdvanced.toggle() }
+                } label: {
+                    HStack(spacing: Spacing.xs) {
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .rotationEffect(.degrees(showAdvanced ? 90 : 0))
+                        Text("Advanced / Dailies")
+                        Spacer()
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             } footer: {
                 Text(profile.padsToFrame
                      ? "Frame rate matches the source; Pad adds letterbox or pillarbox to fit the target frame."

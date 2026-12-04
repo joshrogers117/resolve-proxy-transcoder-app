@@ -46,10 +46,12 @@ final class PythonBridge: @unchecked Sendable {
     // MARK: - Process Lifecycle
 
     private func findPython() -> String? {
+        // Homebrew / python.org first: on a Mac without the Command Line
+        // Tools, /usr/bin/python3 is only a stub that pops an install dialog.
         let candidates = [
-            "/usr/bin/python3",
-            "/usr/local/bin/python3",
             "/opt/homebrew/bin/python3",
+            "/usr/local/bin/python3",
+            "/usr/bin/python3",
         ]
         for path in candidates {
             if FileManager.default.isExecutableFile(atPath: path) {
@@ -79,6 +81,10 @@ final class PythonBridge: @unchecked Sendable {
         defer { processLock.unlock() }
 
         guard process == nil else { return }
+
+        // A write to a bridge that just died must fail with EPIPE (handled
+        // below), not kill the app with SIGPIPE.
+        signal(SIGPIPE, SIG_IGN)
 
         guard let pythonPath = findPython() else {
             throw BridgeError.pythonNotFound
@@ -158,13 +164,23 @@ final class PythonBridge: @unchecked Sendable {
         }
     }
 
-    func stop() {
+    /// SIGTERM the bridge (its handler finishes an in-flight folder move and
+    /// flushes the reorganize log), waiting up to `timeout` before SIGKILL so
+    /// quitting can never hang on a stuck Python process.
+    func stop(timeout: TimeInterval = 10) {
         processLock.lock()
         let proc = process
         processLock.unlock()
 
-        if let proc, proc.isRunning {
-            proc.terminate()
+        guard let proc, proc.isRunning else { return }
+        proc.terminate()
+        let deadline = Date().addingTimeInterval(timeout)
+        while proc.isRunning && Date() < deadline {
+            usleep(50_000)
+        }
+        if proc.isRunning {
+            logger.error("Python bridge ignored SIGTERM; killing it")
+            kill(proc.processIdentifier, SIGKILL)
             proc.waitUntilExit()
         }
     }
@@ -202,8 +218,12 @@ final class PythonBridge: @unchecked Sendable {
     }
 
     private func handleResponseLine(_ data: Data) {
+        // Stray output (a library print, a blank line) is logged and skipped;
+        // the request it might belong to still ends via its timeout.
+        guard !data.allSatisfy({ $0 == UInt8(ascii: " ") || $0 == UInt8(ascii: "\r") }) else { return }
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            logger.error("Invalid JSON from Python bridge")
+            let preview = String(decoding: data.prefix(200), as: UTF8.self)
+            logger.error("Non-JSON line from Python bridge: \(preview, privacy: .public)")
             return
         }
 
@@ -279,11 +299,25 @@ final class PythonBridge: @unchecked Sendable {
 
     // MARK: - Communication
 
+    /// Methods that walk a whole drive or wait on Resolve importing media.
+    private static let longMethods: Set<String> = [
+        "scan", "preflight", "refresh_destination", "reorganize_plan",
+        "check_output_profile", "render_options", "detect_job_name", "detect_reorg_log",
+    ]
+
+    /// How long a non-streaming request may wait for its answer before it
+    /// fails with `BridgeError.timeout` (so a hung bridge never freezes the UI).
+    static func timeout(for method: String) -> TimeInterval {
+        longMethods.contains(method) ? 300 : 60
+    }
+
     /// Send a JSON-RPC request and decode the response.
-    func send<T: Decodable>(method: String, params: [String: Any] = [:]) async throws -> T {
+    func send<T: Decodable>(method: String, params: [String: Any] = [:],
+                            timeout: TimeInterval? = nil) async throws -> T {
         try ensureStarted()
 
         let id = nextRequestId()
+        let limit = timeout ?? Self.timeout(for: method)
 
         let responseData: Data = try await withCheckedThrowingContinuation { continuation in
             pendingLock.lock()
@@ -293,16 +327,38 @@ final class PythonBridge: @unchecked Sendable {
             do {
                 try writeRequest(id: id, method: method, params: params)
             } catch {
-                pendingLock.lock()
-                let removed = pendingRequests.removeValue(forKey: id)
-                pendingLock.unlock()
-                if removed != nil {
-                    continuation.resume(throwing: error)
-                }
+                failPending(id: id, with: error)
+                return
+            }
+
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + limit) { [weak self] in
+                self?.failPending(id: id, with: BridgeError.timeout(method: method, seconds: Int(limit)))
             }
         }
 
         return try decodeResponse(data: responseData)
+    }
+
+    /// Fire-and-forget request (e.g. cancel while the app quits). Its reply,
+    /// if any, is ignored as an unknown id.
+    func sendWithoutReply(method: String, params: [String: Any] = [:]) {
+        processLock.lock()
+        let running = process != nil
+        processLock.unlock()
+        guard running else { return }
+        try? writeRequest(id: nextRequestId(), method: method, params: params)
+    }
+
+    /// Resume a still-pending request with `error` (no-op once answered).
+    private func failPending(id: Int, with error: Error) {
+        pendingLock.lock()
+        let removed = pendingRequests.removeValue(forKey: id)
+        pendingLock.unlock()
+        switch removed {
+        case .standard(let c)?: c.resume(throwing: error)
+        case .streaming(_, let c)?: c.resume(throwing: error)
+        case nil: break
+        }
     }
 
     /// Send a streaming JSON-RPC request. Progress updates are delivered via the callback.
@@ -323,12 +379,7 @@ final class PythonBridge: @unchecked Sendable {
             do {
                 try writeRequest(id: id, method: method, params: params)
             } catch {
-                pendingLock.lock()
-                let removed = pendingRequests.removeValue(forKey: id)
-                pendingLock.unlock()
-                if removed != nil {
-                    continuation.resume(throwing: error)
-                }
+                failPending(id: id, with: error)
             }
         }
 
@@ -345,12 +396,16 @@ final class PythonBridge: @unchecked Sendable {
     }
 
     private func writeRequest(id: Int, method: String, params: [String: Any]) throws {
-        writeLock.lock()
-        defer { writeLock.unlock() }
-
-        guard let stdin = stdinHandle else {
+        // stdinHandle is owned by processLock (start/exit swap it); read it
+        // under that lock, then serialize the write itself under writeLock.
+        processLock.lock()
+        let handle = stdinHandle
+        processLock.unlock()
+        guard let stdin = handle else {
             throw BridgeError.notRunning
         }
+        writeLock.lock()
+        defer { writeLock.unlock() }
 
         let request: [String: Any] = [
             "id": id,
@@ -360,7 +415,13 @@ final class PythonBridge: @unchecked Sendable {
         let requestData = try JSONSerialization.data(withJSONObject: request)
         var lineData = requestData
         lineData.append(contentsOf: [UInt8(ascii: "\n")])
-        stdin.write(lineData)
+        do {
+            // Throws (instead of raising an ObjC exception) on a closed pipe.
+            try stdin.write(contentsOf: lineData)
+        } catch {
+            logger.error("Couldn't write to the Python bridge: \(error.localizedDescription, privacy: .public)")
+            throw BridgeError.notRunning
+        }
     }
 
     private func decodeResponse<T: Decodable>(data: Data) throws -> T {
@@ -417,12 +478,13 @@ enum BridgeError: LocalizedError {
     case notRunning
     case invalidResponse
     case processExited
+    case timeout(method: String, seconds: Int)
     case pythonError(String)
 
     var errorDescription: String? {
         switch self {
         case .pythonNotFound:
-            return "Python 3 not found. Install Xcode Command Line Tools or Python from python.org."
+            return "Python 3 not found. Install Python from python.org or Homebrew (or the Xcode Command Line Tools)."
         case .bridgeScriptNotFound:
             return "Bridge script not found in app bundle."
         case .notRunning:
@@ -431,6 +493,8 @@ enum BridgeError: LocalizedError {
             return "Invalid response from Python bridge."
         case .processExited:
             return "Python bridge process exited unexpectedly."
+        case .timeout(let method, let seconds):
+            return "The Python bridge didn't answer “\(method)” within \(seconds) seconds. Check the bridge log (Help ▸ Open Bridge Log…)."
         case .pythonError(let message):
             return message
         }

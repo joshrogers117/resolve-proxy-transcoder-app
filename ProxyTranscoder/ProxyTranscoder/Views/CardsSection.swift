@@ -7,19 +7,35 @@ struct SourceCardsSection: View {
     @Environment(AppState.self) private var appState
     @State private var inspectedCard: CardInfo?
     @State private var showUndoConfirm = false
+    /// Taller cap for the card list when the window is taller than default.
+    var maxListHeight: CGFloat = 236
 
     /// Cards grouped by camera (the user's label first, else the detected one).
+    /// Groups and cards that need attention come first, so nothing flagged is
+    /// hidden below the fold.
     private var groups: [(camera: String, cards: [CardInfo])] {
         Dictionary(grouping: appState.cards) { card in
             displayCamera(for: card)
         }
-        .map { (camera: $0.key, cards: $0.value.sorted { $0.displayLabel.localizedStandardCompare($1.displayLabel) == .orderedAscending }) }
+        .map { (camera: $0.key, cards: $0.value.sorted { lhs, rhs in
+            let l = needsAttention(lhs), r = needsAttention(rhs)
+            if l != r { return l }
+            return lhs.displayLabel.localizedStandardCompare(rhs.displayLabel) == .orderedAscending
+        }) }
         .sorted { lhs, rhs in
-            // Unidentified last, otherwise alphabetical.
-            let l = lhs.camera == "Unidentified", r = rhs.camera == "Unidentified"
-            if l != r { return r }
+            let l = lhs.cards.contains(where: needsAttention), r = rhs.cards.contains(where: needsAttention)
+            if l != r { return l }
+            // Unidentified last among equals, otherwise alphabetical.
+            let lu = lhs.camera == "Unidentified", ru = rhs.camera == "Unidentified"
+            if lu != ru { return ru }
             return lhs.camera.localizedStandardCompare(rhs.camera) == .orderedAscending
         }
+    }
+
+    private func needsAttention(_ card: CardInfo) -> Bool {
+        (card.needsReviewFlag && !appState.hasLabel(source: card.assignmentKey))
+            || card.collisionWarning != nil
+            || (card.detection?.confidence == "conflicting" && !appState.hasLabel(source: card.assignmentKey))
     }
 
     private func displayCamera(for card: CardInfo) -> String {
@@ -35,7 +51,7 @@ struct SourceCardsSection: View {
     private var listHeight: CGFloat {
         let natural = CGFloat(appState.cards.count) * Self.rowHeight
             + CGFloat(groups.count) * Self.headerHeight + 4
-        return min(natural, 236)
+        return min(natural, max(236, maxListHeight))
     }
 
     var body: some View {
@@ -88,8 +104,18 @@ struct SourceCardsSection: View {
 
             Spacer(minLength: Spacing.sm)
 
+            Button {
+                Task { await appState.rescan() }
+            } label: {
+                Image(systemName: "arrow.clockwise")
+            }
+            .controlSize(.small)
+            .disabled(!appState.canChangeFolder)
+            .help("Rescan this folder (picks up cards added since the last scan)")
+
             Button("Change…") { appState.chooseFolderAndScan() }
                 .controlSize(.small)
+                .disabled(!appState.canChangeFolder)
                 .help("Open another folder (⌘O)")
 
             organizeButton
@@ -262,24 +288,38 @@ private struct CardRow: View {
     }
 
     private var isIncluded: Bool { appState.isCardSelected(card) }
+    /// Unticked cards dim their text, never the checkbox (it stays clearly
+    /// visible and clickable in dark mode).
+    private var dimmed: Double { isIncluded ? 1 : 0.5 }
 
     private var assignedLabel: String? {
         let label = appState.cameraAssignments[card.assignmentKey] ?? ""
         return label.isEmpty ? nil : label
     }
 
+    private var isConflicting: Bool { card.detection?.confidence == "conflicting" }
+
     private var flagged: Bool {
         (card.needsReviewFlag && assignedLabel == nil) || card.collisionWarning != nil
-            || card.detection?.confidence == "conflicting"
+            || (isConflicting && assignedLabel == nil)
     }
 
     private var flagHelp: String {
         var lines: [String] = []
         if card.needsReviewFlag && assignedLabel == nil {
             lines.append(humanReason(card.reviewReason ?? "") + " It still transcodes; label the camera to organize it.")
+        } else if isConflicting && assignedLabel == nil {
+            let candidates = (card.detection?.candidates ?? []).map(\.cameraLabel)
+            lines.append("Detection disagreed" + (candidates.isEmpty ? "" : " (\(candidates.joined(separator: " vs ")))")
+                         + ". Open the card to confirm its camera.")
         }
         if let collision = card.collisionWarning { lines.append(collision) }
         return lines.joined(separator: "\n")
+    }
+
+    private var detectedLabel: String {
+        let label = card.detection?.cameraLabel ?? card.cameraLabel
+        return (label.isEmpty ? card.cameraType : label).replacingOccurrences(of: "_", with: " ")
     }
 
     var body: some View {
@@ -303,10 +343,12 @@ private struct CardRow: View {
                 }
             }
             .layoutPriority(1)
+            .opacity(dimmed)
 
             if let assignedLabel {
                 Chip(text: assignedLabel, symbol: "tag.fill", tone: .accent)
-                    .help("Labeled by you (detected as \(card.cameraLabel))")
+                    .help("Labeled by you (detected as \(detectedLabel))")
+                    .opacity(dimmed)
             }
 
             if flagged {
@@ -322,9 +364,11 @@ private struct CardRow: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
+                .opacity(dimmed)
 
             ProxyStatusPill(card: card)
                 .frame(minWidth: 70, alignment: .trailing)
+                .opacity(dimmed)
 
             Button(action: inspect) {
                 Image(systemName: "info.circle")
@@ -334,7 +378,6 @@ private struct CardRow: View {
             .buttonStyle(.plain)
             .help("Clips, specs and camera label")
         }
-        .opacity(isIncluded ? 1 : 0.5)
         .padding(.horizontal, Spacing.md)
         .frame(maxHeight: .infinity)
         .background(isHovering ? Color.primary.opacity(0.04) : .clear)
@@ -347,10 +390,21 @@ private struct CardRow: View {
 struct ProxyStatusPill: View {
     let card: CardInfo
 
+    private var conflictHelp: String {
+        let n = card.proxyConflictCount ?? 0
+        let proxied = card.proxiedCount > 0
+            ? "\(card.proxiedCount) of \(card.clipCount) clips already have proxies. "
+            : ""
+        return proxied + "\(Format.plural(n, "clip")) already \(n == 1 ? "has" : "have") a finished proxy with the same name in this destination that belongs to another clip (different length, frame rate or age). They're left alone and skipped; turn on “Re-render proxied clips” to replace them."
+    }
+
     var body: some View {
         if card.proxyStatus == "complete" || (card.proxyStatus == nil && card.alreadyProxied) {
             Chip(text: "Proxied", symbol: "checkmark", tone: .success)
                 .help("Every clip already has a finished proxy")
+        } else if (card.proxyConflictCount ?? 0) > 0 {
+            Chip(text: "Conflict", symbol: "exclamationmark.octagon", tone: .danger)
+                .help(conflictHelp)
         } else if card.proxiedCount > 0 {
             Chip(text: "\(card.proxiedCount)/\(card.clipCount)", symbol: "circle.lefthalf.filled",
                  tone: .warning, monospacedDigits: true)
@@ -404,8 +458,18 @@ struct CardInspectorSheet: View {
                     }
                 }
                 Spacer()
-                Button("Done") { dismiss() }
-                    .keyboardShortcut(.defaultAction)
+                // Escape closes without saving a half-typed label.
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .opacity(0)
+                    .frame(width: 0, height: 0)
+                    .accessibilityHidden(true)
+                Button("Done") {
+                    commitPendingLabel()
+                    dismiss()
+                }
+                .keyboardShortcut(.defaultAction)
+                .help(hasPendingLabel ? "Save the camera label and close" : "Close")
             }
             .padding(Spacing.md)
         }
@@ -427,6 +491,7 @@ struct CardInspectorSheet: View {
                     if let confidence = card.detection?.confidence {
                         Chip(text: confidence.capitalized,
                              tone: ["definitive", "strong"].contains(confidence) ? .neutral : .warning)
+                            .help(evidenceHelp(card))
                     }
                     ProxyStatusPill(card: card)
                 }
@@ -445,6 +510,19 @@ struct CardInspectorSheet: View {
                 .monospacedDigit()
         }
         .padding(Spacing.lg)
+    }
+
+    /// "Detection confidence: Strong" + each piece of evidence.
+    private func evidenceHelp(_ card: CardInfo) -> String {
+        guard let detection = card.detection else { return "" }
+        var lines = ["Detection confidence: \(detection.confidence.capitalized)"]
+        for item in detection.evidence {
+            let method = item.method.replacingOccurrences(of: "_", with: " ")
+            lines.append("• \(method): \(item.source) (\(item.confidence))")
+        }
+        if detection.evidence.isEmpty { lines.append("No evidence details were reported.") }
+        if let reason = detection.conflictReason, !reason.isEmpty { lines.append("Conflict: \(reason)") }
+        return lines.joined(separator: "\n")
     }
 
     private func suggestions(_ card: CardInfo) -> [String] {
@@ -466,6 +544,13 @@ struct CardInspectorSheet: View {
                 Label(humanReason(card.reviewReason ?? ""), systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let conflicts = card.proxyConflictCount, conflicts > 0 {
+                Label("\(Format.plural(conflicts, "clip")) already \(conflicts == 1 ? "has" : "have") a finished proxy of the same name in this destination that belongs to another clip. \(conflicts == 1 ? "It's" : "They're") left alone unless you turn on “Re-render proxied clips”.",
+                      systemImage: "exclamationmark.octagon.fill")
+                    .font(.caption)
+                    .foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if let collision = card.collisionWarning {
@@ -498,7 +583,7 @@ struct CardInspectorSheet: View {
                     .disabled(labelText.trimmingCharacters(in: .whitespaces)
                               == (appState.cameraAssignments[cardSource] ?? ""))
             }
-            Text("Names the camera folder when organizing and routes this card's proxies. Letters, numbers, spaces and _ . + - only.")
+            Text("Names the camera folder when organizing and routes this card's proxies. Letters, numbers and _ . + - only; spaces become underscores (“FX6 A” → FX6_A).")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -507,6 +592,16 @@ struct CardInspectorSheet: View {
 
     private func save() {
         appState.assignCamera(source: cardSource, label: labelText)
+    }
+
+    private var hasPendingLabel: Bool {
+        let typed = labelText.trimmingCharacters(in: .whitespaces)
+        return !typed.isEmpty && typed != (appState.cameraAssignments[cardSource] ?? "")
+    }
+
+    /// Done keeps a label that was typed but not yet saved.
+    private func commitPendingLabel() {
+        if hasPendingLabel { save() }
     }
 
     private func clipTable(_ card: CardInfo) -> some View {
@@ -545,6 +640,11 @@ struct CardInspectorSheet: View {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundStyle(.green)
                         .help("Has a finished proxy")
+                case "bad" where clip.proxyConflict == true:
+                    Image(systemName: "exclamationmark.octagon.fill")
+                        .foregroundStyle(.red)
+                        .help("Conflict: " + (clip.proxyProblem ?? "a finished proxy with this name belongs to another clip")
+                              + ". It's kept and this clip is skipped unless you turn on “Re-render proxied clips”.")
                 case "bad":
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)

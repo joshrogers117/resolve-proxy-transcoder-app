@@ -258,6 +258,7 @@ private struct ActiveProfileBar: View {
             }
             Spacer(minLength: Spacing.sm)
             Button("Customize…") { appState.showProfilesEditor = true }
+                .disabled(!appState.canOpenProfilesEditor)
         }
         .padding(.horizontal, Spacing.lg)
         .padding(.vertical, Spacing.md)
@@ -273,30 +274,26 @@ private struct ReadyView: View {
     @State private var isDragOver = false
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: Spacing.md) {
-                SourceCardsSection()
-                OutputSection()
-                DestinationSection()
-                IssuesSection()
+        GeometryReader { geo in
+            ScrollView {
+                VStack(alignment: .leading, spacing: Spacing.md) {
+                    // The card list takes the extra height when the window
+                    // is made taller (the other sections need ~480 pt).
+                    SourceCardsSection(maxListHeight: geo.size.height - 480)
+                    OutputSection()
+                    DestinationSection()
+                    IssuesSection()
+                }
+                .padding(.horizontal, Spacing.lg)
+                .padding(.top, Spacing.md)
+                .padding(.bottom, Spacing.xl)
             }
-            .padding(.horizontal, Spacing.lg)
-            .padding(.top, Spacing.md)
-            .padding(.bottom, Spacing.xl)
+            .scrollBounceBehavior(.basedOnSize)
         }
-        .scrollBounceBehavior(.basedOnSize)
         .acceptsFolderDrop(isTargeted: $isDragOver)
         .overlay {
             if isDragOver {
-                RoundedRectangle(cornerRadius: Radius.lg, style: .continuous)
-                    .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [7, 5]))
-                    .background(Color.accentColor.opacity(0.06))
-                    .overlay(Label("Drop to scan this folder instead", systemImage: "arrow.down.circle.fill")
-                        .font(.headline)
-                        .padding(Spacing.md)
-                        .background(.regularMaterial, in: Capsule()))
-                    .padding(Spacing.sm)
-                    .allowsHitTesting(false)
+                FolderDropHighlight(title: "Drop to scan this folder instead")
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -335,8 +332,14 @@ private struct StartBar: View {
     /// A short orange hint when Start is blocked for a reason the user can fix.
     private var blockedHint: String? {
         guard let reason = appState.startBlockedReason, reason != "Checking destination…",
+              reason != "Reading clips in Resolve…",
               appState.selectedCardCount > 0, toRender != 0 else { return nil }
         return reason
+    }
+
+    /// Resolve's clip read holds the bridge; destination checks wait for it.
+    private var waitingOnResolve: Bool {
+        appState.isSyncingResolve && appState.isRefreshingPreflight
     }
 
     private var buttonTitle: String {
@@ -354,7 +357,20 @@ private struct StartBar: View {
                     if appState.isRefreshingPreflight || appState.isCheckingProfile {
                         ProgressView().controlSize(.mini)
                     }
-                    if let blockedHint {
+                    if let refreshError = appState.refreshError, !appState.isRefreshingPreflight {
+                        Label(refreshError, systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.red)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .help(refreshError)
+                        Button("Retry") {
+                            Task { await appState.refreshPreflightForDestination() }
+                        }
+                        .buttonStyle(.link)
+                    } else if waitingOnResolve {
+                        Text("Reading clips in Resolve…")
+                            .foregroundStyle(.secondary)
+                    } else if let blockedHint {
                         Label(blockedHint, systemImage: "exclamationmark.circle.fill")
                             .foregroundStyle(.orange)
                             .lineLimit(1)
@@ -370,6 +386,13 @@ private struct StartBar: View {
                 .font(.caption)
                 .monospacedDigit()
                 .help(appState.startBlockedReason ?? "")
+                if appState.attentionCardCount > 0 {
+                    Label("\(Format.plural(appState.attentionCardCount, "card")) need\(appState.attentionCardCount == 1 ? "s" : "") a look",
+                          systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .help("Flagged cards (no confident camera label, or a collision) are listed first. They still render; label them before organizing.")
+                }
             }
             Spacer(minLength: Spacing.sm)
             Button {

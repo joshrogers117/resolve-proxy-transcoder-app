@@ -45,15 +45,41 @@ log = logging.getLogger("bridge")
 # (Console.app shows it under ~/Library/Logs). Non-fatal: if the folder can't
 # be made or written, stderr logging still works. The app can open it via the
 # get_log_path method.
-_debug_log_path = os.path.expanduser("~/Library/Logs/ProxyTranscoder/bridge.log")
-try:
-    os.makedirs(os.path.dirname(_debug_log_path), exist_ok=True)
-    _file_handler = logging.FileHandler(_debug_log_path, mode='w')
-    _file_handler.setLevel(logging.DEBUG)
-    _file_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
-    logging.getLogger().addHandler(_file_handler)
-except OSError:
-    pass  # Logs folder unwritable — stderr logging still works
+# Appended and rotated (L5): restarting the bridge after a crash must never
+# erase the log that explains the crash. PROXY_TRANSCODER_LOG_PATH overrides
+# the location; under unittest (bridge imported, not run) the real log file is
+# never opened unless that variable asks for one.
+_debug_log_path = (os.environ.get("PROXY_TRANSCODER_LOG_PATH")
+                   or os.path.expanduser("~/Library/Logs/ProxyTranscoder/bridge.log"))
+_LOG_MAX_BYTES = 2 * 1024 * 1024
+_LOG_BACKUP_COUNT = 2
+
+
+def _running_under_unittest() -> bool:
+    return __name__ != "__main__" and "unittest" in sys.modules
+
+
+def _open_debug_log(path):
+    """Attach a rotating, appending file handler for `path`. Non-fatal."""
+    try:
+        from logging.handlers import RotatingFileHandler
+        parent = os.path.dirname(path)
+        if parent:  # a bare filename logs into the current directory
+            os.makedirs(parent, exist_ok=True)
+        handler = RotatingFileHandler(path, mode='a', maxBytes=_LOG_MAX_BYTES,
+                                      backupCount=_LOG_BACKUP_COUNT)
+        handler.setLevel(logging.DEBUG)
+        handler.setFormatter(logging.Formatter(
+            "%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+        logging.getLogger().addHandler(handler)
+        return handler
+    except OSError:
+        return None  # Logs folder unwritable — stderr logging still works
+
+
+_file_handler = None
+if os.environ.get("PROXY_TRANSCODER_LOG_PATH") or not _running_under_unittest():
+    _file_handler = _open_debug_log(_debug_log_path)
 
 # Import the transcode module from the same directory
 SCRIPT_DIR = Path(__file__).parent
@@ -114,11 +140,27 @@ _reorg_thread = None
 _teardown_done = threading.Event()
 
 
+# Set once stdout is gone (the app quit or crashed): later writes are dropped
+# instead of raising in a worker thread mid-cleanup (H2), so a render can still
+# finish its post-render cleanup (staging folders) after the UI goes away.
+_stdout_closed = threading.Event()
+
+
 def _write_json(obj):
-    """Thread-safe JSON line write to stdout."""
+    """Thread-safe JSON line write to stdout. Returns False (and logs once)
+    when stdout is closed; never raises for a broken pipe."""
+    line = json.dumps(obj) + "\n"
     with _stdout_lock:
-        sys.stdout.write(json.dumps(obj) + "\n")
-        sys.stdout.flush()
+        if _stdout_closed.is_set():
+            return False
+        try:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+        except (BrokenPipeError, ValueError, OSError) as e:
+            _stdout_closed.set()
+            log.warning(f"stdout closed ({e}); dropping further JSON output")
+            return False
+    return True
 
 
 def _make_progress_callback(req_id, verb):
@@ -225,6 +267,7 @@ def serialize_card(card):
         "proxy_status": getattr(card, "proxy_status", "none"),
         "proxy_folder": getattr(card, "proxy_folder", None),
         "proxy_bad_count": getattr(card, "proxy_bad_count", 0),
+        "proxy_conflict_count": getattr(card, "proxy_conflict_count", 0),
         # Needs-review safety gate (Phase 0 — findings #1 #15 #16 #17 #23 #31)
         "needs_review": getattr(card, "needs_review", False),
         "review_reason": getattr(card, "review_reason", ""),
@@ -247,6 +290,7 @@ def serialize_card(card):
                 # "ok" | "bad" | "missing", and why a "bad" proxy is unusable
                 "proxy_state": getattr(c, "proxy_state", "missing"),
                 "proxy_problem": getattr(c, "proxy_problem", None),
+                "proxy_conflict": getattr(c, "proxy_conflict", False),
             }
             for c in card.clips
         ],
@@ -490,6 +534,15 @@ def _output_routing(params, output_path):
     return output_mode, output_base
 
 
+def _effective_output_path(params, cards, fallback=""):
+    """The output path to check/use. In sibling mode a stale custom path (the
+    app re-sends the last preflight's output_path) is ignored: the proxies go
+    beside the originals, so the check runs there (M7)."""
+    if params.get("output_mode", "sibling") != "custom_root":
+        return str(Path(cards[0].card_folder).parent)
+    return params.get("output_path") or fallback or str(Path(cards[0].card_folder).parent)
+
+
 def _source_path(cards):
     """The folder the user scanned (proxy-dir walks never go above it); the
     first card's parent only when no scan recorded one."""
@@ -519,7 +572,7 @@ def _render_counts(cards, selected_sources, force_rerender):
 def _clips_to_estimate(cards, selected_sources, force_rerender):
     is_selected = proxy_mod.selected_card_filter(selected_sources)
     return [c for card in cards if is_selected(card) for c in card.clips
-            if force_rerender or getattr(c, "proxy_state", "missing") != "ok"]
+            if proxy_mod.clip_will_render(c, force_rerender)]
 
 
 def _profile_check_and_estimate(profile, resolve):
@@ -748,11 +801,8 @@ def handle_preflight(params):
 
     selected_sources, force_rerender = _selection_params(params)
 
-    output_path = params.get("output_path", "")
-    if not output_path:
-        # Auto-derive: same parent as first card
-        first_card_path = Path(cards[0].card_folder)
-        output_path = str(first_card_path.parent)
+    # Sibling mode: beside the originals, whatever stale path was sent (M7).
+    output_path = _effective_output_path(params, cards)
 
     _state["output_path"] = output_path
 
@@ -841,8 +891,7 @@ def handle_refresh_destination(params):
     if "assignments" in params:
         _state["reorg_assignments"] = params.get("assignments")
         proxy_mod.apply_card_assignments(cards, _state["reorg_assignments"])
-    output_path = (params.get("output_path") or _state.get("output_path")
-                   or str(Path(cards[0].card_folder).parent))
+    output_path = _effective_output_path(params, cards, _state.get("output_path"))
     _state["output_path"] = output_path
     output_mode, output_base = _output_routing(params, output_path)
 
@@ -875,7 +924,10 @@ def handle_render(params, req_id):
     if not cards:
         raise ValueError("No cards scanned. Run scan and preflight first.")
 
-    output_path = params.get("output_path", _state.get("output_path", ""))
+    if params.get("output_mode", "sibling") != "custom_root":
+        output_path = _effective_output_path(params, cards)
+    else:
+        output_path = params.get("output_path", _state.get("output_path", ""))
     if not output_path:
         raise ValueError("No output path specified")
 
@@ -888,8 +940,9 @@ def handle_render(params, req_id):
     # Always applied: with none it restores each card's detected identity.
     proxy_mod.apply_card_assignments(cards, assignments)
 
-    _cancel_render.clear()
-    # _streaming_active is set by the main loop before this thread starts
+    # _streaming_active is set, and _cancel_render cleared, by the main loop
+    # BEFORE this thread starts (M5): a cancel that arrives before the worker
+    # runs is never erased here.
 
     try:
         # Connect to Resolve
@@ -897,6 +950,8 @@ def handle_render(params, req_id):
         resolve = connect_to_resolve()
         if not resolve:
             raise ConnectionError("Cannot connect to DaVinci Resolve. Is it running?")
+        # Remembered so handle_cancel can StopRendering() this Resolve (M10).
+        _set_resolve(resolve)
 
         # Same base preflight used, so render detects/writes the same folders.
         output_mode, output_base = _output_routing(params, output_path)
@@ -959,6 +1014,7 @@ def handle_render(params, req_id):
         if not specs:
             return {
                 "results": [],
+                "cancelled": False,
                 "profile_name": profile.name,
                 "profile_summary": profiles_mod.describe(profile),
                 "total_rendered": 0,
@@ -1031,6 +1087,8 @@ def handle_render(params, req_id):
 
         return {
             "results": [serialize_render_result(r) for r in results],
+            # Always sent (L4): a cancel after some clips finished still says so.
+            "cancelled": _cancel_render.is_set(),
             "profile_name": profile.name,
             "profile_summary": profiles_mod.describe(profile),
             "total_rendered": total_rendered,
@@ -1039,7 +1097,8 @@ def handle_render(params, req_id):
             "unusable_removed": plan.unusable_removed,
         }
     finally:
-        _streaming_active.clear()
+        # _streaming_active is cleared by _run_streaming before the reply (H1).
+        pass
 
 
 def handle_detect_job_name(params):
@@ -1163,7 +1222,7 @@ def handle_reorganize_execute(params, req_id):
         },
     })
 
-    _cancel_reorg.clear()
+    # _cancel_reorg is cleared by the main loop before this thread starts (M5).
     try:
         result = execute_reorganize(
             plan,
@@ -1172,7 +1231,8 @@ def handle_reorganize_execute(params, req_id):
         )
         return result
     finally:
-        _streaming_active.clear()
+        # _streaming_active is cleared by _run_streaming before the reply (H1).
+        pass
 
 
 def handle_reorganize_undo(params, req_id):
@@ -1195,10 +1255,13 @@ def handle_reorganize_undo(params, req_id):
     })
 
     try:
-        result = undo_reorganize(log_path, progress_callback=_make_progress_callback(req_id, "Restored"))
+        result = undo_reorganize(log_path,
+                                 progress_callback=_make_progress_callback(req_id, "Restored"),
+                                 cancel_event=_cancel_reorg)
         return result
     finally:
-        _streaming_active.clear()
+        # _streaming_active is cleared by _run_streaming before the reply (H1).
+        pass
 
 
 def _summarize_reorg_log(log_file, log_data):
@@ -1244,6 +1307,8 @@ def handle_detect_reorg_log(params):
             try:
                 with open(log_file, 'r') as f:
                     log_data = _json.load(f)
+                if log_data.get("undone"):
+                    continue    # already fully undone (L3): nothing to offer
                 return _summarize_reorg_log(log_file, log_data)
             except (OSError, _json.JSONDecodeError):
                 pass
@@ -1253,7 +1318,8 @@ def handle_detect_reorg_log(params):
         try:
             with open(log_file, 'r') as f:
                 log_data = _json.load(f)
-            return _summarize_reorg_log(log_file, log_data)
+            if not log_data.get("undone"):
+                return _summarize_reorg_log(log_file, log_data)
         except (OSError, _json.JSONDecodeError):
             pass
     return {"found": False}
@@ -1346,6 +1412,12 @@ def handle_cancel(params):
     return {"cancelled": True}
 
 
+def handle_cancel_reorganize(params):
+    """Cancel only an in-flight reorganize/undo (between moves)."""
+    _cancel_reorg.set()
+    return {"cancelled": True}
+
+
 # Methods that run synchronously on the main stdin loop
 METHODS = {
     "ping": handle_ping,
@@ -1365,8 +1437,16 @@ METHODS = {
 # Methods that can be handled while a render is in progress (thread-safe)
 INTERRUPT_METHODS = {
     "cancel": handle_cancel,
+    "cancel_reorganize": handle_cancel_reorganize,
     "check_resolve": handle_check_resolve,
 }
+
+# Lightweight read-only methods also answered at once while streaming (H2).
+# Everything else gets a busy error instead of blocking the stdin loop.
+STREAMING_SAFE_METHODS = {"ping", "get_log_path", "output_profiles"}
+
+BUSY_ERROR_CODE = -32000
+BUSY_ERROR_MESSAGE = "Another operation is in progress"
 
 # Streaming methods that send progress before the final result
 STREAMING_METHODS = {
@@ -1405,12 +1485,23 @@ def _graceful_teardown(timeout=30.0):
     Triggered by SIGTERM (the Swift side's proc.terminate() on app quit) and by
     atexit as a backstop. The durable transactional log already makes an
     abrupt kill recoverable; this makes a graceful quit actually graceful so the
-    user is not left mid-reorg (H1). Render is left to its own cancel path
-    (Resolve StopRendering) and is not joined here.
+    user is not left mid-reorg (H1). An active render is cancelled too
+    (cancel flag + best-effort Resolve StopRendering) but not joined.
     """
     if _teardown_done.is_set():
         return
     _teardown_done.set()
+    if _streaming_active.is_set():
+        _cancel_render.set()
+        _cancel_reorg.set()
+        resolve = _state.get("resolve")
+        if resolve is not None:
+            try:
+                project = resolve.GetProjectManager().GetCurrentProject()
+                if project and project.IsRenderingInProgress():
+                    project.StopRendering()
+            except Exception as e:  # Resolve gone / API error — best effort
+                log.warning(f"Teardown: could not stop Resolve render: {e}")
     t = _reorg_thread
     if t is not None and t.is_alive():
         log.info("Teardown: cancelling in-flight reorganize and joining thread...")
@@ -1436,8 +1527,65 @@ def _handle_sigterm(signum, frame):
     sys.exit(0)
 
 
-def main():
+def _run_streaming(req):
+    """Worker body for a streaming method. `_streaming_active` is cleared in
+    `finally` (H1), so no early return (replan_required) or exception before a
+    handler's own try can leave the bridge stuck "busy" forever. It is cleared
+    BEFORE the reply is written, so a request Swift sends the moment it reads
+    the reply (e.g. `scan` right after `reorganize_undo`) is never refused
+    as busy."""
+    try:
+        response = process_request(req)
+    finally:
+        _streaming_active.clear()
+    _write_json(response)
+
+
+def _route_request(request):
+    """Dispatch one parsed request from the stdin loop. Never blocks on a
+    running streaming operation (H2): interrupt / read-only methods answer at
+    once, other methods get a busy error. Returns the started thread when a
+    streaming method was launched, else None."""
     global _reorg_thread
+    method = request.get("method", "")
+    req_id = request.get("id")
+
+    if _streaming_active.is_set():
+        if method in INTERRUPT_METHODS or method in STREAMING_SAFE_METHODS:
+            _write_json(process_request(request))
+        else:
+            log.warning(f"Method '{method}' refused: a streaming operation is active")
+            _write_json({"id": req_id, "error": {
+                "code": BUSY_ERROR_CODE, "message": BUSY_ERROR_MESSAGE}})
+        return None
+
+    if method in STREAMING_METHODS:
+        # Set BEFORE the thread starts (TOCTOU), and clear the cancel flags
+        # HERE, not in the worker (M5): a cancel that arrives between now and
+        # the worker's first line is then honored instead of erased.
+        _streaming_active.set()
+        _cancel_render.clear()
+        _cancel_reorg.clear()
+        # Reorganize moves IRREPLACEABLE original media via os.rename: run it
+        # on a NON-daemon thread so an abrupt main-loop exit cannot tear it
+        # down mid-move. Render is daemon (Resolve's StopRendering stops it).
+        is_reorg = method in ("reorganize_execute", "reorganize_undo")
+        t = threading.Thread(target=_run_streaming, args=(request,),
+                             daemon=not is_reorg)
+        if is_reorg:
+            _reorg_thread = t
+        try:
+            t.start()
+        except Exception:
+            _streaming_active.clear()
+            raise
+        return t
+
+    _write_json(process_request(request))
+    return None
+
+
+def main():
 
     log.info("Bridge started, waiting for commands...")
 
@@ -1450,75 +1598,23 @@ def main():
         log.warning("Could not install SIGTERM handler")
     atexit.register(_graceful_teardown)
 
-    # Queue for requests that arrive during rendering
-    render_thread = None
-
+    streaming_thread = None
     for line in sys.stdin:
         line = line.strip()
         if not line:
             continue
-
         try:
             request = json.loads(line)
         except json.JSONDecodeError as e:
             _write_json({"id": None, "error": {"code": -32700, "message": f"Parse error: {e}"}})
             continue
+        started = _route_request(request)
+        if started is not None:
+            streaming_thread = started
 
-        method = request.get("method", "")
-
-        # If a render is active, only allow interrupt methods.
-        # Interrupt methods are handled immediately on the main thread
-        # (the render runs in its own thread).
-        if _streaming_active.is_set() and method in INTERRUPT_METHODS:
-            response = process_request(request)
-            _write_json(response)
-            continue
-
-        # For streaming methods, run in a thread so we can read interrupt requests.
-        # Set _streaming_active BEFORE starting the thread to prevent TOCTOU races.
-        if method in STREAMING_METHODS:
-            if _streaming_active.is_set():
-                # Already rendering — reject the duplicate request
-                _write_json({"id": request.get("id"), "error": {
-                    "code": -1, "message": "A streaming operation is already in progress"}})
-                continue
-
-            _streaming_active.set()
-
-            def run_streaming(req):
-                response = process_request(req)
-                _write_json(response)
-
-            # Reorganize moves IRREPLACEABLE original media via os.rename.
-            # Run it on a NON-daemon thread so an abrupt main-loop exit (stdin
-            # close) cannot tear it down mid-move — main() join()s it on
-            # shutdown. Render is daemon (it can be stopped via Resolve's
-            # StopRendering and holds no atomic-move invariant). (finding #22)
-            is_reorg = method in ("reorganize_execute", "reorganize_undo")
-            render_thread = threading.Thread(
-                target=run_streaming, args=(request,), daemon=not is_reorg,
-            )
-            # Track the reorg thread at module scope so signal/atexit teardown
-            # can join it on shutdown (H1).
-            if is_reorg:
-                _reorg_thread = render_thread
-            render_thread.start()
-            continue
-
-        # If render is active and this is NOT an interrupt method, wait for render to finish
-        if _streaming_active.is_set():
-            log.warning(f"Method '{method}' blocked while streaming operation is active, waiting...")
-            if render_thread and render_thread.is_alive():
-                render_thread.join()
-                render_thread = None
-
-        # Normal synchronous dispatch
-        response = process_request(request)
-        _write_json(response)
-
-    # Wait for any running render thread
-    if render_thread and render_thread.is_alive():
-        render_thread.join()
+    # Wait for any running streaming thread (reorg is non-daemon anyway)
+    if streaming_thread and streaming_thread.is_alive():
+        streaming_thread.join()
 
     log.info("Bridge stdin closed, exiting")
 

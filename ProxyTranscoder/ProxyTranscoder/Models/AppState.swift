@@ -70,6 +70,10 @@ struct ClipInfo: Codable, Identifiable {
     let proxyState: String?
     /// Why a "bad" proxy is unusable, e.g. "A001C003.mov has no movie index…".
     let proxyProblem: String?
+    /// A finished proxy in the custom destination that belongs to another
+    /// shoot's clip (wrong length / rate / age). Never deleted or rendered over
+    /// unless the user forces a re-render.
+    let proxyConflict: Bool?
 
     var id: String { path }
 
@@ -80,6 +84,7 @@ struct ClipInfo: Codable, Identifiable {
         case durationSec = "duration_sec"
         case proxyState = "proxy_state"
         case proxyProblem = "proxy_problem"
+        case proxyConflict = "proxy_conflict"
     }
 }
 
@@ -104,6 +109,8 @@ struct CardInfo: Codable, Identifiable {
     let proxyFolder: String?
     /// Clips whose same-name proxy is unusable (replaced at render start).
     let proxyBadCount: Int?
+    /// Of those, finished proxies that belong to another clip (custom root).
+    let proxyConflictCount: Int?
     // Needs-review safety gate (Phase 5)
     let needsReview: Bool?
     let reviewReason: String?
@@ -147,6 +154,7 @@ struct CardInfo: Codable, Identifiable {
         case proxyStatus = "proxy_status"
         case proxyFolder = "proxy_folder"
         case proxyBadCount = "proxy_bad_count"
+        case proxyConflictCount = "proxy_conflict_count"
         case needsReview = "needs_review"
         case reviewReason = "review_reason"
         case suggestedLabel = "suggested_label"
@@ -280,9 +288,11 @@ struct RenderResult: Codable {
     let clipsAlreadyDone: Int?
     /// Unusable proxies deleted at render start so they could be re-rendered.
     let unusableRemoved: Int?
+    /// The user stopped the render (always sent by the bridge; nil = older bridge).
+    let cancelled: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case results
+        case results, cancelled
         case totalRendered = "total_rendered"
         case totalFailed = "total_failed"
         case profileName = "profile_name"
@@ -523,9 +533,11 @@ struct ReorgExecuteResult: Codable {
     /// `plan` for review instead of treating this as success. (Phase 5)
     let replanRequired: Bool?
     let plan: ReorgPlanResult?
+    /// Undo only: the user stopped it before every folder moved back.
+    let cancelled: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case success, errors, plan
+        case success, errors, plan, cancelled
         case movesCompleted = "moves_completed"
         case totalMoves = "total_moves"
         case logPath = "log_path"
@@ -539,7 +551,12 @@ struct ReorgExecuteResult: Codable {
 @Observable
 final class AppState {
     var step: WorkflowStep = .idle
+    /// The loaded folder. Only changes once a scan of a new folder succeeds,
+    /// so a failed scan leaves the previous folder (and the bridge's cards)
+    /// intact for "Back to Folder".
     var selectedFolder: URL?
+    /// Name of the folder being scanned right now (ScanningView).
+    var scanningFolderName: String?
 
     /// Snapshot / SwiftUI-preview mode: never spawns the Python bridge, never
     /// starts the Resolve monitor or any background task.
@@ -568,11 +585,15 @@ final class AppState {
     @ObservationIgnored private var appObservers: [NSObjectProtocol] = []
     private static let recentFoldersKey = "recentFolders"
     private static let projectModeKey = "resolveProjectMode"
+    private static let lastCustomOutputDirKey = "lastCustomOutputDir"
     private static let maxRecentFolders = 5
 
     /// Bumped on every scan / reset so a slow background result (Resolve
     /// preflight, destination refresh) from an older folder is dropped.
     private var scanGeneration = 0
+    /// Bumped before every preflight / refresh_destination request; only the
+    /// newest response is applied, so an out-of-order reply never wins.
+    @ObservationIgnored private var preflightRequestSeq = 0
 
     // Preflight (automatic, in the background)
     var preflightResult: PreflightResult?
@@ -590,6 +611,14 @@ final class AppState {
     var renderJobs: [JobProgress] = []
     var renderEtaSeconds: Int?
     var renderResult: RenderResult?
+    /// The user pressed Cancel during this render (instant feedback; the
+    /// bridge's `cancelled` flag confirms it in the result).
+    var userRequestedCancel: Bool = false
+
+    /// The last render was stopped by the user.
+    var renderWasCancelled: Bool {
+        renderResult?.cancelled == true || (userRequestedCancel && renderResult != nil)
+    }
 
     // Reorganize
     var reorgPlan: ReorgPlanResult?
@@ -598,6 +627,10 @@ final class AppState {
     var reorgMessage: String = ""
     var reorgResult: ReorgExecuteResult?
     var detectedReorgLog: ReorgLogInfo?
+    /// The streaming reorganize operation is an undo (progress / result titles).
+    var isUndoingReorg: Bool = false
+    /// Cancel was pressed during a reorganize / undo (stops between moves).
+    var reorgCancelRequested: Bool = false
     /// The Organize sheet is open (or should open, e.g. after a replan).
     var showReorganize: Bool = false
     /// The reorganize plan is being built for the sheet.
@@ -717,6 +750,18 @@ final class AppState {
             if resolveConnected, !oldValue {
                 startResolveSyncIfNeeded()
                 prefetchRenderOptionsIfNeeded()
+                // Already synced: re-run just the codec check so a status
+                // dropped to "unverified" on disconnect turns ready again.
+                if step == .ready, resolveSynced, let pf = preflightResult,
+                   pf.profileCheck?.status != "ok" {
+                    Task { [weak self] in await self?.refreshProfileCheck() }
+                }
+            } else if !resolveConnected, oldValue {
+                // A codec check from a Resolve that has since quit no longer
+                // proves anything: drop "ready" back to "unverified".
+                if preflightResult?.profileCheck?.status == "ok" {
+                    preflightResult?.profileCheck?.status = "unverified"
+                }
             }
         }
     }
@@ -724,6 +769,8 @@ final class AppState {
 
     // Error
     var errorMessage: String?
+    /// The error screen is the friendly "no camera cards here" case.
+    var errorIsEmptyFolder: Bool = false
 
     nonisolated let bridge = PythonBridge()
     private var resolveMonitorTask: Task<Void, Never>?
@@ -793,11 +840,11 @@ final class AppState {
     /// output_mode / output_path / output_base for preflight, refresh and render.
     private func addDestinationParams(to params: inout [String: Any]) {
         params["output_mode"] = outputMode
+        // Sibling mode derives every proxy folder from the cards; a stale
+        // output_path from an earlier custom destination must never leak in.
         if outputMode == "custom_root", let customPath = customOutputPath {
             params["output_path"] = customPath
             params["output_base"] = customPath
-        } else if let outputPath = preflightResult?.outputPath, !outputPath.isEmpty {
-            params["output_path"] = outputPath
         }
     }
 
@@ -874,6 +921,8 @@ final class AppState {
 
     /// No scan, render or reorganize in progress.
     var canChangeFolder: Bool {
+        // A sheet with unsaved work (Organize, Profiles) stays in charge.
+        if showReorganize || showProfilesEditor { return false }
         switch step {
         case .scanning, .rendering, .reorganizing: return false
         default: return true
@@ -917,7 +966,9 @@ final class AppState {
         resolveMonitorTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
-                if step != .rendering {
+                // Skip while rendering, and while Resolve's clip read holds
+                // the bridge (check_resolve would only queue behind it).
+                if step != .rendering, !isSyncingResolve {
                     await checkResolveConnection()
                 }
                 try? await Task.sleep(for: .seconds(5))
@@ -930,9 +981,35 @@ final class AppState {
             let status: ResolveStatus = try await bridge.send(method: "check_resolve")
             resolveVersion = status.version
             resolveConnected = status.connected
+        } catch BridgeError.timeout {
+            // The bridge is busy (or stuck): a slow answer isn't proof that
+            // Resolve quit, so keep the last known state.
         } catch {
             resolveConnected = false
             resolveVersion = nil
+        }
+    }
+
+    /// Launch DaVinci Resolve (the toolbar pill when it isn't running).
+    func launchResolve() {
+        guard !previewMode else { return }
+        let ws = NSWorkspace.shared
+        let candidates = ["com.blackmagic-design.DaVinciResolve",
+                          "com.blackmagic-design.DaVinciResolveStudio"]
+        var appURL = candidates.lazy.compactMap { ws.urlForApplication(withBundleIdentifier: $0) }.first
+        if appURL == nil {
+            let path = "/Applications/DaVinci Resolve/DaVinci Resolve.app"
+            if FileManager.default.fileExists(atPath: path) { appURL = URL(fileURLWithPath: path) }
+        }
+        guard let appURL else {
+            errorBanner = "DaVinci Resolve Studio isn't installed in /Applications. Install it, then open it to read clips and render."
+            return
+        }
+        ws.openApplication(at: appURL, configuration: NSWorkspace.OpenConfiguration()) { [weak self] _, error in
+            guard let error else { return }
+            Task { @MainActor [weak self] in
+                self?.errorBanner = "Couldn't open DaVinci Resolve: \(error.localizedDescription)"
+            }
         }
     }
 
@@ -944,17 +1021,31 @@ final class AppState {
     func scan(folder: URL) async {
         guard !previewMode, canChangeFolder else { return }
         scanGeneration += 1
-        selectedFolder = folder
+        // selectedFolder is NOT changed until the scan succeeds: if it fails,
+        // the previous folder (still held by the bridge) stays loaded.
+        scanningFolderName = folder.lastPathComponent
         step = .scanning
         errorMessage = nil
+        errorIsEmptyFolder = false
         preflightRefreshTask?.cancel()
+        // The bumped generation stops an older Resolve read from clearing
+        // these itself, so clear them here (never left stuck on).
+        isSyncingResolve = false
+        defer { scanningFolderName = nil }
 
         do {
             let result: ScanResult = try await bridge.send(method: "scan", params: ["path": folder.path])
-            skippedInCameraProxies = result.inCameraProxies ?? []
             rememberRecentFolder(folder)
 
             if result.cards.isEmpty {
+                // The bridge already dropped its card list for the old folder,
+                // so there is nothing to go "back" to: start clean.
+                resetJobState()
+                cards = []
+                selectedCardSources = []
+                selectedFolder = nil
+                skippedInCameraProxies = result.inCameraProxies ?? []
+                errorIsEmptyFolder = true
                 if skippedInCameraProxyCount > 0 {
                     errorMessage = "Only in-camera proxies were found in “\(folder.lastPathComponent)” "
                         + "(\(skippedInCameraProxyCount) files). Pick the folder with the camera originals."
@@ -970,6 +1061,8 @@ final class AppState {
             // selected. (The bridge resets its own destination / selection /
             // reorganize state on scan too.)
             resetJobState()
+            selectedFolder = folder
+            skippedInCameraProxies = result.inCameraProxies ?? []
             cards = result.cards
             selectedCardSources = Set(result.cards.map(\.assignmentKey))
             step = .ready
@@ -983,7 +1076,10 @@ final class AppState {
             // ...then Resolve's metadata read, without blocking the UI.
             startResolveSyncIfNeeded()
         } catch {
-            errorMessage = error.localizedDescription
+            // The bridge still holds the previous folder's cards (a scan that
+            // throws changes nothing there), so selectedFolder / cards stay
+            // as they were and "Back to Folder" returns to them intact.
+            errorMessage = "Couldn't scan “\(folder.lastPathComponent)”: \(error.localizedDescription)"
             step = .error
         }
     }
@@ -1019,6 +1115,8 @@ final class AppState {
         addProfileParam(to: &params)
         addSelectionParams(to: &params)
         params["assignments"] = buildAssignmentsParam() ?? []
+        preflightRequestSeq += 1
+        let seq = preflightRequestSeq
 
         do {
             let result: PreflightResult = try await bridge.send(method: "preflight", params: params)
@@ -1026,6 +1124,9 @@ final class AppState {
             resolveSynced = true
             // Rendering / reorganizing moved on; the next refresh catches up.
             guard step == .ready else { return }
+            // A newer refresh was sent meanwhile: it ran after this preflight
+            // in the bridge, so its (Resolve-refined) answer is the one to keep.
+            guard seq == preflightRequestSeq else { return }
             preflightResult = result
             cards = result.cards
             validateCustomOutput()
@@ -1064,6 +1165,8 @@ final class AppState {
             preflightRefreshesInFlight = max(0, preflightRefreshesInFlight - 1)
             isRefreshingPreflight = preflightRefreshesInFlight > 0
         }
+        preflightRequestSeq += 1
+        let seq = preflightRequestSeq
         do {
             var params: [String: Any] = [:]
             addDestinationParams(to: &params)
@@ -1071,12 +1174,13 @@ final class AppState {
             addSelectionParams(to: &params)
             params["assignments"] = buildAssignmentsParam() ?? []
             let result: PreflightResult = try await bridge.send(method: "refresh_destination", params: params)
-            if Task.isCancelled || generation != scanGeneration { return }
+            if Task.isCancelled || generation != scanGeneration || seq != preflightRequestSeq { return }
             preflightResult = result
             cards = result.cards
             validateCustomOutput()
         } catch {
-            if !Task.isCancelled, generation == scanGeneration {
+            // A stale (e.g. timed-out) refresh must not overwrite a newer one.
+            if !Task.isCancelled, generation == scanGeneration, seq == preflightRequestSeq {
                 refreshError = "Couldn't check the destination: \(error.localizedDescription)"
             }
         }
@@ -1087,6 +1191,7 @@ final class AppState {
     func startRender() async {
         guard !previewMode, canStartRender else { return }
         step = .rendering
+        userRequestedCancel = false
         renderProgress = 0
         renderMessage = isSyncingResolve ? "Waiting for Resolve to finish reading clips…" : "Starting render…"
         renderTimelines = []
@@ -1111,20 +1216,28 @@ final class AppState {
                 params: params
             ) { [weak self] update in
                 // This closure is dispatched to main by PythonBridge
-                self?.renderProgress = update.pct
-                self?.renderMessage = update.message
+                guard let self else { return }
+                self.renderProgress = update.pct
+                // Keep "Cancelling…" up once the user asked to stop.
+                if !self.userRequestedCancel { self.renderMessage = update.message }
                 if let timelines = update.timelines {
-                    self?.renderTimelines = timelines
+                    self.renderTimelines = timelines
                 }
                 if let jobs = update.jobs {
-                    self?.renderJobs = jobs
+                    self.renderJobs = jobs
                 }
-                self?.renderEtaSeconds = update.etaSeconds
+                // Keep the last real ETA through ticks that don't carry one.
+                if let eta = update.etaSeconds, eta > 0 {
+                    self.renderEtaSeconds = eta
+                } else if update.pct >= 100 {
+                    self.renderEtaSeconds = nil
+                }
             }
 
             renderResult = result
-            renderProgress = 100
-            renderMessage = "Render complete"
+            let cancelled = result.cancelled == true || userRequestedCancel
+            if !cancelled { renderProgress = 100 }
+            renderMessage = cancelled ? "Render cancelled" : "Render complete"
             step = .renderComplete
         } catch {
             errorMessage = error.localizedDescription
@@ -1144,24 +1257,57 @@ final class AppState {
         renderEtaSeconds = nil
         step = .ready
         await refreshPreflightForDestination()
+        startResolveSyncIfNeeded()
     }
 
     /// Render again: only clips without a verified proxy are rendered, so
     /// this retries exactly the failed ones.
     func retryFailed() async {
+        guard step == .renderComplete || step == .ready else { return }
         step = .ready
+        // Retry / Resume renders only unfinished clips, as the button says.
+        forceRerender = false
+        // Its didSet queued a debounced refresh; the one below replaces it
+        // (it must not fire once the render has started).
+        preflightRefreshTask?.cancel()
         await refreshPreflightForDestination()
         await startRender()
     }
 
     func cancelRender() async {
-        guard !previewMode else { return }
+        guard !previewMode, step == .rendering, !userRequestedCancel else { return }
+        // Instant feedback: the button disables and the message changes now,
+        // not when Resolve finally stops.
+        userRequestedCancel = true
+        renderMessage = "Cancelling…"
         do {
             let _: CancelResponse = try await bridge.send(method: "cancel")
         } catch {
             // Best effort
         }
-        renderMessage = "Cancelling…"
+    }
+
+    /// Stop an in-flight reorganize / undo between moves (never mid-move).
+    func cancelReorganize() async {
+        guard !previewMode, step == .reorganizing, !reorgCancelRequested else { return }
+        reorgCancelRequested = true
+        reorgMessage = "Stopping after the current folder…"
+        do {
+            let _: CancelResponse = try await bridge.send(method: "cancel_reorganize")
+        } catch {
+            // Best effort
+        }
+    }
+
+    /// App quit while a render / reorganize runs: ask the bridge to stop
+    /// (fire-and-forget; the quit can't wait for an answer).
+    func requestStopForQuit() {
+        guard !previewMode else { return }
+        switch step {
+        case .rendering: bridge.sendWithoutReply(method: "cancel")
+        case .reorganizing: bridge.sendWithoutReply(method: "cancel_reorganize")
+        default: break
+        }
     }
 
     // MARK: - Reorganize Actions
@@ -1206,6 +1352,7 @@ final class AppState {
         guard !previewMode, step == .ready else { return }
         reorgPlan = nil
         reorgPlanGeneration += 1     // drop any plan still in flight
+        reorgNeedsReplan = false     // a fresh preview supersedes the notice
         isBuildingReorgPlan = true
         showReorganize = true
         defer { isBuildingReorgPlan = reorgPlanBuildsInFlight > 0 }
@@ -1257,8 +1404,10 @@ final class AppState {
     var reorgNeedsReplan: Bool = false
 
     func executeReorganize() async {
-        guard !previewMode, canExecuteReorganize else { return }
+        guard !previewMode, step == .ready, canExecuteReorganize else { return }
         step = .reorganizing
+        isUndoingReorg = false
+        reorgCancelRequested = false
         reorgProgress = 0
         reorgMessage = "Starting reorganization…"
         reorgResult = nil
@@ -1280,8 +1429,9 @@ final class AppState {
                 method: "reorganize_execute",
                 params: params
             ) { [weak self] update in
-                self?.reorgProgress = update.pct
-                self?.reorgMessage = update.message
+                guard let self else { return }
+                self.reorgProgress = update.pct
+                if !self.reorgCancelRequested { self.reorgMessage = update.message }
             }
 
             // The job name changed and the rebuilt plan still has unresolved
@@ -1300,7 +1450,8 @@ final class AppState {
 
             reorgResult = result
             reorgProgress = 100
-            reorgMessage = "Reorganization complete"
+            reorgMessage = reorgCancelRequested ? "Reorganization stopped" : "Reorganization complete"
+            reorgNeedsReplan = false
             step = .reorganizeComplete
         } catch {
             errorMessage = error.localizedDescription
@@ -1311,7 +1462,11 @@ final class AppState {
     func undoReorganize(logPath: String? = nil) async {
         guard !previewMode,
               let path = logPath ?? reorgResult?.logPath ?? detectedReorgLog?.logPath else { return }
+        guard step == .ready || step == .reorganizeComplete else { return }
+        showReorganize = false
         step = .reorganizing
+        isUndoingReorg = true
+        reorgCancelRequested = false
         reorgProgress = 0
         reorgMessage = "Undoing reorganization…"
         reorgResult = nil
@@ -1322,11 +1477,13 @@ final class AppState {
                 method: "reorganize_undo",
                 params: ["log_path": path]
             ) { [weak self] update in
-                self?.reorgProgress = update.pct
-                self?.reorgMessage = update.message
+                guard let self else { return }
+                self.reorgProgress = update.pct
+                if !self.reorgCancelRequested { self.reorgMessage = update.message }
             }
 
-            if result.success {
+            let stopped = result.cancelled == true || reorgCancelRequested
+            if result.success && !stopped {
                 // Folders are back where they were: rescan the original folder.
                 reorgResult = nil
                 detectedReorgLog = nil
@@ -1339,7 +1496,8 @@ final class AppState {
             } else {
                 reorgResult = result
                 reorgProgress = 100
-                reorgMessage = "Undo completed with errors"
+                reorgMessage = stopped ? "Undo stopped before every folder moved back"
+                                       : "Undo completed with errors"
                 step = .reorganizeComplete
             }
         } catch {
@@ -1490,8 +1648,16 @@ final class AppState {
         panel.canCreateDirectories = true
         panel.allowsMultipleSelection = false
         panel.prompt = "Use Folder"
+        let defaults = UserDefaults.standard
+        if let current = customOutputPath {
+            panel.directoryURL = URL(fileURLWithPath: current)
+        } else if !previewMode, let last = defaults.string(forKey: Self.lastCustomOutputDirKey),
+                  FileManager.default.fileExists(atPath: last) {
+            panel.directoryURL = URL(fileURLWithPath: last)
+        }
         if panel.runModal() == .OK, let url = panel.url {
             customOutputPath = url.path
+            if !previewMode { defaults.set(url.path, forKey: Self.lastCustomOutputDirKey) }
         }
     }
 
@@ -1598,7 +1764,7 @@ final class AppState {
         // Nothing left to render (with force_rerender on, refresh_destination
         // reports every selected clip here, so this opens up again).
         if preflightResult?.clipsToRender == 0 { return false }
-        if isRefreshingPreflight { return false }
+        if isRefreshingPreflight || refreshError != nil { return false }
         if outputMode == "custom_root" {
             return customOutputPath != nil && customOutputError == nil && !isValidatingCustomOutput
         }
@@ -1612,8 +1778,15 @@ final class AppState {
         if outputMode == "custom_root" && customOutputPath == nil { return "Choose a destination folder" }
         if let error = customOutputError, outputMode == "custom_root" { return error }
         if let pf = preflightResult, !pf.blockingErrors.isEmpty { return pf.blockingErrors[0] }
-        if preflightResult?.clipsToRender == 0 { return "Every selected clip already has a proxy" }
+        if let error = refreshError, !isRefreshingPreflight { return error }
+        if preflightResult?.clipsToRender == 0 {
+            if selectedCards.contains(where: { ($0.proxyConflictCount ?? 0) > 0 }) {
+                return "Conflicting proxies in destination — enable Re-render or pick a new folder"
+            }
+            return "Every selected clip already has a proxy"
+        }
         if !resolveConnected { return "Open DaVinci Resolve to render" }
+        if isSyncingResolve && isRefreshingPreflight { return "Reading clips in Resolve…" }
         if preflightResult == nil || isRefreshingPreflight || isCheckingProfile
             || (outputMode == "custom_root" && isValidatingCustomOutput) { return "Checking destination…" }
         return nil
@@ -1631,6 +1804,28 @@ final class AppState {
     /// Count of needs_review cards still awaiting a camera assignment.
     var pendingReviewCount: Int { unassignedReviewItems.count }
 
+    /// Why the typed job name can't be used (one folder name only).
+    var reorgJobNameProblem: String? {
+        let name = reorgJobName.trimmingCharacters(in: .whitespaces)
+        if name.contains("/") || name.contains(":") || name.contains("\\") {
+            return "A job name is one folder name: no “/”, “\\” or “:”."
+        }
+        if name.contains("..") { return "A job name can't contain “..”." }
+        // "." or ". " would vanish (or name the parent) as a folder name.
+        if !name.isEmpty && name.trimmingCharacters(in: CharacterSet(charactersIn: ". ")).isEmpty {
+            return "A job name needs at least one letter or number."
+        }
+        return nil
+    }
+
+    /// The job name was edited after the preview was built (and the layout
+    /// uses one): Organize waits for an updated preview.
+    var reorgJobNameIsStale: Bool {
+        guard let plan = reorgPlan,
+              ReorgFolderTemplate(rawValue: reorgFolderTemplate)?.usesJobName ?? true else { return false }
+        return reorgJobName != plan.jobName
+    }
+
     /// True when every needs_review card in the plan has an assignment. Blocked
     /// (collision) items do NOT block execution — the engine leaves them out of
     /// the executable moves (they stay where they are) until resolved.
@@ -1638,6 +1833,8 @@ final class AppState {
         // Never while a rebuilt plan is on its way: Return right after
         // "Fix All" must not execute a plan the user hasn't seen.
         guard reorgPlan != nil, !isBuildingReorgPlan else { return false }
+        // Never execute a root the user hasn't previewed.
+        guard !reorgJobNameIsStale, reorgJobNameProblem == nil else { return false }
         return pendingReviewCount == 0
     }
 
@@ -1761,6 +1958,9 @@ final class AppState {
         renderJobs = []
         renderEtaSeconds = nil
         renderResult = nil
+        userRequestedCancel = false
+        isUndoingReorg = false
+        reorgCancelRequested = false
         // The bridge forgets the destination on scan; so do we.
         outputMode = "sibling"
         customOutputPath = nil
@@ -1775,5 +1975,22 @@ final class AppState {
         skippedInCameraProxies = []
         selectedCardSources = []
         errorMessage = nil
+        errorIsEmptyFolder = false
+    }
+
+    /// The profile editor can open: profiles are loaded (an empty list would
+    /// save over the user's file), no render, no Organize sheet on top.
+    var canOpenProfilesEditor: Bool {
+        !outputProfiles.isEmpty && step != .rendering && step != .reorganizing && !showReorganize
+    }
+
+    /// Cards needing attention first (unlabeled review, collisions,
+    /// conflicting detection), for the "N need label" badge.
+    var attentionCardCount: Int {
+        cards.filter { card in
+            (card.needsReviewFlag && !hasLabel(source: card.assignmentKey))
+                || card.collisionWarning != nil
+                || (card.detection?.confidence == "conflicting" && !hasLabel(source: card.assignmentKey))
+        }.count
     }
 }

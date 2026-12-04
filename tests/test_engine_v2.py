@@ -775,7 +775,7 @@ class StagingRenderTests(EngineCase):
         proj = self.project(write=self.resolve_writes())
         _, results = self.render(proj, SUFFIX, auto_render=True)
         r = results[0]
-        staging = Path(self.pdir) / engine._staging_dir_name(r.timeline_name)
+        staging = Path(self.pdir) / engine._staging_dir_name(r.timeline_name, 0, self.card.card_folder)
         self.assertEqual(_real(proj.queue[0][0]), _real(staging))   # Resolve wrote here
         self.assertEqual(_real(r.output_dir), _real(self.pdir))
         self.assertEqual(r.output_clip_count, self.clips)
@@ -795,11 +795,12 @@ class StagingRenderTests(EngineCase):
         self.assertEqual(len(r.failed_clips), 1)
         self.assertIn("movie index", r.failed_clips[0])
         self.assertFalse(os.path.exists(os.path.join(self.pdir, f"{bad}_Proxy.mov")))
-        self.assertFalse(Path(self.pdir, engine._staging_dir_name(r.timeline_name)).exists())
+        self.assertFalse(Path(self.pdir, engine._staging_dir_name(
+            r.timeline_name, 0, self.card.card_folder)).exists())
 
     def test_stale_staging_files_are_cleared_before_render(self):
         spec = build_timeline_specs(self.cards)[0]
-        staging = Path(self.pdir) / engine._staging_dir_name(spec.timeline_name)
+        staging = Path(self.pdir) / engine._staging_dir_name(spec.timeline_name, 0, spec.card_folder)
         stale = fx.write_proxy_file(str(staging), self.stem(0), broken="no_moov")
         proj = self.project()   # nothing written by this "render"
         self.render(proj, SUFFIX)
@@ -980,7 +981,7 @@ class ForceRerenderTests(EngineCase):
         proj = self.project()   # Resolve writes nothing
         _, results = self.render(proj, auto_render=True, force_rerender=True)
         r = results[0]
-        staging = Path(self.pdir) / engine._staging_dir_name(r.timeline_name)
+        staging = Path(self.pdir) / engine._staging_dir_name(r.timeline_name, 0, self.card.card_folder)
         self.assertEqual(_real(proj.queue[0][0]), _real(staging), "force didn't stage")
         for path, data in self.old:
             self.assertEqual(Path(path).read_bytes(), data, f"{path} was touched")
@@ -3038,3 +3039,504 @@ class RenderPollTests(unittest.TestCase):
         self.assertIn("stall_time = now_mono - stall_started", loop)
         self.assertIn("elapsed = now_mono - wait_started", loop)
         self.assertNotIn("+= 2", loop)
+
+
+# ---------------------------------------------------------------------------
+# Pass 1 audit fixes: bridge streaming/busy/cancel, render backend, profiles.
+# ---------------------------------------------------------------------------
+
+class _BridgeCase(unittest.TestCase):
+    """Captures bridge JSON output and restores bridge globals afterwards."""
+
+    def setUp(self):
+        import bridge
+        self.bridge = bridge
+        self.out = []
+        self._saved_state = dict(bridge._state)
+        self._saved_streaming = dict(bridge.STREAMING_METHODS)
+        self._patch = mock.patch.object(bridge, "_write_json",
+                                        lambda obj: self.out.append(obj) or True)
+        self._patch.start()
+        bridge._streaming_active.clear()
+        bridge._cancel_render.clear()
+        bridge._cancel_reorg.clear()
+
+    def tearDown(self):
+        b = self.bridge
+        self._patch.stop()
+        b.STREAMING_METHODS.clear()
+        b.STREAMING_METHODS.update(self._saved_streaming)
+        b._streaming_active.clear()
+        b._cancel_render.clear()
+        b._cancel_reorg.clear()
+        b._state.clear()
+        b._state.update(self._saved_state)
+
+    def route(self, method, params=None, rid=1):
+        return self.bridge._route_request({"id": rid, "method": method,
+                                           "params": params or {}})
+
+
+from unittest import mock  # noqa: E402  (used by the Pass 1 tests below)
+import threading  # noqa: E402
+
+
+class BridgeStreamingFlagTests(_BridgeCase):
+    """H1: _streaming_active is cleared whatever the streaming handler does."""
+
+    def test_early_return_and_exception_clear_flag(self):
+        b = self.bridge
+        for handler in (lambda p, rid: {"replan_required": True},
+                        lambda p, rid: (_ for _ in ()).throw(RuntimeError("boom"))):
+            b.STREAMING_METHODS["render"] = handler
+            t = self.route("render")
+            self.assertIsNotNone(t)
+            t.join(5)
+            self.assertFalse(b._streaming_active.is_set(), "bridge stuck busy")
+        self.assertIn("result", self.out[0])
+        self.assertIn("error", self.out[1])
+
+    def test_replan_required_clears_flag(self):
+        b = self.bridge
+        rebuilt = SimpleNamespace(needs_review=[{"source": "/x"}], blocked=[],
+                                  moves=[], to_dict=lambda: {"moves": []})
+        b._state.update(cards_raw=[], reorg_assignments=None,
+                        reorg_folder_template="standard",
+                        reorg_plan=SimpleNamespace(moves=[], job_name="old",
+                                                   scan_path="/s", root_path="/s/old"))
+        with mock.patch.object(b, "build_reorganize_plan", return_value=rebuilt):
+            t = self.route("reorganize_execute", {"job_name": "new"})
+            t.join(5)
+        self.assertFalse(b._streaming_active.is_set())
+        self.assertTrue(self.out[-1]["result"]["replan_required"])
+
+
+class BridgeBusyTests(_BridgeCase):
+    """H2: no join on the stdin loop; busy error / immediate answers."""
+
+    def test_mutating_methods_get_busy_error_while_streaming(self):
+        b = self.bridge
+        b._streaming_active.set()
+        for i, method in enumerate(("scan", "preflight", "refresh_destination",
+                                    "render", "reorganize_plan", "reorganize_execute",
+                                    "reorganize_undo", "render_options",
+                                    "check_output_profile", "save_output_profiles")):
+            self.assertIsNone(self.route(method, rid=i))
+            err = self.out[-1]["error"]
+            self.assertEqual(err["code"], -32000, method)
+            self.assertEqual(err["message"], "Another operation is in progress")
+
+    def test_read_only_and_interrupts_answer_while_streaming(self):
+        b = self.bridge
+        b._streaming_active.set()
+        self.route("ping")
+        self.assertEqual(self.out[-1]["result"], "pong")
+        self.route("get_log_path")
+        self.assertIn("path", self.out[-1]["result"])
+        self.route("cancel_reorganize")
+        self.assertTrue(b._cancel_reorg.is_set())
+        self.route("cancel")
+        self.assertTrue(b._cancel_render.is_set())
+
+    def test_main_loop_never_joins(self):
+        import inspect
+        src = inspect.getsource(self.bridge.main) + inspect.getsource(self.bridge._route_request)
+        self.assertNotIn("render_thread.join()", src)
+
+    def test_broken_pipe_is_swallowed(self):
+        b = self.bridge
+        self._patch.stop()
+        try:
+            class Dead:
+                def write(self, s):
+                    raise BrokenPipeError(32, "Broken pipe")
+
+                def flush(self):
+                    pass
+            with mock.patch.object(b.sys, "stdout", Dead()):
+                self.assertFalse(b._write_json({"id": 1}))
+                self.assertTrue(b._stdout_closed.is_set())
+                self.assertFalse(b._write_json({"id": 2}))   # no raise, dropped
+        finally:
+            b._stdout_closed.clear()
+            self._patch.start()
+
+
+class BridgeCancelRaceTests(_BridgeCase):
+    """M5: a cancel arriving before the worker runs is not erased."""
+
+    def test_cancel_before_worker_survives(self):
+        b = self.bridge
+        gate, seen = threading.Event(), []
+
+        def handler(params, rid):
+            gate.wait(5)
+            seen.append(b._cancel_render.is_set())
+            return {}
+        b.STREAMING_METHODS["render"] = handler
+        b._cancel_render.set()          # stale cancel from an earlier run
+        t = self.route("render")
+        self.assertFalse(b._cancel_render.is_set(), "main loop clears stale cancel")
+        self.route("cancel")            # arrives before the worker reads it
+        gate.set()
+        t.join(5)
+        self.assertEqual(seen, [True])
+
+    def test_handlers_do_not_clear_cancel_flags(self):
+        import inspect
+        self.assertNotIn("_cancel_render.clear()", inspect.getsource(self.bridge.handle_render))
+        self.assertNotIn("_cancel_reorg.clear()",
+                         inspect.getsource(self.bridge.handle_reorganize_execute))
+
+
+class BridgeRenderWiringTests(unittest.TestCase):
+    """M10 + L4: Resolve remembered for cancel, cancelled always reported."""
+
+    def test_render_source_wiring(self):
+        import inspect
+        import bridge
+        src = inspect.getsource(bridge.handle_render)
+        connect = src.index("connect_to_resolve()")
+        self.assertLess(connect, src.index("_set_resolve(resolve)"))
+        self.assertIn('"cancelled": _cancel_render.is_set()', src)
+        self.assertIn("cancel_check=_cancel_render.is_set", src)
+
+
+class BridgeSiblingOutputPathTests(_BridgeCase):
+    """M7: sibling mode ignores a stale custom output_path."""
+
+    def test_refresh_sibling_ignores_stale_custom_path(self):
+        root = tempfile.mkdtemp(prefix="ptx_m7_")
+        try:
+            fx.make_braw_card(os.path.join(root, "BMD"), reel="A001")
+            cards = scan_input_folder(root)
+            self.bridge._state.update(cards_raw=cards, scan_path=root,
+                                      output_path="/Volumes/Gone/custom")
+            res = self.bridge.handle_refresh_destination(
+                {"output_mode": "sibling", "output_path": "/Volumes/Gone/custom"})
+            want = str(Path(cards[0].card_folder).parent)
+            self.assertEqual(res["output_path"], want)
+            self.assertFalse(any("not writable" in e for e in res["errors"]), res["errors"])
+            # custom_root still uses the path it was given.
+            out = os.path.join(root, "lucid")
+            os.makedirs(out)
+            res = self.bridge.handle_refresh_destination(
+                {"output_mode": "custom_root", "output_path": out})
+            self.assertEqual(res["output_path"], out)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+
+class BridgeLogFileTests(unittest.TestCase):
+    """L5: the debug log appends and rotates; tests never open the real one."""
+
+    def test_rotating_append_handler(self):
+        import logging
+        import logging.handlers
+        import bridge
+        if not os.environ.get("PROXY_TRANSCODER_LOG_PATH"):
+            self.assertIsNone(bridge._file_handler, "unittest opened the real bridge.log")
+        d = tempfile.mkdtemp(prefix="ptx_log_")
+        path = os.path.join(d, "sub", "bridge.log")
+        root = logging.getLogger()
+        try:
+            for msg in ("first run", "second run"):
+                h = bridge._open_debug_log(path)
+                self.assertIsInstance(h, logging.handlers.RotatingFileHandler)
+                self.assertEqual(h.maxBytes, 2 * 1024 * 1024)
+                logging.getLogger("bridge").warning(msg)
+                root.removeHandler(h)
+                h.close()
+            text = Path(path).read_text()
+            self.assertIn("first run", text)      # not erased by the restart
+            self.assertIn("second run", text)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+
+class RenderProjectFailureTests(EngineCase):
+    """M8: no render project is an error, not an empty success."""
+
+    def test_project_creation_failure_raises(self):
+        class NoProjects(FakePM):
+            def CreateProject(self, name):
+                return None
+        pm = NoProjects(None)
+        with self.assertRaises(RuntimeError) as ctx:
+            render_proxies(FakeResolveV2(pm), build_timeline_specs(self.cards), self.root)
+        self.assertIn("Could not create or open Resolve project", str(ctx.exception))
+
+
+class ApplyTargetDirTests(unittest.TestCase):
+    """M9: TargetDir is its own call and fatal; unknown fps not sent."""
+
+    def test_target_dir_refused_is_fatal(self):
+        proj = FakeProject(refuse_keys={"TargetDir"})
+        err, _ = op.apply_to_project(proj, resolved(op.default_profile()), width=1920,
+                                     height=1080, fps=25, target_dir="/out/X_Proxy")
+        self.assertIn("refused the output folder", err)
+        self.assertEqual(proj.settings_calls, [{"TargetDir": "/out/X_Proxy"}])
+
+    def test_target_dir_separate_and_no_zero_fps(self):
+        proj = FakeProject()
+        err, _ = op.apply_to_project(proj, resolved(op.default_profile()), width=1920,
+                                     height=1080, fps=0, target_dir="/out/X_Proxy")
+        self.assertIsNone(err)
+        self.assertEqual(proj.settings_calls[0], {"TargetDir": "/out/X_Proxy"})
+        self.assertNotIn("FrameRate", proj.settings)
+        self.assertEqual(proj.settings["TargetDir"], "/out/X_Proxy")
+
+
+class _StoppableProject(RecordingProject):
+    def __init__(self, events, **kw):
+        super().__init__(events, **kw)
+        self.rendering = False
+        self.stopped = 0
+
+    def StartRendering(self, *a, **kw):
+        self.rendering = True
+        return super().StartRendering(*a, **kw)
+
+    def StopRendering(self):
+        self.stopped += 1
+        self.rendering = False
+
+    def IsRenderingInProgress(self):
+        return self.rendering
+
+    def GetRenderJobList(self):
+        return []
+
+
+class RenderCancelPollTests(EngineCase):
+    """M10: cancel polled in the wait loop; verification only after stop."""
+
+    def test_cancel_during_render_stops_resolve(self):
+        proj = _StoppableProject(self.events)
+        flag = {"cancel": False}
+
+        def start(*a, **kw):
+            proj.rendering = True
+            flag["cancel"] = True        # user hits Cancel once rendering began
+            return True
+        proj.StartRendering = start
+        _, results = self.render(proj, auto_render=True,
+                                 cancel_check=lambda: flag["cancel"])
+        self.assertEqual(proj.stopped, 1)
+        self.assertTrue(results)
+
+    def test_poll_exception_still_verifies_when_stopped(self):
+        proj = _StoppableProject(self.events)
+
+        def boom():
+            proj.rendering = False
+            raise RuntimeError("Resolve API went away")
+        proj.GetRenderJobList = boom
+        _, results = self.render(proj, auto_render=True)
+        # Post-render verification ran (nothing was written → no verified clip).
+        self.assertFalse(results[0].success)
+        self.assertNotIn("still rendering", results[0].error or "")
+
+    def test_wait_render_stopped(self):
+        import resolve_backend as rb
+        self.assertTrue(rb._wait_render_stopped(SimpleNamespace(
+            IsRenderingInProgress=lambda: False), timeout=0.01))
+        self.assertFalse(rb._wait_render_stopped(SimpleNamespace(
+            IsRenderingInProgress=lambda: True), timeout=0.01, interval=0.005))
+
+
+class ReadClipPropertiesCleanupTests(unittest.TestCase):
+    """M11: the temp project is always removed and the user's reopened."""
+
+    def test_exception_mid_read_still_cleans_up(self):
+        import resolve_backend as rb
+        calls = []
+
+        class Item:
+            def GetClipProperty(self, *a):
+                raise RuntimeError("Resolve crashed mid-read")
+
+        pool = SimpleNamespace(
+            GetRootFolder=lambda: "root", SetCurrentFolder=lambda f: True,
+            ImportMedia=lambda paths: [Item()],
+            DeleteClips=lambda items: calls.append("delete_clips"))
+        project = SimpleNamespace(GetMediaPool=lambda: pool)
+        user = SimpleNamespace(GetName=lambda: "My Edit")
+        pm = SimpleNamespace(
+            GetCurrentProject=lambda: user,
+            CreateProject=lambda name: project,
+            CloseProject=lambda p: calls.append("close"),
+            DeleteProject=lambda name: calls.append(("delete", name)),
+            LoadProject=lambda name: calls.append(("load", name)) or True)
+        resolve = SimpleNamespace(GetProjectManager=lambda: pm)
+        clip = rb.MediaClip(path="/x/A001.mov", filename="A001.mov", extension=".mov",
+                            card_id="A001", camera_type="X", card_folder="/x")
+        with self.assertRaises(RuntimeError):
+            rb.read_clip_properties(resolve, [clip])
+        self.assertIn("close", calls)
+        self.assertTrue(any(c[0] == "delete" and c[1].startswith("_proxy_scan_")
+                            for c in calls if isinstance(c, tuple)))
+        self.assertEqual(calls[-1], ("load", "My Edit"))
+
+
+class _PathItem(_EventItem):
+    def __init__(self, events, path):
+        super().__init__(events, os.path.basename(path))
+        self.path = path
+
+    def GetClipProperty(self, key=None):
+        props = {"File Path": self.path}
+        return props.get(key) if key else props
+
+
+class ReuseBinImportTests(EngineCase):
+    """Reuse mode: clips already in the bin are reused, not 'Failed to import'."""
+
+    def test_merge_helper_matches_by_path(self):
+        import resolve_backend as rb
+        paths = [c.path for c in self.card.clips]
+        existing = [_PathItem([], p) for p in paths]
+        bin_folder = SimpleNamespace(GetClipList=lambda: existing)
+        merged = rb._merge_existing_bin_items(bin_folder, paths, [existing[0]])
+        self.assertEqual(merged, existing)
+        self.assertEqual(rb._merge_existing_bin_items(None, paths, []), [])
+
+    def test_retry_in_reuse_mode_uses_bin_items(self):
+        proj = self.project(name="Proxy Transcoder")
+        paths = [c.path for c in self.card.clips]
+        existing = [_PathItem(self.events, p) for p in paths]
+        pool = proj.pool
+        pool.ImportMedia = lambda p: (setattr(pool, "last_paths", list(p)) or [])
+        pool.AddSubFolder = lambda root, name: SimpleNamespace(
+            GetName=lambda: name, GetClipList=lambda: existing)
+        pm = FakePM(proj)
+        results = render_proxies(FakeResolveV2(pm), build_timeline_specs(self.cards),
+                                 self.root, project_mode="reuse")
+        self.assertTrue(results[0].success, results[0].error)
+        self.assertNotEqual(results[0].error, "Failed to import media")
+
+
+class UniqueStagingTests(EngineCase):
+    """H4: same-named timelines never share a staging folder."""
+
+    def test_staging_names_unique_per_job(self):
+        a = engine._staging_dir_name("C400_F0001", 0, "/cards/A/CanonF_0001")
+        b = engine._staging_dir_name("C400_F0001", 1, "/cards/B/CanonF_0001")
+        self.assertNotEqual(a, b)
+        self.assertTrue(a.startswith(".ptx_staging_C400_F0001_0_"))
+        self.assertEqual(a, engine._staging_dir_name("C400_F0001", 0, "/cards/A/CanonF_0001"))
+
+    def test_two_specs_same_name_same_dir_get_distinct_staging(self):
+        import dataclasses
+        spec = build_timeline_specs(self.cards, final_dirs=True)[0]
+        twin = dataclasses.replace(spec, card_folder=spec.card_folder + "_B",
+                                   clips=list(spec.clips))
+        self.assertEqual(spec.timeline_name, twin.timeline_name)
+        self.assertEqual(spec.proxy_dir, twin.proxy_dir)
+        proj = self.project()
+        self.render(proj, SUFFIX, specs=[spec, twin])
+        targets = [t for t, _ in proj.queue]
+        self.assertEqual(len(targets), 2)
+        self.assertNotEqual(targets[0], targets[1])
+
+
+class ProfilesFileShapeTests(unittest.TestCase):
+    """L6: a non-list "profiles" value is a warning, not a TypeError."""
+
+    def test_non_list_profiles(self):
+        d = tempfile.mkdtemp(prefix="ptx_prof_")
+        try:
+            path = Path(d) / "output_profiles.json"
+            for bad in ({"a": 1}, "oops", 7):
+                path.write_text(json.dumps({"profiles": bad, "selected_id": "x"}))
+                profiles, selected, warnings = op._load_user_profiles(path)
+                self.assertEqual(profiles, [])
+                self.assertEqual(selected, op.DEFAULT_PROFILE_ID)
+                self.assertTrue(warnings)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Gemini review fixes (Pass 1 + 2): bridge streaming, log path, staging
+# ---------------------------------------------------------------------------
+
+class StreamingReplyOrderTests(unittest.TestCase):
+    """H2: _streaming_active is cleared BEFORE the reply goes out, so a
+    request sent the moment Swift reads it is never refused as busy."""
+
+    def test_flag_cleared_before_reply(self):
+        from unittest import mock
+        import bridge
+        seen = []
+        bridge._streaming_active.set()
+        try:
+            with mock.patch.object(bridge, "process_request",
+                                   return_value={"id": 7, "result": {}}), \
+                 mock.patch.object(bridge, "_write_json",
+                                   side_effect=lambda r: seen.append(
+                                       bridge._streaming_active.is_set())):
+                bridge._run_streaming({"id": 7, "method": "reorganize_undo"})
+        finally:
+            bridge._streaming_active.clear()
+        self.assertEqual(seen, [False])
+
+    def test_flag_cleared_when_handler_raises(self):
+        from unittest import mock
+        import bridge
+        bridge._streaming_active.set()
+        with mock.patch.object(bridge, "process_request", side_effect=RuntimeError("x")), \
+             mock.patch.object(bridge, "_write_json") as write:
+            with self.assertRaises(RuntimeError):
+                bridge._run_streaming({"id": 1, "method": "render"})
+        self.assertFalse(bridge._streaming_active.is_set())
+        write.assert_not_called()
+
+    def test_undo_handler_passes_cancel_event(self):
+        from unittest import mock
+        import bridge
+        with mock.patch.object(bridge, "undo_reorganize",
+                               return_value={"success": True}) as undo, \
+             mock.patch.object(bridge, "_write_json"):
+            bridge.handle_reorganize_undo({"log_path": "/nonexistent/log.json"}, 3)
+        self.assertIs(undo.call_args.kwargs["cancel_event"], bridge._cancel_reorg)
+
+
+class BareLogFilenameTests(unittest.TestCase):
+    """L14: PROXY_TRANSCODER_LOG_PATH may be a bare file name."""
+
+    def test_bare_filename_opens_in_cwd(self):
+        import logging
+        import bridge
+        d = tempfile.mkdtemp(prefix="ptx_log_bare_")
+        cwd = os.getcwd()
+        h = None
+        try:
+            os.chdir(d)
+            h = bridge._open_debug_log("bridge_bare.log")
+            self.assertIsNotNone(h)
+            logging.getLogger("bridge").warning("bare name works")
+            h.flush()
+            self.assertIn("bare name works", Path(d, "bridge_bare.log").read_text())
+        finally:
+            if h is not None:
+                logging.getLogger().removeHandler(h)
+                h.close()
+            os.chdir(cwd)
+            shutil.rmtree(d, ignore_errors=True)
+
+
+class FailedQueueStagingTests(EngineCase):
+    """L14: a job that never gets queued leaves no empty .ptx_staging_* dir."""
+
+    def test_add_render_job_failure_removes_staging(self):
+        class NoQueue(RecordingProject):
+            def AddRenderJob(self):
+                return None
+        proj = NoQueue(self.events)
+        _, results = self.render(proj, SUFFIX)
+        self.assertFalse(results[0].success)
+        self.assertEqual(results[0].error, "Failed to add render job")
+        leftovers = [n for n in os.listdir(self.pdir) if n.startswith(".ptx_staging_")] \
+            if os.path.isdir(self.pdir) else []
+        self.assertEqual(leftovers, [])

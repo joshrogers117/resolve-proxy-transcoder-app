@@ -3,9 +3,13 @@ import SwiftUI
 struct RenderProgressView: View {
     @Environment(AppState.self) private var appState
 
-    private var activeJob: JobProgress? {
-        appState.renderJobs.first(where: { $0.status == "rendering" })
+    /// Resolve is importing media / building timelines / staging LUTs:
+    /// no job has started and nothing has been reported yet.
+    private var isPreparing: Bool {
+        appState.renderJobs.isEmpty && appState.renderProgress == 0
     }
+
+    private var cancelling: Bool { appState.userRequestedCancel }
 
     var body: some View {
         ScrollView {
@@ -35,10 +39,12 @@ struct RenderProgressView: View {
                     .symbolRenderingMode(.hierarchical)
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Rendering Proxies")
+                    Text(cancelling ? "Cancelling Render" : (isPreparing ? "Preparing Render" : "Rendering Proxies"))
                         .font(.title3)
                         .fontWeight(.semibold)
-                    Text(appState.renderMessage.isEmpty ? "Preparing…" : appState.renderMessage)
+                    Text(appState.renderMessage.isEmpty
+                         ? "Importing clips and building timelines in Resolve…"
+                         : appState.renderMessage)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -47,24 +53,31 @@ struct RenderProgressView: View {
 
                 Spacer()
 
-                Text("\(appState.renderProgress)%")
-                    .font(.system(size: 30, weight: .bold, design: .rounded))
-                    .fontWeight(.bold)
-                    .monospacedDigit()
-                    .foregroundStyle(.tint)
+                if !isPreparing {
+                    Text("\(appState.renderProgress)%")
+                        .font(.system(size: 30, weight: .bold, design: .rounded))
+                        .fontWeight(.bold)
+                        .monospacedDigit()
+                        .foregroundStyle(.tint)
+                }
             }
 
-            ProgressView(value: Double(appState.renderProgress), total: 100)
-                .progressViewStyle(.linear)
+            if isPreparing {
+                // Indeterminate: nothing is measurable until the first job starts.
+                ProgressView()
+                    .progressViewStyle(.linear)
+            } else {
+                ProgressView(value: Double(appState.renderProgress), total: 100)
+                    .progressViewStyle(.linear)
+            }
 
-            HStack(spacing: Spacing.sm) {
-                if let eta = appState.renderEtaSeconds, eta > 0 {
+            // The render speed is shown on the active timeline row; the ETA
+            // stays up between ticks that don't report one.
+            if let eta = appState.renderEtaSeconds, eta > 0, !cancelling {
+                HStack(spacing: Spacing.sm) {
                     Chip(text: formatEta(eta), symbol: "clock", tone: .neutral, monospacedDigits: true)
+                    Spacer()
                 }
-                if let job = activeJob, let fps = job.renderFps, fps > 0 {
-                    Chip(text: String(format: "%.1f fps", fps), symbol: "speedometer", tone: .accent, monospacedDigits: true)
-                }
-                Spacer()
             }
         }
         .cardStyle()
@@ -104,12 +117,23 @@ struct RenderProgressView: View {
             Button(role: .destructive) {
                 Task { await appState.cancelRender() }
             } label: {
-                Label("Cancel Render", systemImage: "stop.fill")
+                if cancelling {
+                    HStack(spacing: Spacing.xs) {
+                        ProgressView().controlSize(.small)
+                        Text("Cancelling…")
+                    }
                     .frame(minWidth: 120)
+                } else {
+                    Label("Cancel Render", systemImage: "stop.fill")
+                        .frame(minWidth: 120)
+                }
             }
             .buttonStyle(.bordered)
             .controlSize(.large)
             .tint(.red)
+            .disabled(cancelling)
+            .help(cancelling ? "Waiting for Resolve to stop. Finished proxies are kept."
+                             : "Stop rendering. Finished proxies are kept; resume later.")
         }
         .padding(.horizontal, Spacing.lg)
         .padding(.vertical, Spacing.md)

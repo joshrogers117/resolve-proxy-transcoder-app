@@ -1780,3 +1780,414 @@ class PhaseERerunTests(TempDirCase):
                   and b["reason"].startswith("self-nested")]
         self.assertEqual(len(nested), 1, plan.blocked)
         self.assertEqual(_real(nested[0]["source"]), _real(card))
+
+
+# ---------------------------------------------------------------------------
+# Pass 1 audit fixes: proxy conflicts/ownership, Sony card ids, reorg sweep,
+# log merge/undo, stranded proxy warning, job name / MHL sanitizing.
+# ---------------------------------------------------------------------------
+
+def _real_p(p):
+    return os.path.realpath(str(p))
+
+
+class _TmpCase(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="ptx_pass1_")
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+
+class SonyStructuralCardIdTests(_TmpCase):
+    """M4: Card1/M4ROOT/CLIP/C0001.MP4 and Card2/... never both become CLIP."""
+
+    def _sony(self, name):
+        clip = os.path.join(self.root, name, "M4ROOT", "CLIP")
+        os.makedirs(clip)
+        with open(os.path.join(clip, "C0001.MP4"), "wb") as f:
+            f.write(b"\x00\x00\x00\x18ftypmp42" + fx._FILLER)
+        with open(os.path.join(self.root, name, "M4ROOT", "MEDIAPRO.XML"), "w") as f:
+            f.write('<?xml version="1.0"?><mediaprofile xmlns="http://xmlns.sony.net/'
+                    'pro/metadata/mediaprofile"><System systemKind="ILME-FX3"/>'
+                    '</mediaprofile>')
+
+    def test_card_id_from_card_folder(self):
+        self._sony("Card1")
+        self._sony("Card2")
+        cards = scan_input_folder(self.root)
+        ids = sorted(c.card_id for c in cards)
+        self.assertEqual(ids, ["CARD1", "CARD2"])
+        self.assertNotIn("CLIP", ids)
+
+    def test_helper_walks_past_structural_names(self):
+        from pathlib import Path as P
+        self.assertEqual(engine._card_id_from_folder(P("/v/Card_7/M4ROOT"), P("/v/x/CLIP")),
+                         "CARD7")
+        self.assertEqual(engine._card_id_from_folder(P("/DCIM"), P("/A001")), "A001")
+
+
+class CustomRootConflictTests(_TmpCase):
+    """H3: a finished proxy of ANOTHER clip in a shared custom root is never
+    deleted or rendered over; broken files still are."""
+
+    def setUp(self):
+        super().setUp()
+        cam = os.path.join(self.root, "day2", "C400")
+        fx.make_canon_cinema_card(cam, model="C400", letter="F", xfvc=2)
+        self.cards = scan_input_folder(os.path.join(self.root, "day2"))
+        self.card = self.cards[0]
+        for c in self.card.clips:
+            c.width, c.height, c.fps, c.audio_channels = 3840, 2160, 23.976, 2
+            c.duration_sec = 64.0
+        self.out = os.path.join(self.root, "Proxies")
+        engine._assign_proxy_dirs(self.cards, "custom_root", self.out)
+        self.pdir = derive_proxy_dir(self.card, "custom_root", self.out)
+        s0, s1 = (Path(c.filename).stem for c in self.card.clips)
+        # Day 1's finished proxy with the same name (another clip: 10 s long)
+        self.foreign = fx.write_proxy_file(self.pdir, s0, duration_sec=10.0)
+        # A crashed render's leftover
+        self.broken = fx.write_proxy_file(self.pdir, s1, broken="no_moov")
+
+    def test_conflict_flagged_kept_and_not_rendered(self):
+        plan = prepare_render(self.cards, self.root, "custom_root", self.out)
+        c0, c1 = self.card.clips
+        self.assertTrue(c0.proxy_conflict)
+        self.assertEqual(c0.proxy_state, "bad")
+        self.assertIn("belongs to a different clip", c0.proxy_problem)
+        self.assertFalse(c1.proxy_conflict)
+        self.assertTrue(os.path.exists(self.foreign), "foreign proxy deleted")
+        self.assertFalse(os.path.exists(self.broken), "broken proxy kept")
+        rendered = [c for s in plan.specs for c in s.clips]
+        self.assertEqual(rendered, [c1])
+        self.assertEqual(self.card.proxy_conflict_count, 1)
+
+    def test_preflight_warns_and_excludes(self):
+        pf = engine.run_preflight_checks(self.cards, self.out, self.root, 0,
+                                         output_mode="custom_root", output_base=self.out)
+        self.assertEqual(pf.clips_to_render, 1)
+        self.assertTrue(any("won't render" in w for w in pf.warnings), pf.warnings)
+
+    def test_force_rerender_renders_conflict_without_deleting(self):
+        plan = prepare_render(self.cards, self.root, "custom_root", self.out,
+                              force_rerender=True)
+        self.assertEqual(sum(len(s.clips) for s in plan.specs), 2)
+        self.assertTrue(os.path.exists(self.foreign))
+
+    def test_sibling_mode_has_no_conflicts(self):
+        engine._detect_existing_proxies(self.cards, Path(self.root), "sibling", "")
+        self.assertFalse(any(c.proxy_conflict for c in self.card.clips))
+
+
+class FlatProxyOwnerTests(_TmpCase):
+    """M3: a card's finished flat proxies stay visible when a same-named card
+    arrives; only the newcomer gets a subfolder."""
+
+    def setUp(self):
+        super().setUp()
+        cam = os.path.join(self.root, "20261110", "Videos", "C400")
+        fx.make_canon_cinema_card(cam, model="C400", letter="F", xfvc=2,
+                                  folder_name="CanonF_0001")
+        fx.make_canon_cinema_card(cam, model="C400", letter="F", xfvc=2,
+                                  folder_name="CanonF_0001_reshoot")
+        self.cards = scan_input_folder(self.root)
+        self.assertEqual(len(self.cards), 2)
+        self.a = next(c for c in self.cards if c.card_folder.endswith("CanonF_0001"))
+        self.b = next(c for c in self.cards if c is not self.a)
+        for card, dur in ((self.a, 64.0), (self.b, 30.0)):
+            for c in card.clips:
+                c.fps, c.duration_sec = 23.976, dur
+        self.flat = cam + "_Proxy"
+
+    def test_no_proxies_both_get_subfolders(self):
+        engine._assign_proxy_dirs(self.cards)
+        self.assertIsNotNone(self.a.proxy_subfolder)
+        self.assertIsNotNone(self.b.proxy_subfolder)
+
+    def test_flat_owner_keeps_flat_folder(self):
+        for c in self.a.clips:
+            fx.write_proxy_file(self.flat, Path(c.filename).stem, duration_sec=64.0)
+        engine._assign_proxy_dirs(self.cards)
+        self.assertIsNone(self.a.proxy_subfolder)
+        self.assertIsNotNone(self.b.proxy_subfolder)
+        engine._detect_existing_proxies(self.cards, Path(self.root))
+        self.assertEqual(self.a.proxy_status, "complete")
+        self.assertEqual(self.b.proxy_status, "none")
+        plan = prepare_render(self.cards, self.root)
+        self.assertEqual({c.path for s in plan.specs for c in s.clips},
+                         {c.path for c in self.b.clips})
+        self.assertNotEqual(_real_p(plan.specs[0].proxy_dir), _real_p(self.flat))
+
+    def test_ambiguous_claim_keeps_subfolders(self):
+        for c in self.b.clips:
+            c.duration_sec = 64.0
+        for c in self.a.clips:
+            fx.write_proxy_file(self.flat, Path(c.filename).stem, duration_sec=64.0)
+        engine._assign_proxy_dirs(self.cards)
+        self.assertIsNotNone(self.a.proxy_subfolder)
+        self.assertIsNotNone(self.b.proxy_subfolder)
+
+
+class _ReorgCase(_TmpCase):
+    def setUp(self):
+        super().setUp()
+        self.job = os.path.join(self.root, "ado_5950_spot")
+        os.makedirs(self.job)
+
+    def _execute(self):
+        cards = scan_input_folder(self.job)
+        plan = build_reorganize_plan(self.job, cards)
+        return plan, engine.execute_reorganize(plan)
+
+
+class ReorgSweepTests(_ReorgCase):
+    """H5: only folders emptied by a move are removed."""
+
+    def test_untouched_empty_folders_survive(self):
+        exports = os.path.join(self.job, "04_Exports")
+        audio = os.path.join(self.job, "Audio")
+        os.makedirs(exports)
+        os.makedirs(audio)
+        fx.make_canon_crm_card(os.path.join(self.job, "DIT_Wrapper"), reel="A001",
+                               model="C400", folder_name="CanonA001")
+        plan, result = self._execute()
+        self.assertTrue(result["success"], result)
+        self.assertTrue(os.path.isdir(exports), "user template dir swept")
+        self.assertTrue(os.path.isdir(audio), "user template dir swept")
+        self.assertFalse(os.path.exists(os.path.join(self.job, "DIT_Wrapper")),
+                         "folder emptied by the move should go")
+
+    def test_helper_scoped_to_moved_chains(self):
+        a = Path(self.job, "w", "inner")
+        a.mkdir(parents=True)
+        other = Path(self.job, "other_empty")
+        other.mkdir()
+        removed = engine._remove_emptied_source_parents(
+            [str(a / "Card")], Path(self.job), Path(self.job))
+        self.assertEqual(sorted(removed), sorted([_real_p(a), _real_p(a.parent)]))
+        self.assertTrue(other.is_dir())
+
+
+class ReorgLogMergeUndoTests(_ReorgCase):
+    """M1 + L3: a second reorganize keeps the first's moves; a clean undo
+    marks the log undone so it isn't offered again."""
+
+    def test_second_run_keeps_first_moves_and_undo_reverses_both(self):
+        import bridge
+        first = fx.make_canon_crm_card(self.job, reel="A001", model="C400",
+                                       folder_name="CanonA001")
+        plan1, r1 = self._execute()
+        self.assertTrue(r1["success"], r1)
+        second = fx.make_sony_m4root_card(self.job, reel="C001", model="ILME-FX3",
+                                          folder_name="SonyC001")
+        plan2, r2 = self._execute()
+        self.assertTrue(r2["success"], r2)
+        with open(r2["log_path"]) as f:
+            data = json.load(f)
+        done = [m for m in data["moves"] if m["status"] == "done"]
+        self.assertEqual(len(done), 2, data["moves"])
+        self.assertEqual(_real_p(done[0]["src"]), _real_p(first))
+        self.assertEqual(_real_p(done[1]["src"]), _real_p(second))
+
+        undo = engine.undo_reorganize(r2["log_path"])
+        self.assertTrue(undo["success"], undo)
+        self.assertTrue(os.path.isdir(first))
+        self.assertTrue(os.path.isdir(second))
+        with open(r2["log_path"]) as f:
+            data = json.load(f)
+        self.assertTrue(data["undone"])
+        self.assertFalse([m for m in data["moves"] if m["status"] == "done"])
+        self.assertEqual(bridge.handle_detect_reorg_log({"path": self.job}),
+                         {"found": False})
+
+        # A fresh reorganize after the undo starts a new log (no stale moves).
+        _plan3, r3 = self._execute()
+        with open(r3["log_path"]) as f:
+            data = json.load(f)
+        self.assertNotIn("undone", data)
+        self.assertEqual(len([m for m in data["moves"] if m["status"] == "done"]), 2)
+
+
+class StrandedProxyWarningTests(_ReorgCase):
+    """M2: organizing a card whose sibling _Proxy folder exists warns."""
+
+    def test_warns_about_proxy_folder_left_behind(self):
+        card_dir = fx.make_canon_crm_card(os.path.join(self.job, "DIT"), reel="A001",
+                                          model="C400", folder_name="CanonA001")
+        cards = scan_input_folder(self.job)
+        pdir = derive_proxy_dir(cards[0], "sibling", "", self.job)
+        fx.write_proxy_file(pdir, Path(cards[0].clips[0].filename).stem)
+        plan = build_reorganize_plan(self.job, cards)
+        self.assertTrue(any(_real_p(m.source) == _real_p(card_dir) for m in plan.moves))
+        self.assertTrue(any("stays where it is" in w for w in plan.warnings), plan.warnings)
+
+    def test_no_warning_without_proxies(self):
+        fx.make_canon_crm_card(os.path.join(self.job, "DIT"), reel="A001",
+                               model="C400", folder_name="CanonA001")
+        plan = build_reorganize_plan(self.job, scan_input_folder(self.job))
+        self.assertFalse(any("stays where it is" in w for w in plan.warnings))
+
+
+class JobNameSanitizeTests(_ReorgCase):
+    """M6 + L7: job names, sound-report CSV and OffShoot MHL labels."""
+
+    def test_sanitize_job_name(self):
+        self.assertEqual(engine.sanitize_job_name("../../etc"), "etc")
+        self.assertEqual(engine.sanitize_job_name("Acme/Spring"), "AcmeSpring")
+        self.assertEqual(engine.sanitize_job_name("  .hidden\x00 job "), "hidden job")
+        for bad in ("", "..", "/", "\x00", None):
+            with self.assertRaises(ValueError):
+                engine.sanitize_job_name(bad)
+
+    def test_plan_root_stays_inside_scan_folder(self):
+        fx.make_canon_crm_card(self.job, reel="A001", model="C400",
+                               folder_name="CanonA001")
+        plan = build_reorganize_plan(self.job, scan_input_folder(self.job),
+                                     job_name="../escape")
+        self.assertEqual(Path(plan.root_path).parent, Path(self.job).resolve())
+        self.assertEqual(plan.job_name, "escape")
+        with self.assertRaises(ValueError):
+            build_reorganize_plan(self.job, scan_input_folder(self.job), job_name="..")
+
+    def test_csv_job_field_trailing_commas(self):
+        drive = os.path.join(self.root, "Untitled Drive")
+        sd = os.path.join(drive, "SD1")
+        os.makedirs(sd)
+        with open(os.path.join(sd, "REPORT.CSV"), "w") as f:
+            f.write('Job,"Acme Spring",,,\nTrack,1\n')
+        self.assertEqual(engine.detect_job_name(drive), "Acme Spring")
+        with open(os.path.join(sd, "REPORT.CSV"), "w") as f:
+            f.write("Job,Acme/Spring,,,\n")
+        self.assertEqual(engine.detect_job_name(drive), "AcmeSpring")
+
+    def test_offshoot_mhl_label_sanitized(self):
+        card = Path(self.root, "card")
+        card.mkdir()
+        (card / "OffShoot Media Hash List - 2025-12-04 at 13.14.47 - A001 <bad>* - "
+                "EMO Main.mhl").write_text("x")
+        self.assertEqual(engine._extract_mhl_card_label(card), "A001_bad")
+
+
+# ---------------------------------------------------------------------------
+# Gemini review fixes (Pass 1 + 2)
+# ---------------------------------------------------------------------------
+
+class UndoCancelTests(_ReorgCase):
+    """H1: a stopped undo reports cancelled, keeps its log path for a retry,
+    leaves the log un-undone, and a retry finishes the job."""
+
+    def _two_card_reorg(self):
+        a = fx.make_canon_crm_card(self.job, reel="A001", model="C400",
+                                   folder_name="CanonA001")
+        b = fx.make_sony_m4root_card(self.job, reel="C001", model="ILME-FX3",
+                                     folder_name="SonyC001")
+        _plan, r = self._execute()
+        self.assertTrue(r["success"], r)
+        return a, b, r["log_path"]
+
+    def test_cancel_mid_undo_then_retry(self):
+        import threading
+        a, b, log_path = self._two_card_reorg()
+        stop = threading.Event()
+        undo = engine.undo_reorganize(log_path, progress_callback=lambda _u: stop.set(),
+                                      cancel_event=stop)
+        self.assertTrue(undo["cancelled"])
+        self.assertFalse(undo["success"])
+        self.assertEqual(undo["moves_completed"], 1)
+        self.assertEqual(undo["log_path"], log_path)
+        with open(log_path) as f:
+            data = json.load(f)
+        self.assertNotIn("undone", data)
+        self.assertEqual(len([m for m in data["moves"] if m["status"] == "done"]), 1)
+        self.assertEqual(sum(os.path.isdir(p) for p in (a, b)), 1)
+
+        retry = engine.undo_reorganize(log_path)
+        self.assertTrue(retry["success"], retry)
+        self.assertFalse(retry["cancelled"])
+        self.assertTrue(os.path.isdir(a) and os.path.isdir(b))
+        with open(log_path) as f:
+            self.assertTrue(json.load(f)["undone"])
+
+    def test_cancel_before_first_move_keeps_scaffolding(self):
+        import threading
+        _a, _b, log_path = self._two_card_reorg()
+        with open(log_path) as f:
+            dests = [m["dest"] for m in json.load(f)["moves"] if m["status"] == "done"]
+        stop = threading.Event()
+        stop.set()
+        undo = engine.undo_reorganize(log_path, cancel_event=stop)
+        self.assertTrue(undo["cancelled"])
+        self.assertEqual(undo["moves_completed"], 0)
+        self.assertTrue(all(os.path.isdir(d) for d in dests))
+
+    def test_clean_undo_returns_log_path(self):
+        _a, _b, log_path = self._two_card_reorg()
+        undo = engine.undo_reorganize(log_path)
+        self.assertTrue(undo["success"])
+        self.assertEqual(undo["log_path"], log_path)
+
+    def test_missing_log(self):
+        undo = engine.undo_reorganize(os.path.join(self.root, "nope.json"))
+        self.assertFalse(undo["success"])
+        self.assertIsNone(undo["log_path"])
+
+
+class CustomRootMixedCandidateTests(CustomRootConflictTests):
+    """H3: a finished foreign proxy next to a broken file on the SAME stem is
+    still a conflict (any, not all): neither is deleted nor rendered over."""
+
+    def test_finished_plus_broken_same_stem_is_conflict(self):
+        s0 = Path(self.card.clips[0].filename).stem
+        extra = fx.write_proxy_file(self.pdir, s0, ext=".mp4", broken="no_moov")
+        plan = prepare_render(self.cards, self.root, "custom_root", self.out)
+        c0 = self.card.clips[0]
+        self.assertTrue(c0.proxy_conflict)
+        self.assertTrue(os.path.exists(self.foreign), "foreign proxy deleted")
+        self.assertTrue(os.path.exists(extra), "conflict stem must not be cleaned")
+        self.assertNotIn(c0, [c for s in plan.specs for c in s.clips])
+
+
+class FlatProxyOwnerRenamingProfileTests(FlatProxyOwnerTests):
+    """H4: a card's flat proxies named by a `_Proxy`-suffix profile still make
+    it the flat owner when a same-named card arrives."""
+
+    def setUp(self):
+        super().setUp()
+        import output_profiles as op
+        self.prof = op.normalize_profile(dict(name="Sfx", format="mov", codec="H264",
+                                              codec_label="H.264",
+                                              filename_suffix="_Proxy"))
+        for c in self.a.clips:
+            fx.write_proxy_file(self.flat, Path(c.filename).stem + "_Proxy",
+                                duration_sec=64.0)
+
+    def test_renamed_flat_owner_keeps_flat_folder(self):
+        engine._assign_proxy_dirs(self.cards, profile=self.prof)
+        self.assertIsNone(self.a.proxy_subfolder)
+        self.assertIsNotNone(self.b.proxy_subfolder)
+
+    def test_without_profile_renamed_files_are_not_recognized(self):
+        engine._assign_proxy_dirs(self.cards)
+        self.assertIsNotNone(self.a.proxy_subfolder)
+
+    def test_prepare_render_keeps_owner_flat(self):
+        plan = prepare_render(self.cards, self.root, profile=self.prof)
+        self.assertIsNone(self.a.proxy_subfolder)
+        self.assertEqual(self.a.proxy_status, "complete")
+        self.assertEqual({c.path for s in plan.specs for c in s.clips},
+                         {c.path for c in self.b.clips})
+
+    def test_preflight_keeps_owner_flat(self):
+        engine.run_preflight_checks(self.cards, self.root, self.root, 0, profile=self.prof)
+        self.assertIsNone(self.a.proxy_subfolder)
+        self.assertEqual(self.a.proxy_status, "complete")
+
+    # The inherited unrenamed cases don't apply with renamed flat proxies.
+    def test_no_proxies_both_get_subfolders(self):
+        pass
+
+    def test_flat_owner_keeps_flat_folder(self):
+        pass
+
+    def test_ambiguous_claim_keeps_subfolders(self):
+        pass

@@ -31,6 +31,7 @@ struct OutputSection: View {
                     .frame(maxWidth: 240)
                 Button("Customize…") { appState.showProfilesEditor = true }
                     .help("Edit codec, size, audio and naming (⌘,)")
+                    .disabled(!appState.canOpenProfilesEditor)
             }
 
             if let profile = appState.selectedProfile {
@@ -89,7 +90,7 @@ private struct CodecStatusLine: View {
                 }
             } else if let check = appState.preflightResult?.profileCheck {
                 switch check.status {
-                case "ok":
+                case "ok" where appState.resolveConnected:
                     Label("Ready in Resolve", systemImage: "checkmark.circle.fill")
                         .foregroundStyle(.green)
                 case "error":
@@ -97,14 +98,14 @@ private struct CodecStatusLine: View {
                         .foregroundStyle(.red)
                         .fixedSize(horizontal: false, vertical: true)
                 default:
-                    if appState.isSyncingResolve {
+                    if check.status == "ok" || !appState.resolveConnected {
+                        Label("Open Resolve to verify the codec", systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                    } else if appState.isSyncingResolve {
                         HStack(spacing: 5) {
                             ProgressView().controlSize(.mini)
                             Text("Verifying codec with Resolve…").foregroundStyle(.secondary)
                         }
-                    } else if !appState.resolveConnected {
-                        Label("Open Resolve to verify the codec", systemImage: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
                     } else {
                         Label(check.message ?? "Checked again when the render starts.",
                               systemImage: "exclamationmark.triangle.fill")
@@ -299,7 +300,6 @@ struct IssuesSection: View {
 
     private var warnings: [String] {
         var items = appState.preflightResult?.warnings ?? []
-        if let error = appState.refreshError { items.insert(error, at: 0) }
         if let error = appState.resolveSyncError { items.insert(error, at: 0) }
         items.append(contentsOf: appState.profileLoadWarnings)
         return items

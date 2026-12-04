@@ -30,8 +30,8 @@ struct AppShell<Content: View>: View {
                     } label: {
                         Label("Profiles…", systemImage: "slider.horizontal.3")
                     }
-                    .help("Output profiles (⌘,)")
-                    .disabled(appState.step == .rendering)
+                    .help(appState.outputProfiles.isEmpty ? "Loading output profiles…" : "Output profiles (⌘,)")
+                    .disabled(!appState.canOpenProfilesEditor)
                 }
             }
     }
